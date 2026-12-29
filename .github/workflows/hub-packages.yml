@@ -1,7 +1,7 @@
 name: Game Hub packages
 
-# The Windows zip and the Linux AppImage, kept as this run's artifacts. Runs by
-# hand and on every push to gamehub/main. Nothing is published anywhere, and it
+# The Windows zip on every push to gamehub/main; by hand, the Linux AppImage
+# too. Kept as the run's artifacts. Nothing is published anywhere, and it
 # needs no secrets: the service addresses come from .env.gamehub.
 
 on:
@@ -54,6 +54,7 @@ jobs:
           path: dist/*.zip
 
   linux:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     container: ubuntu:24.04
     timeout-minutes: 240
