@@ -1,3 +1,8 @@
+> **Game Hub** is a personal, non-commercial fork of Hydra v5.0.4, not made or
+> endorsed by the Hydra team. It keeps Hydra's [license](LICENSE) and
+> [notices](NOTICE). What it changes: [docs/gamehub](docs/gamehub). Everything
+> below is Hydra's own readme.
+
 <div align="center">
 
 [<img src="resources/icon.png" width="144"/>](https://hydralauncher.gg)
