@@ -12,6 +12,7 @@ on:
     branches-ignore:
       - main
       - "release/**"
+      - "gamehub/**"
     paths:
       - "crates/hydra-torrent/bridge/**"
       - "!crates/hydra-torrent/bridge/prebuilt/**"
