@@ -285,6 +285,19 @@ fn main() {
     hydra_media::video::prepare_tls(&user_data);
     let db_name = hydra_db::paths::database_name(&hydra_core::config::api_url());
     let electron = hydra_db::paths::electron_user_data();
+    // the first run takes the library and the sources of the installed Hydra
+    if let Some(hydra) = hydra_db::paths::installed_hydra_user_data() {
+        match hydra_db::installed_hydra::import(&user_data, &hydra, db_name) {
+            Ok(Some(done)) => log::info!(
+                "Imported {} games and {} download sources from the installed Hydra",
+                done.games,
+                done.sources
+            ),
+            Ok(None) => {}
+            // an empty library is not a reason to refuse to start
+            Err(error) => log::error!("Could not read the installed Hydra's library: {error}"),
+        }
+    }
     let opened = hydra_db::import::open_or_import(&user_data, electron.as_deref(), db_name);
     let db = match opened {
         Ok((db, origin)) => {

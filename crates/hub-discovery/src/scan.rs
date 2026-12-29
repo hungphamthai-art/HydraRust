@@ -70,6 +70,9 @@ pub struct FoundFile {
 #[serde(rename_all = "camelCase")]
 pub struct Location {
     pub environment: String,
+    /// Its index in [`Machine::environments`].
+    #[serde(skip)]
+    pub environment_index: usize,
     pub path: PathBuf,
     /// Means the same thing on another device (see [`crate::mapping`]).
     pub portable: String,
@@ -140,7 +143,7 @@ enum Tie {
     Strong,
 }
 
-fn by_store_id(manifest: &Manifest, store: Store, id: &str) -> Option<usize> {
+pub fn by_store_id(manifest: &Manifest, store: Store, id: &str) -> Option<usize> {
     match store {
         Store::Steam | Store::Hydra => manifest.by_steam(id.parse().ok()?),
         Store::Gog => manifest.by_gog(id.parse().ok()?),
@@ -491,6 +494,7 @@ pub fn scan(machine: &Machine, manifest: &Manifest) -> Report {
         };
         by_game.entry(hit.game).or_default().push(Location {
             environment: machine.environments[hit.environment].label.clone(),
+            environment_index: hit.environment,
             path: hit.at.path.clone(),
             portable: hit.at.portable.clone(),
             user_id: hit.at.user_id.clone(),
@@ -564,7 +568,7 @@ fn unclaimed(
         ("xdgConfig", "unity3d", 2),
     ];
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    for environment in &machine.environments {
+    for (index, environment) in machine.environments.iter().enumerate() {
         let mut candidates: Vec<(PathBuf, String)> = Vec::new();
         for (place, below, depth) in PLACES {
             let Some(root) = environment
@@ -639,6 +643,7 @@ fn unclaimed(
                 installed: false,
                 locations: vec![Location {
                     environment: environment.label.clone(),
+                    environment_index: index,
                     path,
                     portable,
                     user_id: None,

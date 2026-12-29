@@ -134,7 +134,8 @@ pub fn wine_path(path: &str, prefix: Option<&Path>) -> Option<PathBuf> {
     let drive = drive.to_lowercase();
     let root = prefix?;
     let linked = root.join("dosdevices").join(format!("{drive}:"));
-    let base = if linked.exists() {
+    // (on Windows itself "c:" would be the real drive)
+    let base = if cfg!(unix) && linked.exists() {
         linked
     } else {
         root.join(format!("drive_{drive}"))
@@ -323,4 +324,9 @@ pub fn open_for_writing(pid: u32) -> Option<Vec<PathBuf>> {
 #[cfg(not(target_os = "linux"))]
 pub fn open_for_writing(_pid: u32) -> Option<Vec<PathBuf>> {
     None
+}
+
+/// Whether `path` is in `folder`; on Windows without regard to case.
+pub fn is_inside(path: &Path, folder: &Path) -> bool {
+    fold(path).starts_with(fold(folder))
 }

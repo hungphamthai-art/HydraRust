@@ -1,0 +1,292 @@
+//! Where the versions are kept: a folder in Google Drive, through rclone.
+//!
+//! Ludusavi works the same way. rclone's own shared Google client is being
+//! retired, so the user's own client is asked for (its JSON file from Google's
+//! console); the app only gets access to the files it made itself
+//! (`drive.file`).
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+
+use crate::model::Result;
+
+pub const REMOTE: &str = "gamehub";
+const FOLDER: &str = "GameHub";
+
+pub trait Store {
+    /// Adds the files below `from` that `to` lacks.
+    fn pull(&self, from: &str, to: &Path) -> Result<()>;
+    /// Fetches `names` below `from` into `to`, with the same names.
+    fn fetch(&self, from: &str, names: &[String], to: &Path) -> Result<()>;
+    /// Uploads everything in the folder `from` below `to`; what is there
+    /// already stays.
+    fn push(&self, from: &Path, to: &str) -> Result<()>;
+}
+
+/// A plain folder (a synced folder, or a test).
+pub struct Folder(pub PathBuf);
+
+fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    if !from.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_new(&entry.path(), &target)?;
+        } else if !target.exists() && entry.path().extension().is_none_or(|e| e != "part") {
+            let mut part = target.clone().into_os_string();
+            part.push(".part");
+            std::fs::copy(entry.path(), &part)?;
+            std::fs::rename(&part, &target)?;
+        }
+    }
+    Ok(())
+}
+
+impl Store for Folder {
+    fn pull(&self, from: &str, to: &Path) -> Result<()> {
+        if !self.0.is_dir() {
+            return Err(format!("offline: {} is not there", self.0.display()));
+        }
+        copy_new(&self.0.join(from), to).map_err(|e| e.to_string())
+    }
+
+    fn fetch(&self, from: &str, names: &[String], to: &Path) -> Result<()> {
+        for name in names {
+            let target = to.join(name);
+            if let Some(folder) = target.parent() {
+                std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+            }
+            std::fs::copy(self.0.join(from).join(name), &target)
+                .map_err(|e| format!("{name}: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn push(&self, from: &Path, to: &str) -> Result<()> {
+        copy_new(from, &self.0.join(to)).map_err(|e| e.to_string())
+    }
+}
+
+pub struct Rclone {
+    pub program: PathBuf,
+    pub config: PathBuf,
+    /// `gamehub:GameHub`, or a folder.
+    pub root: String,
+}
+
+/// rclone beside this program (both packages carry it), else on the PATH.
+pub fn rclone_program() -> PathBuf {
+    let name = if cfg!(windows) {
+        "rclone.exe"
+    } else {
+        "rclone"
+    };
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(name)))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+impl Rclone {
+    pub fn drive(config: PathBuf) -> Rclone {
+        Rclone {
+            program: rclone_program(),
+            config,
+            root: format!("{REMOTE}:{FOLDER}"),
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command.arg("--config").arg(&self.config);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        command.stdin(Stdio::null());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let output = self
+            .command()
+            .args(["--retries", "3", "--contimeout", "15s", "--timeout", "60s"])
+            .args(args)
+            .output()
+            .map_err(|e| format!("rclone: {e}"))?;
+        if output.status.success() {
+            return Ok(output.stdout);
+        }
+        let error = String::from_utf8_lossy(&output.stderr);
+        let last = error
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("failed");
+        Err(match output.status.code() {
+            // rclone's own code for "directory not found"
+            Some(3) => format!("not-found: {last}"),
+            _ => format!("rclone: {last}"),
+        })
+    }
+
+    pub fn is_connected(&self) -> bool {
+        std::fs::read_to_string(&self.config).is_ok_and(|text| text.contains("token"))
+    }
+
+    /// Signs in to Google. rclone listens on this computer and hands the
+    /// sign-in page's address to `open`; it returns when the user is done.
+    pub fn connect(&self, client: &Client, open: impl FnOnce(&str)) -> Result<()> {
+        use std::io::{BufRead, BufReader};
+        let mut child = self
+            .command()
+            .args([
+                "authorize",
+                "drive",
+                &client.id,
+                &client.secret,
+                "--auth-no-open-browser",
+            ])
+            .args(["--drive-scope", "drive.file"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("rclone: {e}"))?;
+        let mut open = Some(open);
+        let errors = child.stderr.take().ok_or("rclone: no output")?;
+        for line in BufReader::new(errors)
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
+            if let Some(at) = line.find("http://127.0.0.1:")
+                && let Some(open) = open.take()
+            {
+                open(line[at..].split_whitespace().next().unwrap_or_default());
+            }
+        }
+        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let token = text
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with('{') && l.contains("access_token"))
+            .ok_or("Google sign-in was not finished")?;
+        self.write_config(client, token)
+    }
+
+    fn write_config(&self, client: &Client, token: &str) -> Result<()> {
+        use std::io::Write;
+        if [&client.id, &client.secret, &token.to_string()]
+            .iter()
+            .any(|v| v.contains(['\n', '\r']))
+        {
+            return Err("invalid client file".into());
+        }
+        if let Some(folder) = self.config.parent() {
+            std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&self.config).map_err(|e| e.to_string())?;
+        write!(
+            file,
+            "[{REMOTE}]\ntype = drive\nscope = drive.file\nclient_id = {}\nclient_secret = {}\ntoken = {token}\n",
+            client.id, client.secret
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+impl Store for Rclone {
+    fn pull(&self, from: &str, to: &Path) -> Result<()> {
+        let source = format!("{}/{from}", self.root);
+        match self.run(&["copy", "--ignore-existing", &source, &to.to_string_lossy()]) {
+            // nothing was ever uploaded
+            Err(error) if error.starts_with("not-found") => Ok(()),
+            other => other.map(|_| ()),
+        }
+    }
+
+    fn fetch(&self, from: &str, names: &[String], to: &Path) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+        let list = to.join("wanted.txt");
+        std::fs::write(&list, names.join("\n")).map_err(|e| e.to_string())?;
+        let source = format!("{}/{from}", self.root);
+        let done = self.run(&[
+            "copy",
+            "--files-from-raw",
+            &list.to_string_lossy(),
+            &source,
+            &to.to_string_lossy(),
+        ]);
+        let _ = std::fs::remove_file(&list);
+        done.map(|_| ())
+    }
+
+    fn push(&self, from: &Path, to: &str) -> Result<()> {
+        let target = format!("{}/{to}", self.root);
+        self.run(&["copy", "--checksum", &from.to_string_lossy(), &target])
+            .map(|_| ())
+    }
+}
+
+/// The user's own Google client.
+pub struct Client {
+    pub id: String,
+    pub secret: String,
+}
+
+impl Client {
+    /// Google's `client_secret_….json`, as downloaded.
+    pub fn read(path: &Path) -> Result<Client> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let json: Value =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let part = json
+            .get("installed")
+            .ok_or("this client is not of the type \"Desktop app\"")?;
+        let field = |name: &str| {
+            part.get(name)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or(format!("the client file has no {name}"))
+        };
+        Ok(Client {
+            id: field("client_id")?,
+            secret: field("client_secret")?,
+        })
+    }
+
+    /// The newest client file in the Downloads folder.
+    pub fn find(downloads: &Path) -> Option<PathBuf> {
+        let mut found: Vec<_> = std::fs::read_dir(downloads)
+            .ok()?
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                name.starts_with("client_secret") && name.ends_with(".json")
+            })
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        found.sort();
+        found.pop().map(|(_, path)| path)
+    }
+}

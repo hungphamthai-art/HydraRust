@@ -11,6 +11,7 @@
 //! then on the copy is Hydra's database.
 
 pub mod import;
+pub mod installed_hydra;
 pub mod keys;
 pub mod local_storage;
 pub mod paths;

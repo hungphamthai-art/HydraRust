@@ -25,6 +25,15 @@ pub fn native_user_data() -> Option<PathBuf> {
     platform_config_dir().map(|dir| dir.join(APP_FOLDER))
 }
 
+/// The installed Hydra's data folder, read once for its library and sources.
+/// `GAMEHUB_IMPORT_FROM` overrides it.
+pub fn installed_hydra_user_data() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("GAMEHUB_IMPORT_FROM") {
+        return Some(PathBuf::from(path));
+    }
+    platform_config_dir().map(|dir| dir.join("hydralauncher-native"))
+}
+
 /// `hydra-db`, or `hydra-db-staging` when the API URL says staging.
 pub fn database_name(api_url: &str) -> &'static str {
     if api_url.contains("staging") {

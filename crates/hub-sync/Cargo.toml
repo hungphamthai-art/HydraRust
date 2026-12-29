@@ -1,0 +1,21 @@
+[package]
+name = "hub-sync"
+description = "Universal Game Hub: keeps game saves the same on Windows and Bazzite through Google Drive (rclone, as Ludusavi does), with every version kept and nothing overwritten on a conflict"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gamehub-sync"
+path = "src/bin/gamehub-sync.rs"
+
+[dependencies]
+hub-discovery = { path = "../hub-discovery" }
+serde.workspace = true
+serde_json.workspace = true
+dirs.workspace = true
+uuid = { version = "1.11.0", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

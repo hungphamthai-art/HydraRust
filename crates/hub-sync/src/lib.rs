@@ -1,0 +1,15 @@
+//! Keeps saves the same on every device.
+//!
+//! The cloud holds two kinds of files and neither ever changes once written:
+//! `blobs/<hash>` (a save file's bytes) and `versions/<game>/<system>/<id>.json`
+//! (which files a save had, on which device, and which versions it came
+//! from). Two devices can write at once without a lock: a game whose newest
+//! versions are two is a conflict, and both are still there.
+//!
+//! [`engine`] decides and acts, [`store`] talks to Google Drive through
+//! rclone, [`place`] puts files on disk so that a crash can be undone.
+
+pub mod engine;
+pub mod model;
+pub mod place;
+pub mod store;
