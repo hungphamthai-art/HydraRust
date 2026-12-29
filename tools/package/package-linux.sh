@@ -42,7 +42,7 @@
 # each is skipped with a warning when missing.
 #
 # Usage: tools/package/package-linux.sh [--out <dir>] [--target <dir>]
-#          [--skip-build] [--skip-overlay-libraries] [--only-64bit-overlay] [--skip-legendary] [--debug] [--formats appimage,deb]
+#          [--skip-build] [--skip-overlay-libraries] [--only-64bit-overlay] [--skip-legendary] [--skip-save-stats] [--debug] [--formats appimage,deb]
 #          [--deb-level <0-9>] [--licenses-html <path>]
 #   --only-64bit-overlay: for a machine without rustup's i686 target; 32-bit
 #   games then start without the overlay.
@@ -57,6 +57,7 @@ TARGET="${CARGO_TARGET_DIR:-$REPO/target}"
 SKIP_BUILD=0
 SKIP_OVERLAY_LIBRARIES=0
 SKIP_LEGENDARY=0
+SKIP_SAVE_STATS=0
 PROFILE=release
 FORMATS=appimage,deb
 DEB_LEVEL=9
@@ -71,6 +72,7 @@ while [ $# -gt 0 ]; do
     --skip-build) SKIP_BUILD=1; shift ;;
     --skip-overlay-libraries) SKIP_OVERLAY_LIBRARIES=1; shift ;;
     --skip-legendary) SKIP_LEGENDARY=1; shift ;;
+    --skip-save-stats) SKIP_SAVE_STATS=1; shift ;;
     --only-64bit-overlay) OVERLAY_TARGETS=(x86_64-unknown-linux-gnu); shift ;;
     --debug) PROFILE=debug; shift ;;
     --formats) FORMATS=$2; shift 2 ;;
@@ -196,7 +198,11 @@ for name in "${OVERLAY_LIBRARIES[@]}"; do
 done
 # the save stats library: the version tools/save-stats.json pins, checked
 # against its hash
-python3 -I "$REPO/tools/save-stats.py" fetch --platform linux --out "$PAYLOAD"
+if [ "$SKIP_SAVE_STATS" = 0 ]; then
+  python3 -I "$REPO/tools/save-stats.py" fetch --platform linux --out "$PAYLOAD"
+else
+  echo "warning: --skip-save-stats: the profile gets no save stats from this package" >&2
+fi
 # umu-run and 7zzs are found beside the executable first
 cp "$REPO/binaries/umu/umu-run" "$REPO/binaries/7zzs" "$PAYLOAD/"
 # Hydra's license and notice (Apache 2.0, sections 4(a) and 4(d))
