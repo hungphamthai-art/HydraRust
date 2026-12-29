@@ -28,6 +28,10 @@ fn no_shared_names() {
         }
         let text = std::fs::read_to_string(path).unwrap();
         for (number, line) in text.lines().enumerate() {
+            // the one place that reads Hydra's folder, for the first run
+            if line.starts_with("const INSTALLED_HYDRA_FOLDER") {
+                continue;
+            }
             if !line.trim_start().starts_with("//") && HYDRAS.iter().any(|name| line.contains(name))
             {
                 found.push(format!(
