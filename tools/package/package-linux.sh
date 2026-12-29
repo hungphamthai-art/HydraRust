@@ -42,8 +42,10 @@
 # each is skipped with a warning when missing.
 #
 # Usage: tools/package/package-linux.sh [--out <dir>] [--target <dir>]
-#          [--skip-build] [--skip-overlay-libraries] [--skip-legendary] [--debug] [--formats appimage,deb]
+#          [--skip-build] [--skip-overlay-libraries] [--only-64bit-overlay] [--skip-legendary] [--debug] [--formats appimage,deb]
 #          [--deb-level <0-9>] [--licenses-html <path>]
+#   --only-64bit-overlay: for a machine without rustup's i686 target; 32-bit
+#   games then start without the overlay.
 #   --debug packages target/debug/hydra (build or not): for checking the
 #   packaging itself, never for sharing.
 set -euo pipefail
@@ -69,6 +71,7 @@ while [ $# -gt 0 ]; do
     --skip-build) SKIP_BUILD=1; shift ;;
     --skip-overlay-libraries) SKIP_OVERLAY_LIBRARIES=1; shift ;;
     --skip-legendary) SKIP_LEGENDARY=1; shift ;;
+    --only-64bit-overlay) OVERLAY_TARGETS=(x86_64-unknown-linux-gnu); shift ;;
     --debug) PROFILE=debug; shift ;;
     --formats) FORMATS=$2; shift 2 ;;
     --deb-level)
@@ -187,7 +190,9 @@ cp "$BIN" "$PAYLOAD/hydra"
 cp "$REPO/crates/hydra-torrent/bridge/prebuilt/x64-linux/lib/libhydra_torrent_bridge.so" "$PAYLOAD/"
 for name in "${OVERLAY_LIBRARIES[@]}"; do
   cp "$TARGET/${OVERLAY_TARGETS[0]}/$PROFILE/$name.so" "$PAYLOAD/$name.so"
-  cp "$TARGET/${OVERLAY_TARGETS[1]}/$PROFILE/$name.so" "$PAYLOAD/${name}32.so"
+  if [ ${#OVERLAY_TARGETS[@]} -gt 1 ]; then
+    cp "$TARGET/${OVERLAY_TARGETS[1]}/$PROFILE/$name.so" "$PAYLOAD/${name}32.so"
+  fi
 done
 # the save stats library: the version tools/save-stats.json pins, checked
 # against its hash
