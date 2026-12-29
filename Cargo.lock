@@ -3633,6 +3633,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "hub-discovery"
+version = "0.1.0"
+dependencies = [
+ "dirs 7.0.0",
+ "globset",
+ "known-folders",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.10.9",
+ "sysinfo 0.40.5",
+ "tempfile",
+ "uuid",
+ "walkdir",
+ "winreg",
+]
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"

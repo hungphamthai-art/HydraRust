@@ -1,0 +1,657 @@
+//! Matches this machine against the manifest and scores every match.
+//!
+//! Only [`Confidence::High`] may be linked without asking: the store's own id
+//! (or the title and the executable together) says which game it is, the
+//! manifest says the path is a save, and no other installed game claims it.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
+
+use crate::classify::{FileKind, Tags, classify, looks_like_save};
+use crate::expand::{Fill, Folders, Match, Places, expand, split_template};
+use crate::machine::{Install, Machine, Store};
+use crate::manifest::{Game, Manifest, Os};
+
+pub const MAX_FILES: usize = 5_000;
+const MAX_DEPTH: usize = 12;
+/// More rivals than this say nothing more.
+const MAX_ALTERNATIVES: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Confidence {
+    Low,
+    Medium,
+    High,
+}
+
+/// Why a match has its confidence, for the UI and the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Evidence {
+    /// The store's id names the game (install or prefix).
+    StoreId,
+    /// The install folder has the executable the manifest names.
+    Executable,
+    /// Only a title or folder name matches.
+    NameOnly,
+    /// The manifest marks the path as a save.
+    SaveRule,
+    /// The manifest marks the path as settings only.
+    ConfigRule,
+    /// The manifest has the path but doesn't say what it is.
+    UntaggedRule,
+    NotInstalled,
+    /// Other games claim the same files.
+    SharedPath,
+    /// No rule: the folder only looks like a save.
+    LooksLikeSave,
+    /// Too many files: the list is cut and must not be backed up as it is.
+    Truncated,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundFile {
+    /// Below the location, with `/`.
+    pub relative: String,
+    #[serde(skip)]
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified_ms: u64,
+    pub kind: FileKind,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Location {
+    pub environment: String,
+    pub path: PathBuf,
+    /// Means the same thing on another device (see [`crate::mapping`]).
+    pub portable: String,
+    pub user_id: Option<String>,
+    /// Only these files in the folder are the game's (`*.sav`); `None`:
+    /// everything in it.
+    pub only: Option<String>,
+    pub files: Vec<FoundFile>,
+    pub confidence: Confidence,
+    pub evidence: Vec<Evidence>,
+    /// Other games that claim these files.
+    pub alternatives: Vec<String>,
+}
+
+impl Location {
+    /// The files a backup takes: everything that isn't settings, a mod or
+    /// something the game makes again.
+    pub fn saves(&self) -> impl Iterator<Item = &FoundFile> {
+        self.files.iter().filter(|f| f.kind.is_progress())
+    }
+
+    pub fn may_link_automatically(&self) -> bool {
+        self.confidence == Confidence::High
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Detection {
+    /// The same on every device, or `None` for a folder no rule names.
+    pub game_uuid: Option<String>,
+    pub title: String,
+    pub steam_id: Option<u64>,
+    pub gog_id: Option<u64>,
+    pub installed: bool,
+    pub locations: Vec<Location>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    pub detections: Vec<Detection>,
+    /// Installed games no save was found for.
+    pub without_saves: Vec<String>,
+    /// Installed games whose saves are in the registry, which this version
+    /// doesn't read.
+    pub registry_only: Vec<String>,
+    /// Installs the manifest doesn't know.
+    pub unknown_installs: Vec<String>,
+}
+
+/// The same id for a game on every device: from its Steam id, else its GOG
+/// id, else its manifest title.
+pub fn game_uuid(game: &Game) -> String {
+    let key = match (game.steam, game.gog) {
+        (Some(id), _) => format!("steam:{id}"),
+        (None, Some(id)) => format!("gog:{id}"),
+        _ => format!("title:{}", crate::manifest::normalize(&game.name)),
+    };
+    let space = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, b"universal-game-hub/game");
+    uuid::Uuid::new_v5(&space, key.as_bytes()).to_string()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Tie {
+    None,
+    Name,
+    Strong,
+}
+
+fn by_store_id(manifest: &Manifest, store: Store, id: &str) -> Option<usize> {
+    match store {
+        Store::Steam | Store::Hydra => manifest.by_steam(id.parse().ok()?),
+        Store::Gog => manifest.by_gog(id.parse().ok()?),
+        Store::Lutris => manifest.by_lutris(id),
+        Store::Epic | Store::Folder => None,
+    }
+}
+
+/// The game an install is, and how sure that is.
+fn identify(
+    manifest: &Manifest,
+    folders: &Folders,
+    install: &Install,
+) -> Option<(usize, Tie, Evidence)> {
+    if let Some(at) = install
+        .id
+        .as_deref()
+        .and_then(|id| by_store_id(manifest, install.store, id))
+    {
+        return Some((at, Tie::Strong, Evidence::StoreId));
+    }
+    // Steam said which app it is and the manifest doesn't know it: a similar
+    // name would be another game.
+    if install.store == Store::Steam {
+        return None;
+    }
+    let folder = install.dir.file_name()?.to_string_lossy();
+    let at = manifest
+        .by_name(&install.title)
+        .or_else(|| manifest.by_dir(&folder))
+        .or_else(|| manifest.by_name(&folder))?;
+    let executable = manifest.games[at]
+        .executables
+        .iter()
+        .any(|exe| folders.find(&install.dir, exe, true).is_some());
+    Some(if executable {
+        (at, Tie::Strong, Evidence::Executable)
+    } else {
+        (at, Tie::Name, Evidence::NameOnly)
+    })
+}
+
+/// A matched file as its folder and the file pattern in it.
+fn as_folder(found: Match, template: &str) -> (Match, Option<String>) {
+    let (Some(folder), Some((portable, _))) =
+        (found.path.parent(), found.portable.rsplit_once('/'))
+    else {
+        return (found, None);
+    };
+    let only = template
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .map(str::to_string);
+    let folder = Match {
+        path: folder.to_path_buf(),
+        portable: portable.to_string(),
+        user_id: found.user_id,
+    };
+    (folder, only)
+}
+
+struct Hit {
+    game: usize,
+    environment: usize,
+    at: Match,
+    only: Option<String>,
+    save: bool,
+    config: bool,
+    tie: Tie,
+    evidence: Evidence,
+    files: Vec<FoundFile>,
+    truncated: bool,
+}
+
+fn relative_text(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn read_files(root: &Path, tags: Tags) -> (Vec<FoundFile>, bool) {
+    let mut out = Vec::new();
+    for entry in WalkDir::new(root)
+        .max_depth(MAX_DEPTH)
+        .sort_by_file_name()
+        .into_iter()
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if out.len() == MAX_FILES {
+            return (out, true);
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let relative = match entry.path().strip_prefix(root) {
+            Ok(p) if !p.as_os_str().is_empty() => relative_text(p),
+            _ => entry.file_name().to_string_lossy().to_string(),
+        };
+        out.push(FoundFile {
+            kind: classify(&relative, tags),
+            relative,
+            path: entry.path().to_path_buf(),
+            size: meta.len(),
+            modified_ms: meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as u64),
+        });
+    }
+    (out, false)
+}
+
+pub fn scan(machine: &Machine, manifest: &Manifest) -> Report {
+    let folders = Folders::default();
+    let mut report = Report::default();
+
+    let mut ties: HashMap<usize, (Tie, Evidence)> = HashMap::new();
+    let mut bases: HashMap<usize, Vec<&Install>> = HashMap::new();
+    for install in &machine.installs {
+        match identify(manifest, &folders, install) {
+            Some((at, tie, evidence)) => {
+                let entry = ties.entry(at).or_insert((tie, evidence));
+                if tie > entry.0 {
+                    *entry = (tie, evidence);
+                }
+                bases.entry(at).or_default().push(install);
+            }
+            None => report.unknown_installs.push(install.title.clone()),
+        }
+    }
+
+    let mut hits: Vec<Hit> = Vec::new();
+    for (index, environment) in machine.environments.iter().enumerate() {
+        // A prefix made for one game holds that game's saves only.
+        let owner = environment.owner.as_ref().map(|(store, id, title)| {
+            by_store_id(manifest, *store, id)
+                .map(|at| (at, Tie::Strong, Evidence::StoreId))
+                .or_else(|| {
+                    let at = manifest.by_name(title)?;
+                    let (tie, evidence) = ties
+                        .get(&at)
+                        .copied()
+                        .unwrap_or((Tie::Name, Evidence::NameOnly));
+                    Some((at, tie, evidence))
+                })
+        });
+        let games: Vec<usize> = match owner {
+            Some(Some((at, ..))) => vec![at],
+            Some(None) => continue,
+            None => (0..manifest.games.len()).collect(),
+        };
+        for at in games {
+            let game = &manifest.games[at];
+            let installed = ties.get(&at).copied();
+            let (tie, evidence) = match owner.flatten() {
+                Some((_, tie, evidence)) => (tie, evidence),
+                // A shared environment only ties to a game installed here;
+                // an unowned prefix could belong to any game.
+                None if !environment.is_prefix => {
+                    installed.unwrap_or((Tie::None, Evidence::NotInstalled))
+                }
+                None => (Tie::None, Evidence::NotInstalled),
+            };
+            for rule in &game.rules {
+                let Some((placeholder, _)) = split_template(&rule.template) else {
+                    continue;
+                };
+                // Install and Steam folders are the machine's: look once.
+                let starts: Vec<(PathBuf, Option<&Install>)> = match placeholder {
+                    "base" | "root" if index != 0 => continue,
+                    "base" => bases
+                        .get(&at)
+                        .into_iter()
+                        .flatten()
+                        .map(|i| (i.dir.clone(), Some(*i)))
+                        .collect(),
+                    "root" => machine
+                        .steam_roots
+                        .iter()
+                        .map(|r| (r.clone(), None))
+                        .collect(),
+                    _ if !rule.applies_to(environment.os) => continue,
+                    _ => match environment.places.get(placeholder) {
+                        Some(folder) => vec![(folder.clone(), None)],
+                        None => continue,
+                    },
+                };
+                for (start, install) in starts {
+                    // On Linux a Windows build runs through Proton, so its
+                    // install folder follows the Windows rules too.
+                    if placeholder == "base"
+                        && environment.os == Os::Windows
+                        && !rule.applies_to(Os::Windows)
+                    {
+                        continue;
+                    }
+                    let mut places = Places::default();
+                    if let Some((key, _)) = environment.places.folders.get_key_value(placeholder) {
+                        places.folders.insert(key, start);
+                    } else {
+                        let key = if placeholder == "base" {
+                            "base"
+                        } else {
+                            "root"
+                        };
+                        places.folders.insert(key, start);
+                    }
+                    let fill = Fill {
+                        places: &places,
+                        store_game_id: game.steam.map(|id| id.to_string()),
+                        game_dir: install
+                            .and_then(|i| i.dir.file_name())
+                            .map(|n| n.to_string_lossy().to_string()),
+                        ignore_case: environment.os == Os::Windows
+                            || matches!(placeholder, "base" | "root"),
+                    };
+                    let mut by_folder: BTreeMap<PathBuf, usize> = BTreeMap::new();
+                    for found in expand(&folders, &rule.template, &fill) {
+                        let tags = Tags {
+                            save: rule.save,
+                            config: rule.config,
+                        };
+                        let (files, truncated) = read_files(&found.path, tags);
+                        if files.is_empty() {
+                            continue;
+                        }
+                        // `gamesaves/*.sav` is one place, the folder: the
+                        // next save the game makes belongs to it too.
+                        let (found, only) = if found.path.is_file() {
+                            as_folder(found, &rule.template)
+                        } else {
+                            (found, None)
+                        };
+                        if let Some(&known) = by_folder.get(&found.path) {
+                            let hit: &mut Hit = &mut hits[known];
+                            hit.files.extend(files);
+                            hit.truncated |= truncated;
+                            continue;
+                        }
+                        by_folder.insert(found.path.clone(), hits.len());
+                        hits.push(Hit {
+                            game: at,
+                            environment: index,
+                            at: found,
+                            only,
+                            save: rule.save,
+                            config: rule.config,
+                            tie,
+                            evidence,
+                            files,
+                            truncated,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // One file belongs to a game's most exact rule: `Game` (config) keeps
+    // nothing that `Game/Saves` (save) has.
+    let mut owner_of: HashMap<(usize, PathBuf), (usize, usize)> = HashMap::new();
+    for (at, hit) in hits.iter().enumerate() {
+        // a file pattern is more exact than its whole folder
+        let depth = hit.at.path.components().count() + usize::from(hit.only.is_some());
+        let length = depth * 2 + usize::from(hit.save);
+        for file in &hit.files {
+            let real = file
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| file.path.clone());
+            let entry = owner_of.entry((hit.game, real)).or_insert((at, length));
+            if length > entry.1 {
+                *entry = (at, length);
+            }
+        }
+    }
+    for (at, hit) in hits.iter_mut().enumerate() {
+        let game = hit.game;
+        hit.files.retain(|file| {
+            let real = file
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| file.path.clone());
+            owner_of.get(&(game, real)).is_some_and(|o| o.0 == at)
+        });
+    }
+    hits.retain(|h| !h.files.is_empty());
+
+    // Who else claims each file.
+    let mut claims: HashMap<&Path, BTreeSet<usize>> = HashMap::new();
+    for hit in &hits {
+        for file in &hit.files {
+            claims.entry(&file.path).or_default().insert(hit.game);
+        }
+    }
+    let mut strong: HashSet<(usize, usize)> = HashSet::new();
+    for (at, hit) in hits.iter().enumerate() {
+        if hit.tie == Tie::Strong {
+            strong.insert((at, hit.game));
+        }
+    }
+    let strong_games: HashSet<usize> = strong.iter().map(|(_, g)| *g).collect();
+
+    let mut by_game: BTreeMap<usize, Vec<Location>> = BTreeMap::new();
+    let mut claimed: Vec<PathBuf> = Vec::new();
+    for hit in &hits {
+        claimed.push(hit.at.path.clone());
+        let rivals: BTreeSet<usize> = hit
+            .files
+            .iter()
+            .flat_map(|f| claims[f.path.as_path()].iter().copied())
+            .filter(|g| *g != hit.game)
+            .collect();
+        let strong_rival = rivals.iter().any(|g| strong_games.contains(g));
+        // The installed game with the store's id explains these files.
+        if hit.tie != Tie::Strong && strong_rival {
+            continue;
+        }
+        let mut evidence = vec![hit.evidence];
+        evidence.push(match (hit.save, hit.config) {
+            (true, _) => Evidence::SaveRule,
+            (false, true) => Evidence::ConfigRule,
+            (false, false) => Evidence::UntaggedRule,
+        });
+        let ambiguous = if hit.tie == Tie::Strong {
+            strong_rival
+        } else {
+            !rivals.is_empty()
+        };
+        if ambiguous {
+            evidence.push(Evidence::SharedPath);
+        }
+        if hit.truncated {
+            evidence.push(Evidence::Truncated);
+        }
+        let confidence = if ambiguous || hit.truncated {
+            Confidence::Low
+        } else {
+            match (hit.tie, hit.save || hit.config) {
+                (Tie::Strong, true) => Confidence::High,
+                (Tie::Strong, false) | (_, true) => Confidence::Medium,
+                (_, false) => Confidence::Low,
+            }
+        };
+        by_game.entry(hit.game).or_default().push(Location {
+            environment: machine.environments[hit.environment].label.clone(),
+            path: hit.at.path.clone(),
+            portable: hit.at.portable.clone(),
+            user_id: hit.at.user_id.clone(),
+            only: hit.only.clone(),
+            files: hit.files.clone(),
+            confidence,
+            evidence,
+            alternatives: if ambiguous {
+                rivals
+                    .iter()
+                    .take(MAX_ALTERNATIVES)
+                    .map(|g| manifest.games[*g].name.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        });
+    }
+
+    for (at, mut locations) in by_game {
+        locations.sort_by(|a, b| b.confidence.cmp(&a.confidence).then(a.path.cmp(&b.path)));
+        let game = &manifest.games[at];
+        report.detections.push(Detection {
+            game_uuid: Some(game_uuid(game)),
+            title: game.name.clone(),
+            steam_id: game.steam,
+            gog_id: game.gog,
+            installed: ties.contains_key(&at),
+            locations,
+        });
+    }
+
+    let with_saves: HashSet<&str> = report
+        .detections
+        .iter()
+        .filter(|d| d.locations.iter().any(|l| l.saves().next().is_some()))
+        .map(|d| d.title.as_str())
+        .collect();
+    let mut installed: Vec<usize> = ties.keys().copied().collect();
+    installed.sort_unstable();
+    for at in installed {
+        let game = &manifest.games[at];
+        if with_saves.contains(game.name.as_str()) {
+            continue;
+        }
+        if game.has_registry && !game.rules.iter().any(|r| r.save) {
+            report.registry_only.push(game.name.clone());
+        } else {
+            report.without_saves.push(game.name.clone());
+        }
+    }
+
+    unclaimed(machine, manifest, &folders, &claimed, &mut report);
+    report
+}
+
+/// Folders where games keep saves that no rule names. Always
+/// [`Confidence::Low`]: the user decides.
+fn unclaimed(
+    machine: &Machine,
+    manifest: &Manifest,
+    folders: &Folders,
+    claimed: &[PathBuf],
+    report: &mut Report,
+) {
+    const PLACES: &[(&str, &str, usize)] = &[
+        ("home", "Saved Games", 1),
+        ("winSavedGames", "", 1),
+        ("winDocuments", "My Games", 1),
+        ("home", "AppData/LocalLow", 2),
+        ("xdgConfig", "unity3d", 2),
+    ];
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for environment in &machine.environments {
+        let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+        for (place, below, depth) in PLACES {
+            let Some(root) = environment
+                .places
+                .get(place)
+                .and_then(|p| folders.find(p, below, true))
+            else {
+                continue;
+            };
+            let prefix = if below.is_empty() {
+                format!("<{place}>")
+            } else {
+                format!("<{place}>/{below}")
+            };
+            let mut level = vec![(root, prefix)];
+            for _ in 0..*depth {
+                level = level
+                    .iter()
+                    .flat_map(|(dir, portable)| {
+                        folders
+                            .names(dir)
+                            .into_iter()
+                            .map(|n| (dir.join(&n), format!("{portable}/{n}")))
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|(p, _)| p.is_dir())
+                    .collect();
+            }
+            candidates.extend(level);
+        }
+        // Unreal Engine: %LOCALAPPDATA%/<project>/Saved/SaveGames
+        if let Some(local) = environment.places.get("winLocalAppData") {
+            for name in folders.names(local) {
+                if let Some(path) = folders.find(&local.join(&name), "Saved/SaveGames", true) {
+                    candidates.push((path, format!("<winLocalAppData>/{name}/Saved/SaveGames")));
+                }
+            }
+        }
+        for (path, portable) in candidates {
+            if claimed
+                .iter()
+                .any(|c| c.starts_with(&path) || path.starts_with(c))
+                || !seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone()))
+            {
+                continue;
+            }
+            let (files, truncated) = read_files(&path, Tags::default());
+            if !files.iter().any(|f| looks_like_save(&f.relative))
+                && !portable.ends_with("/Saved/SaveGames")
+                || files.is_empty()
+            {
+                continue;
+            }
+            let name = if let Some(project) = portable.strip_suffix("/Saved/SaveGames") {
+                project.rsplit('/').next().unwrap_or("").to_string()
+            } else {
+                portable.rsplit('/').next().unwrap_or("").to_string()
+            };
+            let suggestion = manifest.by_name(&name).or_else(|| manifest.by_dir(&name));
+            let mut evidence = vec![Evidence::LooksLikeSave];
+            if suggestion.is_some() {
+                evidence.push(Evidence::NameOnly);
+            }
+            if truncated {
+                evidence.push(Evidence::Truncated);
+            }
+            report.detections.push(Detection {
+                game_uuid: None,
+                title: name,
+                steam_id: None,
+                gog_id: None,
+                installed: false,
+                locations: vec![Location {
+                    environment: environment.label.clone(),
+                    path,
+                    portable,
+                    user_id: None,
+                    only: None,
+                    files,
+                    confidence: Confidence::Low,
+                    evidence,
+                    alternatives: suggestion
+                        .map(|at| manifest.games[at].name.clone())
+                        .into_iter()
+                        .collect(),
+                }],
+            });
+        }
+    }
+}
