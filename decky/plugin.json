@@ -1,0 +1,11 @@
+{
+  "name": "Game Hub",
+  "author": "Game Hub",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["saves", "sync", "google-drive"],
+    "description": "Quét save và đồng bộ với Windows qua Google Drive.",
+    "image": ""
+  }
+}

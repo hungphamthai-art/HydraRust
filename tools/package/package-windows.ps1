@@ -105,7 +105,7 @@ if (-not $SkipBuild) {
   # argument '-'")
   $profileArgs = @()
   if (-not $DebugBuild) { $profileArgs += "--release" }
-  & cargo build --locked -p hydra-gpui -p hydra-overlay-hook -p hydra-overlay-vulkan -p hydra-achievement-hook @profileArgs
+  & cargo build --locked -p hydra-gpui -p hub-sync -p hydra-overlay-hook -p hydra-overlay-vulkan -p hydra-achievement-hook @profileArgs
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
   if (-not $Skip32BitLibraries) {
     $installedTargets = @(& rustup target list --installed)
@@ -175,12 +175,31 @@ if (-not $crt) { throw "no Visual C++ runtime in $vs\VC\Redist\MSVC\$redistVersi
 foreach ($dll in "msvcp140", "vcruntime140", "vcruntime140_1") { Copy-Item (Join-Path $crt.FullName "$dll.dll") $app }
 "Visual C++ runtime {0} from {1}" -f $redistVersion, $crt.FullName
 Copy-Item (Join-Path $repo "binaries\7z.exe"), (Join-Path $repo "binaries\7z.dll") $app
+# Game Hub's save sync, with the rclone and the game list it uses, each a
+# pinned download checked against its hash
+$sync = Join-Path $TargetDir "$profileDir\gamehub-sync.exe"
+if (-not (Test-Path $sync)) { throw "no save sync at $sync" }
+Copy-Item $sync $app
+$downloads = Join-Path $OutDir "hub-downloads"
+New-Item -ItemType Directory -Force $downloads | Out-Null
+$rcloneName = "rclone-v1.76.1-windows-amd64"
+foreach ($file in @(
+    @{ Name = "$rcloneName.zip"; Url = "https://github.com/rclone/rclone/releases/download/v1.76.1/$rcloneName.zip"; Hash = "dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8" },
+    @{ Name = "manifest.yaml"; Url = "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/d880842fa49590e496ee78e2139c9cc87dc55e64/data/manifest.yaml"; Hash = "2acf2e49bf8a98bafec20c92e6a2010a748bf58b78e3168e5b59548a17341c97" }
+  )) {
+  $to = Join-Path $downloads $file.Name
+  Invoke-WebRequest -Uri $file.Url -OutFile $to
+  if ((Get-FileHash -Algorithm SHA256 $to).Hash -ne $file.Hash) { throw "$($file.Name): hash mismatch" }
+}
+Expand-Archive -Force (Join-Path $downloads "$rcloneName.zip") $downloads
+Copy-Item (Join-Path $downloads "$rcloneName\rclone.exe"), (Join-Path $downloads "manifest.yaml") $app
 # Hydra's license and notice (Apache 2.0, sections 4(a) and 4(d))
 Copy-Item (Join-Path $repo "LICENSE"), (Join-Path $repo "NOTICE") $app
 # The third-party license texts, in licenses\ beside the executable (NOTICE
 # lists them). Legendary's are in legendary\ below.
 $licenses = Join-Path $app "licenses"
 New-Item -ItemType Directory -Force $licenses | Out-Null
+Copy-Item (Join-Path $repo "decky\RCLONE-LICENSE") (Join-Path $licenses "rclone-LICENSE.txt")
 # 7-Zip (7z.exe and 7z.dll are 26.06), and the LGPL text its license points to
 Copy-Item (Join-Path $repo "binaries\7-Zip-License-26.06.txt") (Join-Path $licenses "7-Zip-License.txt")
 Copy-Item (Join-Path $repo "binaries\7-Zip-NOTICE.txt"), (Join-Path $repo "binaries\LGPL-2.1.txt") $licenses

@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Makes the zip Decky Loader installs (Settings > Developer > Install from zip).
+
+package.py --sync <gamehub-sync> --rclone <rclone folder> --manifest <manifest.yaml> --out <zip>
+
+Run `npm ci && npm run build` first.
+"""
+
+import argparse
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+FOLDER = "GameHub"
+NOTICE = """bin/rclone: rclone (https://rclone.org), MIT License, see RCLONE-LICENSE.
+bin/manifest.yaml: ludusavi-manifest (https://github.com/mtkennerly/ludusavi-manifest),
+MIT License, Copyright (c) 2020 Matthew T. Kennerly.
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("sync", "rclone", "manifest", "out"):
+        parser.add_argument(f"--{name}", type=Path, required=True)
+    args = parser.parse_args()
+    files = {
+        "plugin.json": (HERE / "plugin.json", 0o644),
+        "package.json": (HERE / "package.json", 0o644),
+        "main.py": (HERE / "main.py", 0o644),
+        "dist/index.js": (HERE / "dist/index.js", 0o644),
+        "LICENSE": (HERE.parent / "LICENSE", 0o644),
+        "RCLONE-LICENSE": (HERE / "RCLONE-LICENSE", 0o644),
+        "bin/gamehub-sync": (args.sync, 0o755),
+        "bin/rclone": (args.rclone, 0o755),
+        "bin/manifest.yaml": (args.manifest, 0o644),
+    }
+    missing = [str(path) for path, _ in files.values() if not path.is_file()]
+    if missing:
+        sys.exit("missing: " + ", ".join(missing))
+    json.loads((HERE / "plugin.json").read_text(encoding="utf-8"))
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(args.out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as out:
+
+        def add(name, data, mode):
+            entry = zipfile.ZipInfo(f"{FOLDER}/{name}", (2026, 1, 1, 0, 0, 0))
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            entry.create_system = 3  # Unix, so that the mode is kept
+            entry.external_attr = (0o100000 | mode) << 16
+            out.writestr(entry, data)
+
+        for name, (path, mode) in files.items():
+            add(name, path.read_bytes(), mode)
+        add("NOTICE", NOTICE, 0o644)
+    print(f"{args.out} ({args.out.stat().st_size >> 20} MB)")
+
+
+if __name__ == "__main__":
+    main()

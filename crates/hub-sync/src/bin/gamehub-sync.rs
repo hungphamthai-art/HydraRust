@@ -221,6 +221,10 @@ impl App {
             {
                 return Ok(());
             }
+            if self.options.store.is_none() && !self.drive().is_connected() {
+                std::thread::sleep(LOOK_EVERY);
+                continue;
+            }
             let now = self.machine().is_ok_and(|m| is_playing(&all, &m));
             if playing && !now {
                 std::thread::sleep(AFTER_GAME);

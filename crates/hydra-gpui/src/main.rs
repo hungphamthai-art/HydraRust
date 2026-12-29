@@ -623,6 +623,7 @@ fn main() {
                 // the newest release's notes, once per release
                 whats_new::schedule(cx);
                 recap_takeover::schedule(cx);
+                services::hub_sync::start();
                 // Game Hub runs beside Hydra: services::electron_cleanup, which
                 // uninstalls the older app, is never started
             };

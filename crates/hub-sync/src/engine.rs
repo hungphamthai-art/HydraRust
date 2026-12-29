@@ -431,7 +431,7 @@ impl<'a> Engine<'a> {
         let (game, system) = key.split_once('/').unwrap_or((key, ""));
         let heads: Vec<&str> = history.heads().iter().map(|v| v.id.as_str()).collect();
         let mut versions: Vec<&Version> = history.versions.values().collect();
-        versions.sort_by(|a, b| b.created_ms.cmp(&a.created_ms));
+        versions.sort_by_key(|v| std::cmp::Reverse(v.created_ms));
         let index = self.index_of(game);
         GameStatus {
             game: game.into(),

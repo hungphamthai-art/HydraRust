@@ -1,0 +1,225 @@
+"""Game Hub's Decky backend: runs gamehub-sync and passes its answers on.
+
+Everything about saves is decided in gamehub-sync, the program the Windows app
+uses too. This file only starts it, as the user, never as root.
+"""
+
+import asyncio
+import json
+import os
+import shutil
+import signal
+import stat
+
+import decky
+
+PROGRAMS = ("gamehub-sync", "rclone", "manifest.yaml")
+SIGN_IN_SECONDS = 600
+COMMAND_SECONDS = 900
+BUSY_RETRIES = 20
+
+
+class Plugin:
+    async def _main(self):
+        self.watcher = None
+        self.watch_task = None
+        self.sign_in = None
+        self.bin = self._programs()
+        if self._settings().get("auto", True):
+            self._start_watch()
+
+    async def _unload(self):
+        await self._stop_watch()
+        await self.cancel_connect()
+
+    # ---- the programs
+
+    def _programs(self):
+        """The bin folder; a copy when the installer dropped the execute bit
+        and the plugin folder can't be changed."""
+        packed = os.path.join(decky.DECKY_PLUGIN_DIR, "bin")
+        runnable = [os.path.join(packed, name) for name in PROGRAMS[:2]]
+        if all(os.access(path, os.X_OK) for path in runnable):
+            return packed
+        own = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "bin")
+        os.makedirs(own, exist_ok=True)
+        for name in PROGRAMS:
+            source, target = os.path.join(packed, name), os.path.join(own, name)
+            shutil.copyfile(source, target + ".new")
+            os.chmod(target + ".new", stat.S_IRWXU)
+            os.replace(target + ".new", target)
+        return own
+
+    def _environment(self):
+        env = dict(os.environ)
+        # Decky's own bundled libraries must not reach other programs
+        for name in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH"):
+            env.pop(name, None)
+        env["HOME"] = decky.DECKY_USER_HOME
+        env["XDG_CONFIG_HOME"] = os.path.join(decky.DECKY_USER_HOME, ".config")
+        return env
+
+    async def _start(self, *args):
+        return await asyncio.create_subprocess_exec(
+            os.path.join(self.bin, "gamehub-sync"),
+            *args,
+            "--json",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=self._environment(),
+            cwd=decky.DECKY_USER_HOME,
+            # a group of its own, so that rclone stops with it
+            start_new_session=True,
+            limit=16 * 1024 * 1024,
+        )
+
+    @staticmethod
+    async def _stop(process):
+        if process is None or process.returncode is not None:
+            return
+        for sign in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(process.pid, sign)
+            except ProcessLookupError:
+                return
+            try:
+                await asyncio.wait_for(process.wait(), 5)
+                return
+            except asyncio.TimeoutError:
+                continue
+
+    async def _run(self, *args):
+        """The program's answer: its JSON, {} when it says nothing, or
+        {"error": ...}."""
+        for _ in range(BUSY_RETRIES):
+            process = await self._start(*args)
+            try:
+                output, _ = await asyncio.wait_for(process.communicate(), COMMAND_SECONDS)
+            except asyncio.TimeoutError:
+                await self._stop(process)
+                return {"error": "timeout"}
+            lines = output.decode("utf-8", "replace").strip().splitlines()
+            try:
+                answer = json.loads(lines[-1]) if lines else {}
+            except json.JSONDecodeError:
+                answer = {"error": "unreadable answer"}
+            if process.returncode != 0 and "error" not in answer:
+                answer = {"error": f"exit {process.returncode}"}
+            # the background sync has the save folder: wait for it
+            if not str(answer.get("error", "")).startswith("busy:"):
+                return answer
+            await asyncio.sleep(1)
+        return answer
+
+    # ---- settings
+
+    def _settings_file(self):
+        return os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
+
+    def _settings(self):
+        try:
+            with open(self._settings_file(), encoding="utf-8") as file:
+                return json.load(file)
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    # ---- the background sync
+
+    def _start_watch(self):
+        if self.watch_task is None or self.watch_task.done():
+            self.watch_task = asyncio.create_task(self._watch())
+
+    async def _stop_watch(self):
+        if self.watch_task is not None:
+            self.watch_task.cancel()
+            self.watch_task = None
+        await self._stop(self.watcher)
+        self.watcher = None
+
+    async def _watch(self):
+        while True:
+            info = await self._run("info")
+            if not info.get("connected"):
+                await asyncio.sleep(15)
+                continue
+            self.watcher = await self._start("watch")
+            async for line in self.watcher.stdout:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("error"):
+                    decky.logger.warning("sync: %s", event["error"])
+                await decky.emit("synced", event)
+            await self.watcher.wait()
+            await asyncio.sleep(10)
+
+    # ---- called by the page
+
+    async def info(self):
+        answer = await self._run("info")
+        answer["auto"] = self._settings().get("auto", True)
+        return answer
+
+    async def set_auto(self, on: bool):
+        os.makedirs(decky.DECKY_PLUGIN_SETTINGS_DIR, exist_ok=True)
+        with open(self._settings_file(), "w", encoding="utf-8") as file:
+            json.dump({**self._settings(), "auto": bool(on)}, file)
+        if on:
+            self._start_watch()
+        else:
+            await self._stop_watch()
+
+    async def status(self):
+        return await self._run("status")
+
+    async def sync(self):
+        return await self._run("sync")
+
+    async def choose(self, game: str, system: str, version: str):
+        return await self._run("choose", game, system, *([version] if version else []))
+
+    async def confirm(self, game: str):
+        return await self._run("confirm", game)
+
+    async def ignore(self, game: str):
+        return await self._run("ignore", game)
+
+    async def connect(self):
+        """Starts the sign-in and answers with the page to open; "connected"
+        is sent when the user is done."""
+        await self.cancel_connect()
+        self.sign_in = await self._start("connect")
+        try:
+            line = await asyncio.wait_for(self.sign_in.stdout.readline(), 20)
+            answer = json.loads(line)
+        except (asyncio.TimeoutError, json.JSONDecodeError):
+            await self.cancel_connect()
+            return {"error": "no sign-in page"}
+        if "open" in answer:
+            asyncio.create_task(self._finish_sign_in(self.sign_in))
+        return answer
+
+    async def _finish_sign_in(self, process):
+        try:
+            output, _ = await asyncio.wait_for(process.communicate(), SIGN_IN_SECONDS)
+        except asyncio.TimeoutError:
+            await self._stop(process)
+            return
+        if process is not self.sign_in:
+            return
+        self.sign_in = None
+        error = None
+        if process.returncode != 0:
+            error = "sign-in was not finished"
+            for line in output.decode("utf-8", "replace").splitlines():
+                try:
+                    error = json.loads(line).get("error", error)
+                except json.JSONDecodeError:
+                    pass
+        await decky.emit("connected", {"error": error})
+
+    async def cancel_connect(self):
+        process, self.sign_in = self.sign_in, None
+        await self._stop(process)

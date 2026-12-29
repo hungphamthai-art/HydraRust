@@ -167,10 +167,14 @@ impl Rclone {
             .lines()
             .map_while(std::result::Result::ok)
         {
-            if let Some(at) = line.find("http://127.0.0.1:")
+            // an earlier line names the redirect address, without "auth?state="
+            let page = line
+                .split_whitespace()
+                .find(|w| w.starts_with("http://127.0.0.1:") && w.contains("/auth?state="));
+            if let Some(page) = page
                 && let Some(open) = open.take()
             {
-                open(line[at..].split_whitespace().next().unwrap_or_default());
+                open(page);
             }
         }
         let output = child.wait_with_output().map_err(|e| e.to_string())?;
