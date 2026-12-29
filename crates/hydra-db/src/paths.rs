@@ -5,6 +5,7 @@ use std::path::PathBuf;
 /// Game Hub's data folder. The installed Hydra's is `hydralauncher-native`:
 /// the two apps must never open one database.
 pub const APP_FOLDER: &str = "gamehub";
+const INSTALLED_HYDRA_FOLDER: &str = "hydralauncher-native";
 
 /// The Electron app's `userData` folder (`hydralauncher` in the platform's
 /// config folder). `HYDRA_ELECTRON_USER_DATA` overrides it (the data folder
@@ -31,7 +32,7 @@ pub fn installed_hydra_user_data() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("GAMEHUB_IMPORT_FROM") {
         return Some(PathBuf::from(path));
     }
-    platform_config_dir().map(|dir| dir.join("hydralauncher-native"))
+    platform_config_dir().map(|dir| dir.join(INSTALLED_HYDRA_FOLDER))
 }
 
 /// `hydra-db`, or `hydra-db-staging` when the API URL says staging.
