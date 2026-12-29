@@ -14,7 +14,7 @@ const PULLS_URL: &str = "https://api.github.com/repos/hydralauncher/hydra/pulls?
 const BUILDS_URL: &str = "https://builds.hydralauncher.gg";
 const PARALLEL_READS: usize = 16;
 const SHORT_COMMIT_LENGTH: usize = 9;
-const WINDOWS_PROGRAM: &str = "Hydra Neo.exe";
+const WINDOWS_PROGRAM: &str = "Game Hub.exe";
 const READY_FILE: &str = ".ready";
 
 #[derive(Deserialize)]

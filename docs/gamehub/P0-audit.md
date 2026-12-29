@@ -70,13 +70,10 @@ Ubuntu 24.04, Rust 1.100.1, `cargo build --locked --workspace`, không sửa sou
    `restore.rs` gọi API Hydra và yêu cầu thuê bao. Google Drive sẽ là một
    backend riêng sau một trait lưu trữ. Backend Hydra Cloud và kiểm tra thuê bao
    của nó giữ nguyên.
-2. **API Hydra không nằm trong source.** Build từ source thì URL API trống, nên
-   Danh mục, tài khoản, bạn bè, thành tích online không có dữ liệu. Muốn dùng API
-   chính thức trong bản fork cần hỏi nhóm Hydra.
-3. **Fork đang dùng chung danh tính với Hydra đã cài:** thư mục dữ liệu
-   `hydralauncher-native`, `hydra-neo`, giao thức `hydralauncher://`, tên trong
-   kho khóa. Phải tách trước khi chạy fork trên máy có Hydra, nếu không hai app
-   dùng chung một database. Đây là việc đầu tiên của P1.
+2. **API Hydra không nằm trong source,** nhưng trang hướng dẫn build có ghi địa
+   chỉ. P1 dùng địa chỉ đó (xem `P1-fork.md`).
+3. **Bản gốc dùng chung danh tính với Hydra đã cài** (thư mục dữ liệu, overlay,
+   giao thức, kho khóa). Đã tách ở P1.
 4. **Ludusavi không tự chuyển save giữa hệ điều hành.** Tính năng chuyển đổi
    Windows và Wine của nó đang ở mức thử nghiệm và chỉ cho file, không cho
    registry. Ta giữ bảng ánh xạ riêng (`hub-discovery/src/mapping.rs`).

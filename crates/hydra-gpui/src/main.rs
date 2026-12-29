@@ -2,7 +2,7 @@
 //!
 //!   hydra [--size 1600x1000] [--locale pt-BR] [--game steam:1091500]
 //!
-//! Data: `HYDRA_USER_DATA`, else `<config>/hydralauncher-native`, imported
+//! Data: `HYDRA_USER_DATA`, else `<config>/gamehub`, imported
 //! from the Electron app's data on first run (that data is never written).
 //! Benchmark flags: --auto-scroll --frames <csv> --quit-after <s>
 //! --native-backdrop --hover X,Y --lightbox --modal --video-height <px>
@@ -610,8 +610,8 @@ fn main() {
                 // the newest release's notes, once per release
                 whats_new::schedule(cx);
                 recap_takeover::schedule(cx);
-                // the Electron app, uninstalled once this one runs (Windows)
-                services::electron_cleanup::start();
+                // Game Hub runs beside Hydra: services::electron_cleanup, which
+                // uninstalls the older app, is never started
             };
             match &window {
                 // a next-frame callback runs as a frame starts: the second one

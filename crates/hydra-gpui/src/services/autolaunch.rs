@@ -2,7 +2,7 @@
 //!
 //! - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value
 //!   `Hydra` = `"<exe>"` plus ` --hidden` when "start minimized" is on.
-//! - Linux: `~/.config/autostart/Hydra.desktop` (`Exec=<exe> --hidden`).
+//! - Linux: `~/.config/autostart/Game Hub.desktop` (`Exec=<exe> --hidden`).
 //! - macOS: a login item through System Events (`hidden` property).
 //!
 //! Dev builds don't touch the OS: a login item pointing at `target\debug`
@@ -11,13 +11,13 @@
 
 /// The login items' name, the same one the Electron app used, so both apps
 /// write the same entry.
-pub const APP_NAME: &str = "Hydra";
+pub const APP_NAME: &str = "Game Hub";
 
 #[cfg(windows)]
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 #[cfg(windows)]
-const RUN_NAME: &str = "Hydra Neo";
+const RUN_NAME: &str = "Game Hub";
 
 #[cfg(windows)]
 const STARTUP_APPROVED_KEY: &str =
@@ -204,7 +204,7 @@ fn legacy_neo_entry(key: &winreg::RegKey, exe: &str) -> std::io::Result<bool> {
                     || std::path::Path::new(path)
                         .file_name()
                         .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.eq_ignore_ascii_case("Hydra Neo.exe")))
+                        .is_some_and(|name| name.eq_ignore_ascii_case("Game Hub.exe")))
         }))
 }
 

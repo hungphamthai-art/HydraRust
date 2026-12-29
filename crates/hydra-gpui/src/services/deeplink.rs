@@ -268,8 +268,13 @@ pub(crate) fn registered_to_this_exe() -> bool {
 
 /// Registers the `hydralauncher://` handler. Only installed builds register:
 /// a dev build would take the links away from the installed app.
+///
+/// Game Hub never does: the links belong to the installed Hydra. Sign-in and
+/// Steam's return page are read in the app's own window, and shortcuts name
+/// this executable, so neither needs the handler.
 pub fn register_protocol() {
-    if !installed() {
+    const OWNS_LINKS: bool = false;
+    if !OWNS_LINKS || !installed() {
         return;
     }
     #[cfg(windows)]

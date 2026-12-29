@@ -8,7 +8,7 @@
 //!   shows again.
 //! - Linux: the Unity launcher API, the
 //!   `com.canonical.Unity.LauncherEntry.Update` signal for
-//!   `application://hydra-neo.desktop` (docks such as Dash to Dock and
+//!   `application://gamehub.desktop` (docks such as Dash to Dock and
 //!   Plank show it).
 //! - macOS: the dock tile's badge label (not done here: no AppKit bindings
 //!   in this crate).
@@ -176,7 +176,7 @@ mod linux {
     use zbus::zvariant::Value;
 
     /// The app's desktop entry (tools/package/package-linux.sh).
-    const APP_URI: &str = "application://hydra-neo.desktop";
+    const APP_URI: &str = "application://gamehub.desktop";
 
     pub fn update(count: u32) -> zbus::Result<()> {
         let connection = zbus::blocking::Connection::session()?;

@@ -56,6 +56,7 @@ const LAUNCHERS: &[&str] = &[
     "lutris",
     "hydra",
     "hydraneo",
+    "gamehub",
     "bottles",
     "playnitedesktopapp",
     "playnitefullscreenapp",

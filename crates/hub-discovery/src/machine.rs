@@ -408,8 +408,14 @@ impl Machine {
             out.add_lutris(&home.join(lutris));
         }
         // Hydra's prefixes are named by the game's Steam id.
-        let hydra = home.join(".config/hydralauncher-native/wine-prefixes");
-        for entry in std::fs::read_dir(hydra).into_iter().flatten().flatten() {
+        let prefixes = ["gamehub", "hydralauncher-native"]
+            .map(|app| home.join(".config").join(app).join("wine-prefixes"));
+        for entry in prefixes
+            .iter()
+            .flat_map(std::fs::read_dir)
+            .flatten()
+            .flatten()
+        {
             let id = entry.file_name().to_string_lossy().to_string();
             if id.parse::<u64>().is_ok() {
                 out.environments.extend(prefix_environments(

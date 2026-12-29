@@ -72,11 +72,9 @@ impl Config {
         let releases_feed = match std::env::var("HYDRA_UPDATE_RELEASES_FEED") {
             Ok(url) if url.trim() == "off" => None,
             Ok(url) if !url.trim().is_empty() => Some(url.trim().to_string()),
-            _ => {
-                let api = hydra_core::config::release_api_url();
-                let api = api.trim().trim_end_matches('/');
-                (!api.is_empty()).then(|| format!("{api}/neo/releases"))
-            }
+            // Game Hub: the API's feed ships Hydra itself, which would replace
+            // this app. Updates only come from a feed set on purpose.
+            _ => None,
         };
         Ok(Config {
             releases_feed,

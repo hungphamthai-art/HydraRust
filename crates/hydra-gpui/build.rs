@@ -122,7 +122,7 @@ BEGIN
       VALUE "FileVersion", "{version}"
       VALUE "InternalName", "Hydra"
       VALUE "LegalCopyright", "Copyright © HYDRA SOFTWARE LTDA"
-      VALUE "OriginalFilename", "Hydra Neo.exe"
+      VALUE "OriginalFilename", "Game Hub.exe"
       VALUE "ProductName", "Hydra"
       VALUE "ProductVersion", "{version}"
     END

@@ -55,7 +55,7 @@ fn point_logs() {
         return;
     };
     let folder = PathBuf::from(local)
-        .join("hydra-neo")
+        .join("gamehub")
         .join("achievement-hook");
     let path = folder.join(LOGS_POINTER);
     let text = logs.to_string_lossy();
