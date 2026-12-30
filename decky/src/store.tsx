@@ -416,7 +416,7 @@ function Downloads() {
         )}
         {one.step === "done" && !one.error && (
           <Button disabled={busy} open={() => act(one, () => chooseFile(one))}>
-            Chọn file khác
+            File khác
           </Button>
         )}
         {one.step === "done" && job && (
@@ -681,7 +681,7 @@ export function Store() {
         change={show}
         options={[
           ["find", "Tìm"],
-          ["loading", "Đang tải"],
+          ["loading", "Tải"],
           ["library", "Thư viện"],
           ["files", "Thư mục"],
           ["setup", "Nguồn"],

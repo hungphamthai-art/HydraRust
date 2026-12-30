@@ -108,7 +108,7 @@ export function Button(props: {
 /** A choice between a few views. */
 export function Tabs<T extends string>(props: { value: T; options: [T, string][]; change: (value: T) => void }) {
   return (
-    <Focusable style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+    <Focusable style={{ display: "flex", gap: "5px" }}>
       {props.options.map(([value, label]) => (
         <Press
           key={value}
