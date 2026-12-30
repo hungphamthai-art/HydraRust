@@ -9,7 +9,7 @@ use hub_discovery::machine::{Environment, Install, Machine};
 use hub_discovery::manifest::{Manifest, Os};
 use hub_discovery::mapping::{Target, target};
 use hub_discovery::process::{self, Process};
-use hub_discovery::scan::{Confidence, Detection, Location, by_store_id, game_uuid, scan};
+use hub_discovery::scan::{Confidence, Detection, Location, by_store_id, chosen, game_uuid, scan};
 use serde::Serialize;
 
 use crate::model::{
@@ -87,7 +87,19 @@ pub struct Outcome {
     pub restored: Vec<String>,
     /// The cloud could not be reached; everything local is still true.
     pub offline: Option<String>,
+    /// Installed games no save was found for.
+    pub without_saves: Vec<Missing>,
     pub last_sync_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Missing {
+    pub game: String,
+    pub title: String,
+    pub steam_id: Option<u64>,
+    /// Its saves are in the Windows registry, which is not supported.
+    pub in_registry: bool,
 }
 
 struct Local {
@@ -197,7 +209,27 @@ impl<'a> Engine<'a> {
     }
 
     /// This device's saves, one per game and system.
-    fn local(&self, detections: Vec<Detection>, only: Option<&str>) -> BTreeMap<String, Local> {
+    fn local(&self, mut detections: Vec<Detection>, only: Option<&str>) -> BTreeMap<String, Local> {
+        // the user's folder replaces whatever was found
+        detections.retain(|d| {
+            d.game_uuid
+                .as_ref()
+                .is_none_or(|g| !self.state.folders.contains_key(g))
+        });
+        for (game, path) in &self.state.folders {
+            let Some(index) = self.index_of(game) else {
+                continue;
+            };
+            let known = &self.manifest.games[index];
+            detections.push(Detection {
+                game_uuid: Some(game.clone()),
+                title: known.name.clone(),
+                steam_id: known.steam,
+                gog_id: known.gog,
+                installed: true,
+                locations: vec![chosen(self.machine, &self.installs_of(game), path)],
+            });
+        }
         let mut out: BTreeMap<String, Local> = BTreeMap::new();
         for detection in detections {
             let Some(game) = detection.game_uuid.clone() else {
@@ -213,7 +245,8 @@ impl<'a> Engine<'a> {
                 let environment = &self.machine.environments[location.environment_index];
                 // an install folder is looked at once for the whole computer; on
                 // Linux it holds the Windows build when the game has a prefix
-                let through_proton = location.portable.starts_with("<base>")
+                let through_proton = (location.portable.starts_with("<base>")
+                    || location.portable == "<custom>")
                     && self.home_for(&game, "windows").is_ok();
                 let system = if through_proton {
                     "windows"
@@ -502,6 +535,7 @@ impl<'a> Engine<'a> {
             device_id: self.state.device_id.clone(),
             device_name: self.state.device_name.clone(),
             created_ms,
+            chosen: self.state.folders.contains_key(game),
             files: local.files.clone(),
         };
         let outbox = self.folder.join("outbox");
@@ -602,8 +636,14 @@ impl<'a> Engine<'a> {
             if places.contains_key(&file.place) {
                 continue;
             }
+            let picked = self.state.folders.get(game);
             let path = if let Some(path) = known.get(&file.place) {
                 path.to_path_buf()
+            } else if let Some(path) = picked {
+                // an empty folder the user just picked
+                path.clone()
+            } else if file.place.portable == "<custom>" {
+                return Err("choose-folder".into());
             } else {
                 match target(
                     &self.manifest.games[index],
@@ -626,6 +666,13 @@ impl<'a> Engine<'a> {
             };
             places.insert(&file.place, path);
         }
+
+        if places.len() > 1 && self.state.folders.contains_key(game) {
+            return Err("this save has several folders; let the app find them".into());
+        }
+        let remember = (version.chosen && places.len() == 1)
+            .then(|| places.values().next().cloned())
+            .flatten();
 
         let staging = self.folder.join("inbox");
         let _ = std::fs::remove_dir_all(&staging);
@@ -673,6 +720,9 @@ impl<'a> Engine<'a> {
             .join(format!("{}-{system}", now_ms()));
         place::replace(&files, &remove, &backup)?;
         let _ = std::fs::remove_dir_all(&staging);
+        if let Some(folder) = remember {
+            self.state.folders.insert(game.into(), folder);
+        }
         self.state.base.insert(key.into(), version.id.clone());
         self.save_state()
     }
@@ -680,10 +730,34 @@ impl<'a> Engine<'a> {
     /// Looks, and with `act` also uploads and restores what is safe to.
     pub fn sync(&mut self, only: Option<&str>, act: bool) -> Result<Outcome> {
         let mut outcome = Outcome::default();
-        if let Err(error) = self.store.pull(VERSIONS, &self.cloud_folder()) {
+        // before one game starts, only its own versions matter
+        let pulled = match only {
+            Some(game) if is_safe_id(game) => self.store.pull(
+                &format!("{VERSIONS}/{game}"),
+                &self.cloud_folder().join(game),
+            ),
+            _ => self.store.pull(VERSIONS, &self.cloud_folder()),
+        };
+        if let Err(error) = pulled {
             outcome.offline = Some(error);
         }
         let report = scan(self.machine, self.manifest);
+        outcome.without_saves = report
+            .without_saves
+            .iter()
+            .map(|t| (t, false))
+            .chain(report.registry_only.iter().map(|t| (t, true)))
+            .filter_map(|(title, in_registry)| {
+                let known = self.manifest.games.iter().find(|g| g.name == *title)?;
+                Some(Missing {
+                    game: game_uuid(known),
+                    title: title.clone(),
+                    steam_id: known.steam,
+                    in_registry,
+                })
+            })
+            .filter(|m| !self.state.folders.contains_key(&m.game))
+            .collect();
         let local = self.local(report.detections, only);
         let histories = self.histories();
         let empty = History::default();

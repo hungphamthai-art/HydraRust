@@ -1,0 +1,224 @@
+//! One device's sync, put together: the game list, this computer with the
+//! Hydra library, Google Drive, and the engine.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use hub_discovery::machine::{LibraryGame, Machine};
+use hub_discovery::manifest::Manifest;
+use hub_discovery::process;
+
+use crate::engine::{Engine, Outcome};
+use crate::model::{Result, read_json, write_json};
+use crate::store::{Client, Folder, Rclone, Store, rclone_program};
+
+const MANIFEST_URL: &str =
+    "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml";
+const MANIFEST_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const LIBRARY: &str = "library.json";
+
+pub struct Session {
+    pub folder: PathBuf,
+    /// Another home folder than this user's (tests).
+    pub home: Option<PathBuf>,
+    /// A folder instead of Google Drive.
+    pub store: Option<PathBuf>,
+    pub name: Option<String>,
+    /// See [`Rclone::quick`].
+    pub quick: bool,
+    manifest: Option<Manifest>,
+}
+
+pub fn computer_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "?".into())
+}
+
+/// Where the app and the Decky plugin keep the sync's state: the same place,
+/// so that one sign-in is enough on a device.
+pub fn default_folder() -> Result<PathBuf> {
+    Ok(dirs::config_dir()
+        .ok_or("no config folder")?
+        .join("gamehub")
+        .join("sync"))
+}
+
+impl Session {
+    pub fn new(folder: PathBuf) -> Result<Session> {
+        std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        Ok(Session {
+            folder,
+            home: None,
+            store: None,
+            name: None,
+            quick: false,
+            manifest: None,
+        })
+    }
+
+    pub fn drive(&self) -> Rclone {
+        Rclone {
+            quick: self.quick,
+            ..Rclone::drive(self.folder.join("rclone.conf"))
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.store.is_some() || self.drive().is_connected()
+    }
+
+    fn open_store(&self) -> Result<Box<dyn Store>> {
+        if let Some(folder) = &self.store {
+            return Ok(Box::new(Folder(folder.clone())));
+        }
+        let drive = self.drive();
+        if !drive.is_connected() {
+            return Err("not-connected: sign in to Google Drive first".into());
+        }
+        Ok(Box::new(drive))
+    }
+
+    /// The Hydra library, written by the app: its database is the app's
+    /// alone while it runs, and the Decky plugin needs the games too.
+    pub fn set_library(&self, games: &[LibraryGame]) -> Result<()> {
+        write_json(&self.folder.join(LIBRARY), &games)
+    }
+
+    /// Ludusavi's list: the downloaded one, else the one in the package.
+    fn load_manifest(&self) -> Result<Manifest> {
+        let own = self.folder.join("manifest.yaml");
+        let fresh = std::fs::metadata(&own)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < MANIFEST_MAX_AGE));
+        if !fresh && self.store.is_none() {
+            let new = self.folder.join("manifest.new");
+            let mut command = std::process::Command::new(rclone_program());
+            crate::store::without_window(&mut command);
+            let done = command
+                .args([
+                    "copyurl",
+                    MANIFEST_URL,
+                    "--contimeout",
+                    "10s",
+                    "--retries",
+                    "1",
+                ])
+                .arg(&new)
+                .output();
+            // only a list that reads replaces the old one
+            if done.is_ok_and(|o| o.status.success())
+                && let Ok(text) = std::fs::read_to_string(&new)
+                && let Ok(manifest) = Manifest::parse(&text)
+                && manifest.games.len() > 1_000
+            {
+                let _ = std::fs::rename(&new, &own);
+                return Ok(manifest);
+            }
+            let _ = std::fs::remove_file(&new);
+        }
+        let packaged = std::env::current_exe()
+            .ok()
+            .and_then(|e| Some(e.parent()?.join("manifest.yaml")));
+        for path in [Some(own), packaged].into_iter().flatten() {
+            if let Ok(text) = std::fs::read_to_string(&path)
+                && let Ok(manifest) = Manifest::parse(&text)
+            {
+                return Ok(manifest);
+            }
+        }
+        Err("the game list could not be downloaded".into())
+    }
+
+    /// This computer with the library, and the game list with the library's
+    /// own games.
+    pub fn machine(&mut self) -> Result<Machine> {
+        if self.manifest.is_none() {
+            self.manifest = Some(self.load_manifest()?);
+        }
+        let mut machine = match &self.home {
+            Some(home) => Some(Machine::linux(home)),
+            None => Machine::current(),
+        }
+        .ok_or("no home folder")?;
+        let games: Vec<LibraryGame> = read_json(&self.folder.join(LIBRARY))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if let Some(manifest) = &mut self.manifest {
+            machine.add_library(&games, manifest);
+        }
+        Ok(machine)
+    }
+
+    pub fn with_engine<T>(&mut self, work: impl FnOnce(&mut Engine) -> Result<T>) -> Result<T> {
+        let store = self.open_store()?;
+        let machine = self.machine()?;
+        let manifest = self.manifest.as_ref().ok_or("no game list")?;
+        let mut engine = Engine::open(
+            &self.folder,
+            store.as_ref(),
+            &machine,
+            manifest,
+            process::list()?,
+        )?;
+        if let Some(name) = &self.name {
+            engine.state.device_name = name.clone();
+        } else if engine.state.device_name.is_empty() {
+            engine.state.device_name = computer_name();
+        }
+        work(&mut engine)
+    }
+
+    pub fn sync(&mut self, only: Option<&str>, act: bool) -> Result<Outcome> {
+        self.with_engine(|engine| engine.sync(only, act))
+    }
+
+    /// The user says what a found save is: this game's, or not to be synced.
+    pub fn link(&mut self, game: &str, wanted: bool) -> Result<()> {
+        self.with_engine(|engine| {
+            let state = &mut engine.state;
+            let (to, from) = if wanted {
+                (&mut state.confirmed, &mut state.ignored)
+            } else {
+                (&mut state.ignored, &mut state.confirmed)
+            };
+            from.remove(game);
+            to.insert(game.to_string());
+            engine.save_state()
+        })
+    }
+
+    /// Uses `path` as a game's save folder; `None` goes back to what is found.
+    pub fn set_folder(&mut self, game: &str, path: Option<&Path>) -> Result<()> {
+        self.with_engine(|engine| {
+            match path {
+                Some(path) if !path.is_dir() || path.components().count() < 3 => {
+                    return Err("this folder can't be a save folder".into());
+                }
+                Some(path) => {
+                    engine.state.folders.insert(game.into(), path.into());
+                    engine.state.ignored.remove(game);
+                }
+                None => {
+                    engine.state.folders.remove(game);
+                }
+            }
+            engine.save_state()
+        })
+    }
+
+    /// The Google client file in the Downloads folder.
+    pub fn find_client() -> Option<PathBuf> {
+        dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+            .and_then(|d| Client::find(&d))
+    }
+
+    pub fn connect(&self, client: &Path, open: impl FnOnce(&str)) -> Result<()> {
+        self.drive().connect(&Client::read(client)?, open)
+    }
+}

@@ -195,6 +195,20 @@ impl Manifest {
         Ok(out)
     }
 
+    /// Adds a game the manifest doesn't know (one of the user's library).
+    pub fn add(&mut self, game: Game) -> usize {
+        let at = self.games.len();
+        if let Some(id) = game.steam {
+            self.steam.entry(id).or_insert(at);
+        }
+        self.names
+            .entry(normalize(&game.name))
+            .or_default()
+            .push(at);
+        self.games.push(game);
+        at
+    }
+
     pub fn by_steam(&self, id: u64) -> Option<usize> {
         self.steam.get(&id).copied()
     }

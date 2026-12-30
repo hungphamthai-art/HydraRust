@@ -50,6 +50,8 @@ pub enum Evidence {
     SharedPath,
     /// No rule: the folder only looks like a save.
     LooksLikeSave,
+    /// The user picked the folder.
+    ChosenByUser,
     /// Too many files: the list is cut and must not be backed up as it is.
     Truncated,
 }
@@ -549,6 +551,53 @@ pub fn scan(machine: &Machine, manifest: &Manifest) -> Report {
 
     unclaimed(machine, manifest, &folders, &claimed, &mut report);
     report
+}
+
+/// The folder the user picked for a game. `<custom>` when nothing on another
+/// device could stand for it: each device then has its own folder.
+pub fn chosen(machine: &Machine, installs: &[&Install], path: &Path) -> Location {
+    let mut best: Option<(usize, usize, String)> = None;
+    for (index, environment) in machine.environments.iter().enumerate() {
+        for (place, folder) in &environment.places.folders {
+            let depth = folder.components().count();
+            if let Ok(below) = path.strip_prefix(folder)
+                && !below.as_os_str().is_empty()
+                && best.as_ref().is_none_or(|b| depth > b.0)
+            {
+                best = Some((depth, index, format!("<{place}>/{}", relative_text(below))));
+            }
+        }
+    }
+    let in_game = installs.iter().find_map(|install| {
+        let below = path.strip_prefix(&install.dir).ok()?;
+        (!below.as_os_str().is_empty()).then(|| format!("<base>/{}", relative_text(below)))
+    });
+    let (environment_index, portable) = match (in_game, best) {
+        (Some(portable), _) => (0, portable),
+        (None, Some((_, index, portable))) => (index, portable),
+        (None, None) => (0, "<custom>".into()),
+    };
+    let tags = Tags {
+        save: true,
+        config: false,
+    };
+    let (files, truncated) = read_files(path, tags);
+    let mut evidence = vec![Evidence::ChosenByUser];
+    if truncated {
+        evidence.push(Evidence::Truncated);
+    }
+    Location {
+        environment: machine.environments[environment_index].label.clone(),
+        environment_index,
+        path: path.to_path_buf(),
+        portable,
+        user_id: None,
+        only: None,
+        files,
+        confidence: Confidence::High,
+        evidence,
+        alternatives: Vec::new(),
+    }
 }
 
 /// Folders where games keep saves that no rule names. Always

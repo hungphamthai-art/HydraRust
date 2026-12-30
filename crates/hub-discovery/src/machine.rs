@@ -6,11 +6,11 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::expand::Places;
-use crate::manifest::Os;
+use crate::manifest::{Game, Manifest, Os};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -216,7 +216,98 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
+/// A game of the Hydra library, with what the user linked to it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LibraryGame {
+    pub shop: String,
+    pub object_id: String,
+    pub title: String,
+    pub executable: Option<PathBuf>,
+    pub prefix: Option<PathBuf>,
+}
+
+/// The install folder of an executable: the one the manifest names, else the
+/// first above the folders engines put executables in.
+fn install_root(executable: &Path, names: &[String]) -> Option<PathBuf> {
+    const INNER: &[&str] = &[
+        "bin", "bin32", "bin64", "binaries", "win32", "win64", "wingdk", "x64", "x86", "retail",
+        "game", "release", "system",
+    ];
+    let folder = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let named = executable
+        .ancestors()
+        .skip(1)
+        .find(|a| folder(a).is_some_and(|f| names.iter().any(|n| n.to_lowercase() == f)));
+    if let Some(root) = named {
+        return Some(root.to_path_buf());
+    }
+    let mut root = executable.parent()?;
+    while folder(root).is_some_and(|f| INNER.contains(&f.as_str())) {
+        // a drive or the home folder is never a game's
+        match root.parent() {
+            Some(up) if up.components().count() > 2 => root = up,
+            _ => break,
+        }
+    }
+    Some(root.to_path_buf())
+}
+
 impl Machine {
+    /// The library's games: what the user linked says which game a folder
+    /// is. Games the manifest doesn't know are added to it.
+    pub fn add_library(&mut self, games: &[LibraryGame], manifest: &mut Manifest) {
+        for game in games {
+            let steam = (game.shop == "steam")
+                .then(|| game.object_id.parse::<u64>().ok())
+                .flatten();
+            let at = steam
+                .and_then(|id| manifest.by_steam(id))
+                .or_else(|| steam.is_none().then(|| manifest.by_name(&game.title))?);
+            let at = at.unwrap_or_else(|| {
+                manifest.add(Game {
+                    name: game.title.clone(),
+                    steam,
+                    ..Game::default()
+                })
+            });
+            if let Some(prefix) = &game.prefix {
+                for environment in prefix_environments(
+                    prefix,
+                    &game.title,
+                    Some((Store::Hydra, game.object_id.clone(), game.title.clone())),
+                ) {
+                    let home = environment.places.get("home").cloned();
+                    if !self
+                        .environments
+                        .iter()
+                        .any(|e| e.places.get("home").cloned() == home)
+                    {
+                        self.environments.push(environment);
+                    }
+                }
+            }
+            let root = game
+                .executable
+                .as_deref()
+                .and_then(|e| install_root(e, &manifest.games[at].install_dirs))
+                .filter(|r| r.is_dir());
+            if let Some(dir) = root
+                && !self
+                    .installs
+                    .iter()
+                    .any(|i| same(std::slice::from_ref(&i.dir), &dir))
+            {
+                self.installs.push(Install {
+                    store: Store::Hydra,
+                    id: steam.map(|id| id.to_string()),
+                    title: game.title.clone(),
+                    dir,
+                });
+            }
+        }
+    }
+
     fn add_steam(&mut self, steam: &Path) {
         if !steam.join("steamapps").is_dir() || same(&self.steam_roots, steam) {
             return;

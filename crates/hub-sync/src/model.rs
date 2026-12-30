@@ -1,7 +1,7 @@
 //! What is stored in the cloud and on this device.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -51,6 +51,10 @@ pub struct Version {
     pub device_id: String,
     pub device_name: String,
     pub created_ms: u64,
+    /// From a folder the user picked: another device has to remember where
+    /// it put it, since no rule names it.
+    #[serde(default)]
+    pub chosen: bool,
     pub files: Vec<SavedFile>,
 }
 
@@ -128,6 +132,8 @@ pub struct State {
     /// Games the user linked by hand (Medium and Low finds).
     pub confirmed: BTreeSet<String>,
     pub ignored: BTreeSet<String>,
+    /// The save folder the user picked for a game, instead of what was found.
+    pub folders: BTreeMap<String, PathBuf>,
     /// `<game>/<system>` -> the version the files here were last equal to.
     pub base: BTreeMap<String, String>,
     pub last_sync_ms: u64,

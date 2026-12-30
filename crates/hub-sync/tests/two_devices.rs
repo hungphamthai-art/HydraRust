@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use hub_discovery::machine::Machine;
+use hub_discovery::machine::{LibraryGame, Machine};
 use hub_discovery::manifest::Manifest;
 use hub_discovery::process::Process;
 use hub_sync::engine::{Engine, GameStatus, Outcome, Status};
@@ -22,18 +22,26 @@ const MANIFEST: &str = r#"
     "<winAppData>/StardewValley/Saves": { tags: [save], when: [{ os: windows }] }
     "<xdgConfig>/StardewValley/Saves": { tags: [save], when: [{ os: linux }] }
   steam: { id: 413150 }
+"Portable Quest":
+  files: { "<base>/Saves/*.sav": { tags: [save], when: [{ os: windows }] } }
+  steam: { id: 777 }
 "#;
 const ACCOUNT: &str = "76561198000000001";
 
 struct Device {
     root: TempDir,
     windows: bool,
+    library: Vec<LibraryGame>,
 }
 
 impl Device {
     fn new(windows: bool) -> Device {
         let root = TempDir::new().unwrap();
-        let device = Device { root, windows };
+        let device = Device {
+            root,
+            windows,
+            library: Vec::new(),
+        };
         for (id, name) in [(1245620, "ELDEN RING"), (413150, "Stardew Valley")] {
             let apps = device.steam().join("steamapps");
             fs::create_dir_all(apps.join("common").join(name)).unwrap();
@@ -86,8 +94,8 @@ impl Device {
         processes: Vec<Process>,
         work: impl FnOnce(&mut Engine) -> T,
     ) -> T {
-        let manifest = Manifest::parse(MANIFEST).unwrap();
-        let machine = if self.windows {
+        let mut manifest = Manifest::parse(MANIFEST).unwrap();
+        let mut machine = if self.windows {
             Machine::windows(
                 self.root.path(),
                 &self.root.path().join("Users/me"),
@@ -96,6 +104,7 @@ impl Device {
         } else {
             Machine::linux(self.root.path())
         };
+        machine.add_library(&self.library, &mut manifest);
         let mut engine =
             Engine::open(&self.state(), store, &machine, &manifest, processes).unwrap();
         engine.state.device_name = if self.windows { "PC" } else { "Bazzite" }.into();
@@ -427,4 +436,94 @@ fn a_crash_in_the_middle_is_undone() {
     );
     assert_eq!(fs::read_to_string(&a).unwrap(), "old a");
     assert_eq!(fs::read_to_string(&b).unwrap(), "old b");
+}
+
+fn hydra_game(shop: &str, id: &str, title: &str, exe: &Path, prefix: Option<&Path>) -> LibraryGame {
+    put(exe, "x");
+    LibraryGame {
+        shop: shop.into(),
+        object_id: id.into(),
+        title: title.into(),
+        executable: Some(exe.into()),
+        prefix: prefix.map(Path::to_path_buf),
+    }
+}
+
+/// A game Hydra installed: not in Steam's library, known by what the user
+/// linked in the app.
+#[test]
+fn a_hydra_game_is_known_without_steam() {
+    let mut w = world();
+    let pc = w.pc.root.path().join("Games/Portable Quest");
+    let exe = pc.join("Binaries/Win64/quest.exe");
+    w.pc.library = vec![hydra_game("steam", "777", "Portable Quest", &exe, None)];
+    put(&pc.join("Saves/one.sav"), "from the pc");
+    let deck = w.deck.root.path().join("Games/elsewhere");
+    let prefix = w.deck.root.path().join("prefixes/777");
+    fs::create_dir_all(prefix.join("drive_c/users/steamuser/Documents")).unwrap();
+    let exe = deck.join("quest.exe");
+    w.deck.library = vec![hydra_game(
+        "steam",
+        "777",
+        "Portable Quest",
+        &exe,
+        Some(&prefix),
+    )];
+
+    assert_eq!(w.pc.sync(&w.store).uploaded, ["Portable Quest"]);
+    assert_eq!(w.deck.sync(&w.store).restored, ["Portable Quest"]);
+    assert_eq!(
+        fs::read_to_string(deck.join("Saves/one.sav")).unwrap(),
+        "from the pc"
+    );
+    let all = w.deck.sync(&w.store);
+    let game = all
+        .games
+        .iter()
+        .find(|g| g.title == "Portable Quest")
+        .unwrap();
+    assert_eq!(game.status, Status::Synced);
+}
+
+/// No rule anywhere names the save: the user picks the folder on one device
+/// and the other finds its place by itself.
+#[test]
+fn a_picked_folder_follows_to_the_other_device() {
+    let mut w = world();
+    let title = "Homemade Game";
+    let documents = w.pc.root.path().join("Users/me/Documents");
+    put(&documents.join("HomeData/slot1.dat"), "made here");
+    put(&documents.join("HomeData/logs/run.log"), "noise");
+    let exe = w.pc.root.path().join("Games/Home/home.exe");
+    w.pc.library = vec![hydra_game("custom", "id", title, &exe, None)];
+    let prefix = w.deck.root.path().join("prefixes/home");
+    let there = prefix.join("drive_c/users/steamuser/Documents/HomeData");
+    fs::create_dir_all(there.parent().unwrap()).unwrap();
+    let exe = w.deck.root.path().join("Games/Home/home.exe");
+    w.deck.library = vec![hydra_game("custom", "id", title, &exe, Some(&prefix))];
+
+    let before = w.pc.sync(&w.store);
+    let missing = before.without_saves.iter().find(|m| m.title == title);
+    let game = missing
+        .expect("listed as a game without a save")
+        .game
+        .clone();
+    w.pc.with(&w.store, Vec::new(), |e| {
+        e.state.folders.insert(game, documents.join("HomeData"));
+        e.save_state().unwrap();
+    });
+    assert_eq!(w.pc.sync(&w.store).uploaded, [title]);
+    assert_eq!(w.deck.sync(&w.store).restored, [title]);
+    assert_eq!(
+        fs::read_to_string(there.join("slot1.dat")).unwrap(),
+        "made here"
+    );
+    assert!(!there.join("logs").exists(), "logs are not a save");
+
+    // and back
+    put(&there.join("slot1.dat"), "played there");
+    assert_eq!(w.deck.sync(&w.store).uploaded, [title]);
+    assert_eq!(w.pc.sync(&w.store).restored, [title]);
+    let back = fs::read_to_string(documents.join("HomeData/slot1.dat")).unwrap();
+    assert_eq!(back, "played there");
 }

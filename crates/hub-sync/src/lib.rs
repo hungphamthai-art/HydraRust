@@ -7,9 +7,11 @@
 //! versions are two is a conflict, and both are still there.
 //!
 //! [`engine`] decides and acts, [`store`] talks to Google Drive through
-//! rclone, [`place`] puts files on disk so that a crash can be undone.
+//! rclone, [`session`] puts them together for the app and the Decky plugin,
+//! [`place`] puts files on disk so that a crash can be undone.
 
 pub mod engine;
 pub mod model;
 pub mod place;
+pub mod session;
 pub mod store;

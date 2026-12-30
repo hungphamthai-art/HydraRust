@@ -78,6 +78,8 @@ pub struct Rclone {
     pub config: PathBuf,
     /// `gamehub:GameHub`, or a folder.
     pub root: String,
+    /// Gives up fast when the network is down: a game waits for it.
+    pub quick: bool,
 }
 
 /// rclone beside this program (both packages carry it), else on the PATH.
@@ -94,32 +96,63 @@ pub fn rclone_program() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
+/// Windows opens a console for a program started from an app without one.
+pub(crate) fn without_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
 impl Rclone {
     pub fn drive(config: PathBuf) -> Rclone {
         Rclone {
             program: rclone_program(),
             config,
             root: format!("{REMOTE}:{FOLDER}"),
+            quick: false,
         }
     }
 
     fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.arg("--config").arg(&self.config);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
+        without_window(&mut command);
         command.stdin(Stdio::null());
         command
     }
 
     fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let patience = if self.quick {
+            [
+                "--retries",
+                "1",
+                "--low-level-retries",
+                "2",
+                "--contimeout",
+                "5s",
+                "--timeout",
+                "15s",
+            ]
+        } else {
+            [
+                "--retries",
+                "3",
+                "--low-level-retries",
+                "10",
+                "--contimeout",
+                "15s",
+                "--timeout",
+                "60s",
+            ]
+        };
         let output = self
             .command()
-            .args(["--retries", "3", "--contimeout", "15s", "--timeout", "60s"])
+            .args(patience)
             .args(args)
             .output()
             .map_err(|e| format!("rclone: {e}"))?;
@@ -137,6 +170,14 @@ impl Rclone {
             Some(3) => format!("not-found: {last}"),
             _ => format!("rclone: {last}"),
         })
+    }
+
+    /// Forgets the sign-in on this device. What is in Drive stays.
+    pub fn disconnect(&self) -> Result<()> {
+        match std::fs::remove_file(&self.config) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        }
     }
 
     pub fn is_connected(&self) -> bool {
