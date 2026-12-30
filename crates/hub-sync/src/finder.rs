@@ -184,6 +184,13 @@ impl Finder {
         if process::role(&process.name) != Role::Other {
             return false;
         }
+        // in another game's prefix
+        if let (Some(own), Some(prefix)) = (&self.prefix, &process.prefix)
+            && own != prefix
+            && self.machine.shortcuts.iter().any(|(_, p)| p == prefix)
+        {
+            return false;
+        }
         let inside = |folder: &Path| {
             process
                 .executable

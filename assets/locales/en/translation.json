@@ -7845,7 +7845,14 @@
     "copies": "{{count}} saves on this computer",
     "in_use": "In use",
     "error_gone": "It is not there any more.",
-    "error_two": "Two places have the same save. Choose one."
+    "error_two": "Two places have the same save. Choose one.",
+    "game_ready": "Its save is safe in Drive.",
+    "game_ready_local": "It has a save. It goes to Drive when you close the game.",
+    "game_searching": "Looking for where this game saves…",
+    "game_found": "Its save was found.",
+    "game_needs_you": "Its save needs a decision from you in Game Hub.",
+    "game_written": "It has just saved. The save goes to Drive when you close the game.",
+    "game_missing": "No save was found. Choose it on the Saves page."
   },
   "hub_update": {
     "title": "Updates",
@@ -7910,6 +7917,9 @@
     "cancel": "Cancel",
     "save": "Save",
     "more": "Show more",
-    "empty": "Nothing yet. Games you play outside Steam appear here by themselves."
+    "empty": "Nothing yet. Games you play outside Steam appear here by themselves.",
+    "unlocked": "Achievement: {{name}}",
+    "reached": "{{game}}: achievement unlocked",
+    "reached_before": "{{game}}: achievements you had before"
   }
 }

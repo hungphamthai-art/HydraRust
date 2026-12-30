@@ -267,7 +267,49 @@ pub fn install_root(executable: &Path, names: &[String]) -> Option<PathBuf> {
     Some(root.to_path_buf())
 }
 
+/// Folders that hold more than one game's files.
+pub fn is_shared(dir: &Path) -> bool {
+    const SHARED: &[&str] = &[
+        "downloads",
+        "desktop",
+        "documents",
+        "games",
+        "program files",
+        "program files (x86)",
+        "programs",
+        "roms",
+        "emulators",
+        "applications",
+        "drive_c",
+        "bin",
+    ];
+    dir.components().count() < 3
+        || dir
+            .file_name()
+            .is_some_and(|n| SHARED.contains(&n.to_string_lossy().to_lowercase().as_str()))
+}
+
+/// Stands for the folder of a game that has none of its own.
+const NO_FOLDER: &str = "gamehub-no-folder";
+
 impl Machine {
+    /// A folder with another game's folder in it is a collection: a program
+    /// in it says nothing about which game it is.
+    fn drop_collections(&mut self) {
+        let dirs: Vec<PathBuf> = self.installs.iter().map(|i| i.dir.clone()).collect();
+        for install in &mut self.installs {
+            let holds_others = dirs.iter().any(|d| {
+                *d != install.dir && d.starts_with(&install.dir) && !d.ends_with(NO_FOLDER)
+            });
+            if matches!(install.store, Store::Folder | Store::Hydra)
+                && (is_shared(&install.dir) || holds_others)
+                && !install.dir.ends_with(NO_FOLDER)
+            {
+                install.dir = install.dir.join(NO_FOLDER);
+            }
+        }
+    }
+
     /// The library's games: what the user linked says which game a folder
     /// is. Games the manifest doesn't know are added to it.
     pub fn add_library(&mut self, games: &[LibraryGame], manifest: &mut Manifest) {
@@ -320,6 +362,7 @@ impl Machine {
                 });
             }
         }
+        self.drop_collections();
     }
 
     /// Games the user added to Steam by hand. The name is the user's: it
@@ -360,7 +403,7 @@ impl Machine {
                 .and_then(|exe| install_root(&exe, &[]))
                 .filter(|d| d.is_dir() && d.components().count() > 3)
                 // no folder of its own: still a game the user has
-                .unwrap_or_else(|| prefix.join("drive_c/gamehub-no-folder"));
+                .unwrap_or_else(|| prefix.join("drive_c").join(NO_FOLDER));
             if !self
                 .installs
                 .iter()
@@ -374,6 +417,7 @@ impl Machine {
                 });
             }
         }
+        self.drop_collections();
     }
 
     fn add_steam(&mut self, steam: &Path) {

@@ -194,7 +194,7 @@ pub(crate) fn device(folder: &Path) -> Result<Device> {
         }
     };
     let name = Some(state.device_name)
-        .filter(|n| !n.is_empty())
+        .filter(|n| !matches!(n.as_str(), "" | "?"))
         .unwrap_or_else(computer_name);
     Ok(Device {
         id,
@@ -332,6 +332,7 @@ pub fn history(folder: &Path) -> Vec<Entry> {
         );
     };
     for path in device_folders(folder) {
+        let mut name = String::new();
         let mut months: Vec<PathBuf> = std::fs::read_dir(&path)
             .into_iter()
             .flatten()
@@ -343,10 +344,18 @@ pub fn history(folder: &Path) -> Vec<Entry> {
                         .is_some_and(|n| n != "edits.json" && n != "trophies.json")
             })
             .collect();
-        months.sort();
+        // the newest first: a device may have been given another name
+        months.sort_by(|a, b| b.cmp(a));
         // one damaged file doesn't hide the others
         for month in months {
-            if let Ok(Some(month)) = read_json::<Month>(&month) {
+            if let Ok(Some(mut month)) = read_json::<Month>(&month) {
+                if name.is_empty() {
+                    name.clone_from(&month.device.name);
+                    if month.device.id == own.id {
+                        name.clone_from(&own.name);
+                    }
+                }
+                month.device.name.clone_from(&name);
                 for event in month.events {
                     add(event, &month.device);
                 }
@@ -567,28 +576,6 @@ struct Known {
     dir: Option<PathBuf>,
 }
 
-/// Folders that hold more than one game's files.
-fn is_shared(dir: &Path) -> bool {
-    const SHARED: &[&str] = &[
-        "downloads",
-        "desktop",
-        "documents",
-        "games",
-        "program files",
-        "program files (x86)",
-        "programs",
-        "roms",
-        "emulators",
-        "applications",
-        "drive_c",
-        "bin",
-    ];
-    dir.components().count() < 3
-        || dir
-            .file_name()
-            .is_some_and(|n| SHARED.contains(&n.to_string_lossy().to_lowercase().as_str()))
-}
-
 /// The games of this computer that Steam doesn't count.
 #[derive(Clone, Debug, Default)]
 pub struct Games {
@@ -613,7 +600,7 @@ impl Games {
                 Some(Known {
                     title: g.title.clone(),
                     steam: steam_of(g),
-                    dir: machine::install_root(&executable, &[]).filter(|d| !is_shared(d)),
+                    dir: machine::install_root(&executable, &[]).filter(|d| !machine::is_shared(d)),
                     executable: Some(executable),
                 })
             })
@@ -635,7 +622,7 @@ impl Games {
                         machine::Store::Gog | machine::Store::Epic | machine::Store::Lutris
                     )
                 })
-                .filter(|i| !is_shared(&i.dir) && !in_steam(&i.dir.join("x")))
+                .filter(|i| !machine::is_shared(&i.dir) && !in_steam(&i.dir.join("x")))
                 .map(|i| Known {
                     title: i.title.clone(),
                     steam: None,

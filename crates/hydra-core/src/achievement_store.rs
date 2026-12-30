@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use hydra_db::{Db, keys};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::api::{ApiError, Conditional, HydraApi, Options};
 

@@ -41,9 +41,39 @@ const memory: { real: Record<number, number>; shown: Record<number, number> } = 
 const plain = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 const minutes = (app: Overview) => Number(app.minutes_playtime_forever) || 0;
 
+/** Numbers the program and the pages have seen, for a Steam whose lists are
+ * elsewhere than expected. */
+const seen = new Set<number>();
+
 function shortcuts(): Overview[] {
-  const apps: Overview[] = (window as any).appStore?.allApps ?? [];
-  return apps.filter((app) => app?.app_type === SHORTCUT);
+  const { appStore, collectionStore } = window as any;
+  const lists = [
+    () => appStore?.allApps,
+    () => collectionStore?.allAppsCollection?.allApps,
+    () => collectionStore?.deckDesktopApps?.allApps,
+    () => [...(collectionStore?.deckDesktopApps?.apps?.values?.() ?? [])],
+    () => [...(appStore?.m_mapApps?.values?.() ?? [])],
+    () => [...seen].map((id) => appStore?.GetAppOverviewByAppID?.(id)),
+  ];
+  const found = new Map<number, Overview>();
+  for (const list of lists) {
+    try {
+      for (const app of list() ?? []) {
+        if (app?.app_type === SHORTCUT && !found.has(app.appid)) found.set(app.appid, app);
+      }
+    } catch {
+      // that list isn't in this Steam
+    }
+  }
+  return [...found.values()];
+}
+
+let sendAgain: () => Promise<void> = async () => undefined;
+/** A game's page is open: its own hours are known for sure now. */
+export async function steamTimeOf(appid: number): Promise<void> {
+  if (seen.has(appid)) return;
+  seen.add(appid);
+  await sendAgain();
 }
 
 /** Steam's own number, also while ours is shown. */
@@ -92,6 +122,7 @@ export function startSteamTime(): () => void {
   const load = async () => {
     on = (await getSettings().catch(() => undefined))?.steam ?? true;
     games = (await getTimeline().catch(() => undefined))?.summary?.games ?? games;
+    games.forEach((game) => game.shortcuts.forEach((id) => seen.add(id)));
     apply();
   };
   const send = async () => {
@@ -110,8 +141,13 @@ export function startSteamTime(): () => void {
     }
     await load();
   };
+  sendAgain = send;
   // Steam fills its list a while after it starts
-  const first = setTimeout(send, 15000);
+  const first = setTimeout(async () => {
+    // the program's own numbers first, then what Steam has on them
+    await load();
+    await send();
+  }, 8000);
   const again = setInterval(apply, 20000);
   const played = addEventListener("played", send);
   const synced = addEventListener("synced", load);

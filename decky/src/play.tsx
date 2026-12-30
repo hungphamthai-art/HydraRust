@@ -30,6 +30,7 @@ import {
   FaWindows,
 } from "react-icons/fa";
 
+import { steamTimeOf } from "./steamtime";
 import {
   AMBER,
   BLUE,
@@ -423,7 +424,7 @@ const plain = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, ""
 function Badge() {
   const { appid } = useParams<{ appid: string }>();
   const [settings, setSettings] = useState<Settings>();
-  const { timeline } = useTimeline();
+  const { timeline, load } = useTimeline();
   const [save, setSave] = useState("");
   const id = toNumber(appid);
   const title = (window as any).appStore?.GetAppOverviewByAppID?.(id)?.display_name ?? "";
@@ -434,6 +435,9 @@ function Badge() {
       watchers.delete(setSettings);
     };
   }, []);
+  useEffect(() => {
+    if (id) steamTimeOf(id).then(load, () => undefined);
+  }, [id, load]);
   useEffect(() => {
     // the last sync's answer: nothing is looked up for a badge
     getLive().then(

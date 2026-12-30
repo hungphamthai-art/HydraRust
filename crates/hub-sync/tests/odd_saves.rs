@@ -10,7 +10,7 @@ use hub_discovery::machine::{LibraryGame, Machine};
 use hub_discovery::manifest::Manifest;
 use hub_discovery::process::Process;
 use hub_discovery::shortcuts::Shortcut;
-use hub_sync::engine::{Engine, Outcome};
+use hub_sync::engine::{Engine, Outcome, Status};
 use hub_sync::finder::Finder;
 use hub_sync::store::Folder;
 use tempfile::TempDir;
@@ -205,4 +205,58 @@ fn saves_in_strange_places_are_offered() {
     );
     let names: Vec<&str> = seen.unknown.iter().map(|u| u.name.as_str()).collect();
     assert_eq!(names, ["Profiles"], "{:#?}", seen.unknown);
+}
+
+/// One game's program lies in the folder that all the others are in too.
+#[test]
+fn a_folder_of_games_is_nobodys() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let steam = home.join(".local/share/Steam");
+    let games = home.join("Games");
+    let pfx = |id: u32| steam.join(format!("steamapps/compatdata/{id}/pfx"));
+    std::fs::create_dir_all(games.join("God of War")).unwrap();
+    std::fs::write(games.join("zelda.exe"), "").unwrap();
+    std::fs::write(games.join("God of War/GoW.exe"), "").unwrap();
+    let mut list = Vec::new();
+    for (id, title, exe) in [
+        (3_000_000_001, "Zelda Like", "zelda.exe"),
+        (3_000_000_002, "Axe Like", "God of War/GoW.exe"),
+    ] {
+        let save = pfx(id)
+            .join("drive_c/users/steamuser/Saved Games")
+            .join(title);
+        std::fs::create_dir_all(&save).unwrap();
+        std::fs::write(save.join("1.sav"), title).unwrap();
+        list.push(hub_discovery::shortcuts::Shortcut {
+            id,
+            title: title.into(),
+            command: format!("\"{}\"\n", games.join(exe).display()),
+        });
+    }
+    let mut manifest = Manifest::default();
+    let mut machine = Machine::linux(home);
+    machine.steam_roots = vec![steam.clone()];
+    machine.add_shortcuts(&list, &mut manifest);
+    assert!(machine.installs.iter().all(|i| i.dir != games));
+    let running = vec![Process {
+        pid: 9,
+        name: "GoW.exe".into(),
+        executable: Some(games.join("God of War/GoW.exe")),
+        prefix: Some(pfx(3_000_000_002)),
+        ..Process::default()
+    }];
+    let cloud = home.join("cloud");
+    std::fs::create_dir_all(&cloud).unwrap();
+    let store = Folder(cloud);
+    let mut engine =
+        Engine::open(&home.join("state"), &store, &machine, &manifest, running).unwrap();
+    let outcome = engine.sync(None, false).unwrap();
+    let of = |title: &str| {
+        let game = outcome.games.iter().find(|g| g.title == title);
+        game.unwrap_or_else(|| panic!("{title}: {:?}", outcome.without_saves))
+            .status
+    };
+    assert_eq!(of("Axe Like"), Status::Busy);
+    assert_ne!(of("Zelda Like"), Status::Busy);
 }

@@ -4,20 +4,19 @@
 //! It syncs when the app starts, after a library game closes, before one
 //! starts, and every ten minutes in between.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use hub_discovery::machine::{LibraryGame, Machine};
 use hub_discovery::process;
+use hub_sync::companion::{Companion, Note, Step, sync_games};
 use hub_sync::engine::{Live, Outcome, Phase, Status};
-use hub_sync::finder::{self, Finder, Finding, Step};
+use hub_sync::finder::{self, Finding, Step as FindStep};
 use hub_sync::model::{read_json, write_json};
-use hub_sync::play;
-use hub_sync::session::{Session, default_folder};
+use hub_sync::play::{self, Games};
+use hub_sync::session::{Session, cached, default_folder};
 use hydra_db::{Db, keys};
-use hydra_launch::watcher::{self, Lifecycle};
 use serde_json::{Value, json};
 
 use crate::app::{tr, tr_with};
@@ -27,6 +26,7 @@ use crate::ui_thread;
 const SYNC_EVERY: Duration = Duration::from_secs(10 * 60);
 /// The game's own last writes come first.
 const AFTER_GAME: Duration = Duration::from_secs(8);
+const GAMES_AGE: Duration = Duration::from_secs(60);
 /// The Decky plugin may be syncing on this device.
 const BUSY_RETRIES: usize = 20;
 /// How long a game's start waits for a sync that is under way.
@@ -60,8 +60,6 @@ struct Shared {
     view: Mutex<View>,
     /// The conflicts already told, so that each is said once.
     told: Mutex<Vec<String>>,
-    /// The library games that run now.
-    open: Mutex<HashSet<String>>,
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
@@ -134,9 +132,12 @@ pub fn start(db: Arc<Db>) {
         .flatten()
         .and_then(|s| s.get("auto")?.as_bool())
         .unwrap_or(true);
+    // what the last looks found: the page has something at once
+    let known = cached(&folder);
     let first = View {
         connected: session.is_connected(),
         auto,
+        outcome: (known.full_ms > 0).then(|| Arc::new(known.outcome)),
         ..View::default()
     };
     let shared = Shared {
@@ -145,7 +146,6 @@ pub fn start(db: Arc<Db>) {
         session: Mutex::new(session),
         view: Mutex::new(first),
         told: Mutex::default(),
-        open: Mutex::default(),
     };
     if SHARED.set(shared).is_err() {
         return;
@@ -161,21 +161,6 @@ pub fn start(db: Arc<Db>) {
             });
         }));
     }
-    watcher::add_lifecycle_hook(|event, key, record| {
-        let Some(shared) = SHARED.get() else {
-            return;
-        };
-        if event == Lifecycle::Opened {
-            lock(&shared.open).insert(key.to_string());
-            follow(shared, key, record);
-        } else {
-            lock(&shared.open).remove(key);
-            std::thread::spawn(|| {
-                std::thread::sleep(AFTER_GAME);
-                automatic();
-            });
-        }
-    });
     let counting = std::thread::Builder::new()
         .name("play-time".into())
         .spawn(count_play_time);
@@ -187,13 +172,7 @@ pub fn start(db: Arc<Db>) {
         .spawn(|| {
             // the app's own start comes first
             std::thread::sleep(Duration::from_secs(5));
-            if !view().auto {
-                refresh();
-            }
-            loop {
-                automatic();
-                std::thread::sleep(SYNC_EVERY);
-            }
+            keep_watch();
         });
     if let Err(error) = started {
         log::error!("[Save sync] start: {error}");
@@ -212,10 +191,28 @@ fn count_play_time() {
         log::warn!("[Play time] {error}");
     }
     ui_thread::invoke(crate::pages::timeline::changed);
-    play::Tracker::new(&shared.folder).follow(Machine::current, || {
-        ui_thread::invoke(crate::pages::timeline::changed);
-        std::thread::spawn(sync_history);
-    });
+    play::Tracker::new(&shared.folder).follow(
+        Machine::current,
+        || {
+            ui_thread::invoke(crate::pages::timeline::changed);
+            std::thread::spawn(sync_history);
+        },
+        |news| {
+            ui_thread::invoke(move |cx| {
+                crate::pages::timeline::changed(cx);
+                let names: Vec<&str> = news.trophies.iter().map(|t| t.title.as_str()).collect();
+                let title = if news.earlier {
+                    "hub_timeline.reached_before"
+                } else {
+                    "hub_timeline.reached"
+                };
+                super::notify::show_silent(
+                    crate::app::tr_with_string(title, &[("game", news.game.clone().into())]),
+                    names.join(", "),
+                );
+            });
+        },
+    );
 }
 
 /// What the app counted before: (game, milliseconds, last time).
@@ -247,45 +244,82 @@ pub fn folder() -> Option<PathBuf> {
     SHARED.get().map(|s| s.folder.clone())
 }
 
-/// A game without a known save has started: what it writes until it closes
-/// may be its save.
-fn follow(shared: &'static Shared, key: &str, record: &serde_json::Map<String, Value>) {
-    let text = |name: &str| record.get(name).and_then(Value::as_str).unwrap_or_default();
-    let steam: Option<u64> = (text("shop") == "steam")
-        .then(|| text("objectId").parse().ok())
-        .flatten();
-    let missing = view().outcome.and_then(|o| {
-        o.without_saves
-            .iter()
-            .find(|m| steam.is_some() && m.steam_id == steam || m.title == text("title"))
-            .cloned()
-    });
-    let Some(game) = missing.filter(|_| !finder::is_busy(&shared.folder)) else {
+/// Follows the games that run and syncs what has to be, one game at a time:
+/// see [`Companion`]. Every game is looked at once a day.
+fn keep_watch() {
+    let Some(shared) = SHARED.get() else {
         return;
     };
-    let key = key.to_string();
-    std::thread::spawn(move || {
-        let machine = Session::new(shared.folder.clone()).and_then(|mut s| s.machine());
-        let (Ok(machine), Ok(running)) = (machine, process::list()) else {
-            return;
+    let mut companion = Companion::default();
+    let mut games = Games::default();
+    let mut read: Option<Instant> = None;
+    let mut next = Instant::now();
+    loop {
+        std::thread::sleep(play::LOOK_EVERY);
+        let now = view();
+        if !now.connected {
+            continue;
+        }
+        let fresh = read.is_none_or(|t| t.elapsed() > GAMES_AGE);
+        if fresh {
+            let list = library(&shared.db);
+            if let Err(error) = lock(&shared.session).set_library(&list) {
+                log::warn!("[Save sync] library: {error}");
+            }
+            games = Games::of(&shared.folder, Machine::current());
+            read = Some(Instant::now());
+        }
+        // an error is not "the game closed"
+        let Ok(processes) = process::list() else {
+            continue;
         };
-        let mut finder = Finder::new(machine, &game.title, game.steam_id, &running);
-        while lock(&shared.open).contains(&key) {
-            if let Ok(running) = process::list() {
-                finder.note(&running, false);
-            }
-            std::thread::sleep(finder::LOOK_EVERY);
+        let closed = companion.look(&mut lock(&shared.session), &processes, &games, &tell_game);
+        let mut due: Vec<String> = closed.into_iter().filter_map(|c| c.game).collect();
+        if !due.is_empty() {
+            std::thread::sleep(AFTER_GAME);
         }
-        let places = finder.look();
-        let kept = in_session(shared, |s| finder::keep(s, &game.game, &places));
-        match kept {
-            Ok(true) => {
-                log::info!("[Save sync] found while playing: {}", game.title);
-                run(view().auto, None);
+        let mut everything = false;
+        if !companion.is_playing() {
+            if fresh {
+                let more = companion.due(&mut lock(&shared.session), &games);
+                everything = more.all;
+                due.extend(more.games);
             }
-            Ok(false) => {}
-            Err(error) => log::warn!("[Save sync] while playing: {error}"),
+            if !everything && now.auto && Instant::now() >= next {
+                next = Instant::now() + SYNC_EVERY;
+                match in_session(shared, |s| s.news()) {
+                    Ok(news) => due.extend(news),
+                    Err(error) => log::warn!("[Save sync] {error}"),
+                }
+            }
         }
+        due.sort();
+        due.dedup();
+        if everything {
+            run(now.auto, None);
+        } else if !due.is_empty() {
+            run_some(shared, due, now.auto, None);
+        }
+    }
+}
+
+/// What the user should know about the game that runs: over the game, as a
+/// notification of the system.
+fn tell_game(note: &Note) {
+    let key = match note.step {
+        Step::Ready if note.synced => "game_ready",
+        Step::Ready => "game_ready_local",
+        Step::Searching => "game_searching",
+        Step::Found => "game_found",
+        Step::NeedsYou => "game_needs_you",
+        Step::Written => "game_written",
+        Step::Missing => "game_missing",
+        Step::Closed => return,
+    };
+    log::info!("[Save sync] {}: {key}", note.title);
+    let title = note.title.clone();
+    ui_thread::invoke(move |_| {
+        super::notify::show_silent(title, crate::app::tr_string(&format!("hub_saves.{key}")));
     });
 }
 
@@ -301,7 +335,7 @@ pub fn find(game: String) {
             // it sees the stop at its next look
             std::thread::sleep(finder::LOOK_EVERY + Duration::from_secs(1));
         }
-        let step = Mutex::new(Step::Preparing);
+        let step = Mutex::new(FindStep::Preparing);
         let result = Session::new(shared.folder.clone()).and_then(|mut session| {
             finder::find(&mut session, &game, |now| {
                 let before = std::mem::replace(&mut *lock(&step), now.step);
@@ -322,9 +356,9 @@ pub fn find(game: String) {
 fn tell_step(now: &Finding) {
     let game = now.title.clone();
     let (key, good) = match now.step {
-        Step::Waiting => ("hub_saves.find_waiting", true),
-        Step::Found => ("hub_saves.find_found", true),
-        Step::Nothing => ("hub_saves.find_nothing", false),
+        FindStep::Waiting => ("hub_saves.find_waiting", true),
+        FindStep::Found => ("hub_saves.find_found", true),
+        FindStep::Nothing => ("hub_saves.find_nothing", false),
         _ => return,
     };
     ui_thread::invoke(move |cx| {
@@ -342,13 +376,6 @@ pub fn stop_finding() {
     if let Some(shared) = SHARED.get() {
         finder::stop(&shared.folder);
         change(shared, |v| v.finding = None);
-    }
-}
-
-fn automatic() {
-    let now = view();
-    if now.auto && now.connected {
-        run(true, None);
     }
 }
 
@@ -403,6 +430,52 @@ fn run(act: bool, before: Option<Box<dyn Fn(&mut Session) -> Result<(), String>>
             }
             Err(error) => v.error = Some(error),
         }
+    });
+    ok
+}
+
+/// As [`run`], for a few games: the others stay as they were found.
+fn run_some(
+    shared: &Shared,
+    games: Vec<String>,
+    act: bool,
+    before: Option<&dyn Fn(&mut Session) -> Result<(), String>>,
+) -> bool {
+    change(shared, |v| {
+        v.work = Some(if act { Work::Syncing } else { Work::Scanning });
+    });
+    let result = in_session(shared, |session| {
+        if let Some(before) = before {
+            before(session)?;
+        }
+        if act {
+            return sync_games(session, &games);
+        }
+        let looked = games
+            .iter()
+            .try_for_each(|g| session.sync(Some(g), false).map(|_| ()));
+        looked.map(|()| Outcome::default())
+    });
+    let all = cached(&shared.folder).outcome;
+    match &result {
+        Ok(done) => tell(
+            shared,
+            &Outcome {
+                uploaded: done.uploaded.clone(),
+                restored: done.restored.clone(),
+                ..all.clone()
+            },
+        ),
+        Err(error) => log::warn!("[Save sync] {error}"),
+    }
+    let ok = result.is_ok();
+    change(shared, |v| {
+        v.work = None;
+        v.error = match result {
+            Ok(done) => done.offline,
+            Err(error) => Some(error),
+        };
+        v.outcome = Some(Arc::new(all));
     });
     ok
 }
@@ -569,9 +642,9 @@ fn tell_launch(outcome: &Outcome) {
 
 // ---- the page's actions
 
-/// Looks without changing anything.
+/// Looks without changing anything, when nothing was looked at yet.
 pub fn refresh() {
-    if view().connected && view().work.is_none() {
+    if view().connected && view().work.is_none() && view().outcome.is_none() {
         std::thread::spawn(|| run(false, None));
     }
 }
@@ -582,10 +655,14 @@ pub fn sync_now() {
     }
 }
 
-/// Does `action`, then looks again (and syncs, when that is on).
-fn act(action: impl Fn(&mut Session) -> Result<(), String> + Send + 'static) {
+/// Does `action` about `games`, then looks at them again (and syncs them,
+/// when that is on).
+fn act(games: Vec<String>, action: impl Fn(&mut Session) -> Result<(), String> + Send + 'static) {
     std::thread::spawn(move || {
-        if !run(view().auto, Some(Box::new(action))) {
+        let Some(shared) = SHARED.get() else {
+            return;
+        };
+        if !run_some(shared, games, view().auto, Some(&action)) {
             let error = view().error.unwrap_or_default();
             ui_thread::invoke(move |cx| toast::error(explain(&error), cx));
         }
@@ -594,26 +671,32 @@ fn act(action: impl Fn(&mut Session) -> Result<(), String> + Send + 'static) {
 
 /// This device's save (`None`) or a version becomes the newest.
 pub fn choose(game: String, system: String, version: Option<String>) {
-    act(move |s| s.choose(&game, &system, version.as_deref()));
+    act(vec![game.clone()], move |s| {
+        s.choose(&game, &system, version.as_deref())
+    });
 }
 
 pub fn link(game: String, wanted: bool) {
-    act(move |s| s.link(&game, wanted));
+    act(vec![game.clone()], move |s| s.link(&game, wanted));
 }
 
 /// Every one of `games` is what it was taken for.
 pub fn confirm_all(games: Vec<String>) {
-    act(move |s| games.iter().try_for_each(|game| s.link(game, true)));
+    act(games.clone(), move |s| {
+        games.iter().try_for_each(|game| s.link(game, true))
+    });
 }
 
 /// The folders and files that are the game's save; none: it is found again.
 pub fn set_folders(game: String, paths: Vec<PathBuf>) {
-    act(move |s| s.set_folders(&game, paths.clone()));
+    act(vec![game.clone()], move |s| {
+        s.set_folders(&game, paths.clone())
+    });
 }
 
 /// Which of several Wine prefixes has the game's save.
 pub fn use_copy(game: String, prefix: PathBuf) {
-    act(move |s| s.use_copy(&game, &prefix));
+    act(vec![game.clone()], move |s| s.use_copy(&game, &prefix));
 }
 
 pub fn set_auto(auto: bool) {

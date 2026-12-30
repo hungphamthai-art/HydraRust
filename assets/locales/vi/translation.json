@@ -2094,7 +2094,14 @@
     "copies": "Có {{count}} bản save trên máy này",
     "in_use": "Đang dùng",
     "error_gone": "Không còn thấy chỗ này.",
-    "error_two": "Có hai chỗ save giống nhau, hãy chọn một."
+    "error_two": "Có hai chỗ save giống nhau, hãy chọn một.",
+    "game_ready": "Save đã an toàn trên Drive.",
+    "game_ready_local": "Đã có save. Đóng game là app đưa lên Drive.",
+    "game_searching": "Chưa biết game này lưu ở đâu, đang tìm…",
+    "game_found": "Đã tìm thấy save.",
+    "game_needs_you": "Save của game này cần bạn xem trong Game Hub.",
+    "game_written": "Game vừa ghi save mới. Đóng game là app đưa lên Drive.",
+    "game_missing": "Không tìm thấy save. Mở trang Save game, mục Chưa thấy save, để tự chọn."
   },
   "hub_update": {
     "title": "Cập nhật",
@@ -2159,6 +2166,9 @@
     "cancel": "Hủy",
     "save": "Lưu",
     "more": "Xem thêm",
-    "empty": "Chưa có gì. App tự ghi khi bạn chơi game ngoài Steam."
+    "empty": "Chưa có gì. App tự ghi khi bạn chơi game ngoài Steam.",
+    "unlocked": "Thành tựu: {{name}}",
+    "reached": "{{game}}: mở khóa thành tựu",
+    "reached_before": "{{game}}: thành tựu bạn đã đạt từ trước"
   }
 }

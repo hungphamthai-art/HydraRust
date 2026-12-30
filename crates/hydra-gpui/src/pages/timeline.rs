@@ -134,6 +134,7 @@ fn look(kind: Kind) -> (&'static str, u32) {
         Kind::Restored => ("cloud-arrow-down-fill", theme::BRAND_TEAL),
         Kind::Conflict => ("alert", theme::ERROR),
         Kind::Chosen => ("check", theme::WARNING),
+        Kind::Unlocked => ("trophy", theme::WARNING),
     }
 }
 
@@ -157,6 +158,12 @@ fn describe(entry: &Entry) -> SharedString {
         Kind::Restored => "restored",
         Kind::Conflict => "conflict",
         Kind::Chosen => "chosen",
+        Kind::Unlocked => {
+            return tr_with(
+                "hub_timeline.unlocked",
+                &[("name", event.detail.clone().into())],
+            );
+        }
         Kind::Earlier | Kind::Unknown => return "".into(),
     };
     if event.size == 0 {

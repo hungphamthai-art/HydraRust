@@ -58,12 +58,22 @@ pub fn cached(folder: &Path) -> Cached {
 
 /// What this device is called, for the user.
 pub fn computer_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .ok()
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "?".into())
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    [
+        std::env::var("COMPUTERNAME").ok(),
+        read("/etc/hostname"),
+        // a system without that file still has a name
+        read("/proc/sys/kernel/hostname"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|n| n.trim().to_string())
+    .find(|n| !n.is_empty() && n != "localhost" && n != "(none)")
+    .unwrap_or_else(|| system_name().into())
+}
+
+fn system_name() -> &'static str {
+    if cfg!(windows) { "Windows" } else { "Linux" }
 }
 
 /// Where the app and the Decky plugin keep the sync's state: the same place,
@@ -236,7 +246,7 @@ impl Session {
         engine.watch_processes = true;
         if let Some(name) = &self.name {
             engine.state.device_name = name.clone();
-        } else if engine.state.device_name.is_empty() {
+        } else if matches!(engine.state.device_name.as_str(), "" | "?") {
             engine.state.device_name = computer_name();
         }
         work(&mut engine)

@@ -283,13 +283,37 @@ impl<'a> Engine<'a> {
     }
 
     fn is_running(&self, game: &str, steam: Option<u64>) -> bool {
-        let installs = self.installs_of(game);
+        let index = self.index_of(game);
         self.processes.iter().any(|p| {
-            process::role(&p.name) == process::Role::Other
-                && (steam.is_some() && p.steam_app == steam
-                    || p.executable
+            if process::role(&p.name) != process::Role::Other {
+                return false;
+            }
+            // a prefix the user's own shortcut made is that game's alone,
+            // wherever its files are
+            if let Some(prefix) = &p.prefix
+                && let Some((title, _)) = self.machine.shortcuts.iter().find(|s| s.1 == *prefix)
+            {
+                return index.is_some() && self.manifest.by_name(title) == index;
+            }
+            if steam.is_some() && p.steam_app == steam {
+                return true;
+            }
+            // the innermost folder says which game it is
+            let install = p.executable.as_deref().and_then(|e| {
+                self.machine
+                    .installs
+                    .iter()
+                    .filter(|i| process::is_inside(e, &i.dir))
+                    .max_by_key(|i| i.dir.components().count())
+            });
+            install.is_some_and(|i| {
+                index.is_some()
+                    && i.id
                         .as_deref()
-                        .is_some_and(|e| installs.iter().any(|i| process::is_inside(e, &i.dir))))
+                        .and_then(|id| by_store_id(self.manifest, i.store, id))
+                        .or_else(|| self.manifest.by_name(&i.title))
+                        == index
+            })
         })
     }
 
