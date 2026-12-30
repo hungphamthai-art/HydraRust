@@ -46,8 +46,15 @@ const minutes = (app: Overview) => Number(app.minutes_playtime_forever) || 0;
 /** Numbers the program and the pages have seen, for a Steam whose lists are
  * elsewhere than expected. */
 const seen = new Set<number>();
+const fromFile = new Set<number>();
 
+let listed: { at: number; list: Overview[] } | undefined;
 export function shortcuts(): Overview[] {
+  if (!listed || Date.now() - listed.at > 3000) listed = { at: Date.now(), list: readShortcuts() };
+  return listed.list;
+}
+
+function readShortcuts(): Overview[] {
   const { appStore, collectionStore } = window as any;
   const lists = [
     () => appStore?.allApps,
@@ -61,7 +68,7 @@ export function shortcuts(): Overview[] {
   for (const list of lists) {
     try {
       for (const app of list() ?? []) {
-        if (app?.app_type === SHORTCUT && !found.has(app.appid)) found.set(app.appid, app);
+        if (app && (app.app_type === SHORTCUT || fromFile.has(app.appid)) && !found.has(app.appid)) found.set(app.appid, app);
       }
     } catch {
       // that list isn't in this Steam
@@ -114,6 +121,50 @@ function boxes(app: Overview): Box[] {
     }
   }
   return out;
+}
+
+/** What each place says of a game's hours, in minutes. */
+export function hoursOf(): { shortcut: number; title: string; list: number; page: number; shown: number }[] {
+  return shortcuts().map((app) => ({
+    shortcut: app.appid,
+    title: app.display_name,
+    list: memory.real[`${app.appid}`] ?? minutes(app),
+    page: Math.max(memory.real[`${app.appid}d`] ?? 0, memory.real[`${app.appid}p`] ?? 0),
+    shown: minutes(app),
+  }));
+}
+/** Asks Steam once more, and waits for the answer. */
+export async function hoursAgain(): Promise<void> {
+  pages.clear();
+  await askDetails();
+  await sendAgain();
+}
+
+/** The hours of Steam's own games on this device: Steam counts them on every
+ * device itself, they are only shown. */
+type Own = { appid: number; title: string; minutes: number; lastMs: number };
+let ownLast: { at: number; list: Own[] } | undefined;
+export function steamsOwn(): Own[] {
+  // thousands of entries: not for every picture of a page
+  if (!ownLast || Date.now() - ownLast.at > 60000) ownLast = { at: Date.now(), list: readOwn() };
+  return ownLast.list;
+}
+
+function readOwn(): Own[] {
+  try {
+    const { appStore, collectionStore } = window as any;
+    const list: any[] = appStore?.allApps ?? collectionStore?.allAppsCollection?.allApps ?? [];
+    return list
+      .filter((app) => app?.app_type === 1 && app.installed)
+      .map((app) => ({
+        appid: app.appid,
+        title: app.display_name,
+        minutes: minutes(app),
+        lastMs: (app.rt_last_time_played || 0) * 1000,
+      }));
+  } catch {
+    return [];
+  }
 }
 
 let sendAgain: () => Promise<void> = async () => undefined;
@@ -242,6 +293,15 @@ export function startSteamTime(): () => void {
       console.warn("[Game Hub] Steam time", error);
     }
   };
+  const known = async () => {
+    // Steam's lists differ from version to version, its file doesn't
+    const numbers = await callable<[], number[]>("shortcut_numbers")().catch(() => []);
+    numbers.forEach((id) => {
+      seen.add(id);
+      fromFile.add(id);
+    });
+    listed = undefined;
+  };
   const load = async () => {
     on = (await getSettings().catch(() => undefined))?.steam ?? true;
     games = (await getTimeline().catch(() => undefined))?.summary?.games ?? games;
@@ -269,6 +329,7 @@ export function startSteamTime(): () => void {
   // Steam fills its list a while after it starts
   const first = setTimeout(async () => {
     // the program's own numbers first, then what Steam has on them
+    await known();
     await load();
     await askDetails();
     await send();
@@ -276,12 +337,14 @@ export function startSteamTime(): () => void {
   const again = setInterval(apply, 20000);
   const played = addEventListener("played", send);
   const synced = addEventListener("synced", load);
+  const hours = addEventListener("hours", load);
   const settings = addEventListener("play-settings", load);
   return () => {
     clearTimeout(first);
     clearInterval(again);
     removeEventListener("played", played);
     removeEventListener("synced", synced);
+    removeEventListener("hours", hours);
     removeEventListener("play-settings", settings);
     showNow = () => undefined;
     sendAgain = async () => undefined;

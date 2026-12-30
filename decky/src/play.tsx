@@ -107,6 +107,8 @@ export interface Settings {
   tellSave?: boolean;
   tellTrophy?: boolean;
   quiet?: boolean;
+  /** Steam's own games are in the library too. */
+  steams?: boolean;
   hidden?: string[];
   muted?: string[];
 }
@@ -140,7 +142,7 @@ export function useTimeline() {
   }, []);
   useEffect(() => {
     load();
-    const listeners = (["played", "synced"] as const).map((name) => [name, addEventListener(name, load)] as const);
+    const listeners = (["played", "synced", "hours"] as const).map((name) => [name, addEventListener(name, load)] as const);
     return () => listeners.forEach(([name, listener]) => removeEventListener(name, listener));
   }, [load]);
   return { timeline, load };

@@ -321,7 +321,7 @@ impl Session {
                     if outcome.offline.is_some() || self.quick {
                         return Ok(());
                     }
-                    play::sync(&self.folder, self.open_store()?.as_ref())
+                    play::sync(&self.folder, self.open_store()?.as_ref()).map(|_| ())
                 });
             if let Err(error) = noted {
                 let _ = std::fs::write(self.folder.join("timeline.error"), error);
@@ -331,7 +331,7 @@ impl Session {
     }
 
     /// Only what was played: right after a game.
-    pub fn sync_history(&self) -> Result<()> {
+    pub fn sync_history(&self) -> Result<bool> {
         play::sync(&self.folder, self.open_store()?.as_ref())
     }
 

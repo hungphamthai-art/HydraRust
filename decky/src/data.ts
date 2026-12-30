@@ -5,7 +5,7 @@ import { getSettings, saveSettings, watchers } from "./play";
 import type { Entry, GamePlay, Settings, Timeline } from "./play";
 import { NEEDS_USER, getLive, info, nowPlaying, sync } from "./shared";
 import type { Game, Info, Live, Missing, Outcome, Playing } from "./shared";
-import { plain, shortcuts } from "./steamtime";
+import { plain, shortcuts, steamsOwn } from "./steamtime";
 import type { GameTrophies } from "./trophies";
 
 /**
@@ -48,6 +48,7 @@ const getTimeline = callable<[], Timeline>("timeline");
 const getTrophies = callable<[], { games?: GameTrophies[] }>("trophies");
 const getNumbers = callable<[titles: string[]], Record<string, number>>("steam_numbers");
 const getNotices = callable<[], Notice[]>("notices");
+const refreshHours = callable<[], void>("refresh_hours");
 const setNumber = callable<[title: string, number: number], void>("set_steam_number");
 const saveNotices = callable<[list: Notice[]], void>("save_notices");
 
@@ -108,6 +109,7 @@ export async function syncNow(): Promise<string | undefined> {
   return answer.error ?? answer.offline ?? undefined;
 }
 
+let refreshed = 0;
 /** While a page is open: often when something moves, else hardly. */
 export function useWatch(): void {
   useEffect(() => {
@@ -120,6 +122,10 @@ export function useWatch(): void {
       }, state.live || state.working ? 2000 : 20000);
     };
     loadAll().then(loadSaves).then(() => !gone && again());
+    if (Date.now() - refreshed > 120000) {
+      refreshed = Date.now();
+      refreshHours().catch(() => undefined);
+    }
     return () => {
       gone = true;
       clearTimeout(timer);
@@ -209,7 +215,12 @@ export interface Whole {
   missing?: Missing;
   play?: GamePlay;
   trophies?: GameTrophies;
+  /** One of Steam's own: Steam counts its hours, on every device. */
+  steams?: { minutes: number; lastMs: number };
 }
+
+/** In milliseconds, whoever counted. */
+export const playedMs = (game: Whole) => game.steams?.minutes ? game.steams.minutes * 60000 : (game.play?.totalMs ?? 0);
 
 export function games(): Whole[] {
   const all = new Map<string, Whole>();
@@ -253,8 +264,18 @@ export function games(): Whole[] {
   for (const trophies of state.trophies) of(trophies.title, trophies.steam).trophies = trophies;
   // the user's or the store's word: two games are never put together by it
   for (const game of all.values()) game.steam = state.numbers[game.title] || game.steam;
+  if (state.settings.steams ?? true) {
+    for (const own of steamsOwn()) {
+      const game = of(own.title, own.appid);
+      // added by hand as well: that one is counted here
+      if (game.shortcut) continue;
+      game.installed = true;
+      game.steams = own;
+    }
+  }
   const hidden = state.settings.hidden ?? [];
-  const last = (game: Whole) => Math.max(game.play?.lastMs ?? 0, game.save?.localModifiedMs ?? 0);
+  const last = (game: Whole) =>
+    Math.max(game.play?.lastMs ?? 0, game.save?.localModifiedMs ?? 0, game.steams?.lastMs ?? 0);
   return [...all.values()]
     .filter((game) => !hidden.includes(game.key))
     .sort((a, b) => last(b) - last(a) || a.title.localeCompare(b.title));
@@ -262,7 +283,7 @@ export function games(): Whole[] {
 
 export const waiting = (): number =>
   (state.outcome.games ?? []).filter((game) => NEEDS_USER.includes(game.status)).length +
-  (state.outcome.withoutSaves ?? []).filter((game) => game.suggested.length > 0).length;
+  (state.outcome.withoutSaves ?? []).filter((game) => !game.inRegistry && game.suggested.length > 0).length;
 
 /** 20 for an hour played, 10 to 50 for an achievement by how rare it is. */
 export function level(): { level: number; have: number; need: number } {
@@ -284,7 +305,8 @@ export const entriesOf = (title: string): Entry[] =>
 /** Listens as long as the plugin runs. */
 export function startData(): () => void {
   const listeners = [
-    ["synced", addEventListener("synced", loadSaves)],
+    ["synced", addEventListener("synced", () => Promise.all([loadSaves(), loadPlay()]))],
+    ["hours", addEventListener("hours", loadPlay)],
     ["connected", addEventListener("connected", loadSaves)],
     ["played", addEventListener("played", loadPlay)],
     ["reached", addEventListener("reached", loadTrophies)],

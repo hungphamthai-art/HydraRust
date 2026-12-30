@@ -395,8 +395,23 @@ fn running(folder: &Path) -> Vec<Event> {
         .unwrap_or_default()
 }
 
-/// Sends this device's history and gets the others'.
-pub fn sync(folder: &Path, store: &dyn Store) -> Result<()> {
+/// Sends this device's history and gets the others'. True when another device
+/// had something new.
+pub fn sync(folder: &Path, store: &dyn Store) -> Result<bool> {
+    let look = |own: &str| -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
+        let mut out: Vec<_> = device_folders(folder)
+            .into_iter()
+            .filter(|d| d.file_name().is_none_or(|n| n != own))
+            .flat_map(|d| walkdir::WalkDir::new(d).into_iter().flatten())
+            .filter(|e| e.file_type().is_file())
+            .filter_map(|e| {
+                let meta = e.metadata().ok()?;
+                Some((e.into_path(), meta.len(), meta.modified().ok()))
+            })
+            .collect();
+        out.sort();
+        out
+    };
     let own = device(folder)?.id;
     let base = folder.join(FOLDER);
     let mark = base.join("changed");
@@ -408,7 +423,9 @@ pub fn sync(folder: &Path, store: &dyn Store) -> Result<()> {
             return Err(error);
         }
     }
-    store.pull_changed(FOLDER, &base, &own)
+    let before = look(&own);
+    store.pull_changed(FOLDER, &base, &own)?;
+    Ok(look(&own) != before)
 }
 
 /// What a sync did to the saves.

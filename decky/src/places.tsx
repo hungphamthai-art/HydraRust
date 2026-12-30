@@ -237,6 +237,9 @@ export function GameModal({ game, closeModal, done }: { game: Game; closeModal?:
       {!unlinked && (
         <>
           <Title>Các bản đã lưu</Title>
+          <div style={{ ...minor, marginBottom: "8px" }}>
+            Chỉ gồm file save. File cài đặt hình ảnh, âm thanh, phím bấm ở máy nào giữ ở máy đó.
+          </div>
           <Focusable style={column}>
             {game.localFiles > 0 && game.status !== "synced" && (
               <DialogButton disabled={working} onClick={() => ask(null)}>

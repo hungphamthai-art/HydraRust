@@ -196,6 +196,11 @@ impl App {
                 }
                 if !everything && Instant::now() >= next {
                     next = Instant::now() + SYNC_EVERY;
+                    // what was played on the other devices meanwhile
+                    if let Ok(true) = self.session.sync_history() {
+                        println!("{}", json!({ "hours": true }));
+                        let _ = std::io::stdout().flush();
+                    }
                     match self.session.news() {
                         Ok(news) => due.extend(news),
                         Err(error) => println!("{}", json!({ "offline": error })),
@@ -531,6 +536,11 @@ fn run(app: &mut App) -> Result<()> {
             let list: Vec<play::SteamTime> =
                 serde_json::from_str(list).map_err(|e| e.to_string())?;
             let changed = play::note_steam(&app.session.folder, &list)?;
+            println!("{}", json!({ "changed": changed }));
+            Ok(())
+        }
+        ["timeline", "sync"] => {
+            let changed = app.session.is_connected() && app.session.sync_history()?;
             println!("{}", json!({ "changed": changed }));
             Ok(())
         }

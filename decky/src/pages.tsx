@@ -27,6 +27,7 @@ import {
   loadPlay,
   loadSaves,
   loadTrophies,
+  playedMs,
   setNotices,
   state,
   syncNow,
@@ -59,6 +60,7 @@ import {
   line,
 } from "./kit";
 import { GameViet, offers } from "./viet";
+import { HoursCheck } from "./hours";
 import { PickGame } from "./pick";
 import { FindCard, GameModal, MissingModal, UnknownModal } from "./places";
 import { Days, EntryRow, FILTERS, day, long } from "./play";
@@ -108,7 +110,7 @@ function saveWords(game: Whole): { text: string; color: string } {
     }
   }
   if (game.save) return { text: WORDS[game.save.status], color: COLORS[game.save.status] };
-  if (game.missing?.suggested.length) return { text: "Có chỗ khả nghi, bấm để xem", color: AMBER };
+  if (game.missing?.suggested.length) return { text: "Đã thấy chỗ save, bấm để xác nhận", color: AMBER };
   return { text: "Chưa thấy save", color: SUB };
 }
 
@@ -220,8 +222,8 @@ function Front({ go }: { go: Go }) {
     ? now.step === "ready" && now.synced
       ? `Drive, lưu ${ago(now.modifiedMs)}`
       : describePlaying(now)
-    : game.play
-      ? `${long(game.play.totalMs)}, ${day(game.play.lastMs).toLowerCase()}`
+    : playedMs(game)
+      ? long(playedMs(game))
       : save.text;
   return (
     <Press
@@ -515,7 +517,7 @@ export function Library({ go }: { go: Go }) {
                 {game.title}
               </Text>
               <Text size={10} color={SUB}>
-                {game.play ? long(game.play.totalMs) : game.installed ? "Chưa ghi giờ" : "Chưa cài"}
+                {playedMs(game) ? long(playedMs(game)) : game.installed ? "Chưa ghi giờ" : "Chưa cài"}
               </Text>
             </div>
           </Press>
@@ -572,9 +574,11 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
             {game.title}
           </Text>
           <Text size={12} color="#c3c9d6">
-            {play
-              ? `${long(play.totalMs)}, ${play.running ? "đang chơi" : day(play.lastMs).toLowerCase()}`
-              : "Chưa ghi giờ chơi"}
+            {game.steams?.minutes
+              ? `${long(playedMs(game))}, Steam ghi`
+              : play
+                ? `${long(play.totalMs)}, ${play.running ? "đang chơi" : day(play.lastMs).toLowerCase()}`
+                : "Chưa ghi giờ chơi"}
           </Text>
         </div>
       </div>
@@ -686,6 +690,9 @@ export function Saves({ go }: { go: Go }) {
     .map((game) => game.game);
   const missing = (outcome.withoutSaves ?? []).filter((game) => !game.inRegistry);
   missing.sort((a, b) => b.suggested.length - a.suggested.length || a.title.localeCompare(b.title));
+  // a place was found while playing: the user only has to say yes
+  const found = missing.filter((game) => game.suggested.length > 0);
+  const without = missing.filter((game) => !game.suggested.length);
   const unknown = outcome.unknown ?? [];
   const busy = state.working || !!live;
   const problem = busy ? undefined : (outcome.error ?? outcome.offline);
@@ -713,8 +720,8 @@ export function Saves({ go }: { go: Go }) {
         change={setFilter}
         options={[
           ["all", `Có save ${saves.length}`],
-          ["look", `Cần xem ${needing.length}`],
-          ["none", `Chưa thấy ${missing.length + unknown.length}`],
+          ["look", `Cần xem ${needing.length + found.length}`],
+          ["none", `Chưa thấy ${without.length + unknown.length}`],
         ]}
       />
       {filter === "look" && sure.length > 1 && (
@@ -729,7 +736,24 @@ export function Saves({ go }: { go: Go }) {
           Đưa cả {sure.length} save lên Drive
         </Button>
       )}
-      {filter !== "none" && !shown.length && (
+      {filter !== "none" && found.length > 0 && (
+        <>
+          <Head right={found.length}>Cần xác nhận</Head>
+          <List>
+            {found.map((game) => (
+              <ListRow
+                key={game.game}
+                left={<Small title={game.title} steam={game.steamId} />}
+                title={game.title}
+                text="Đã thấy save, bấm để xác nhận"
+                color={AMBER}
+                open={() => showModal(<MissingModal game={game} done={loadSaves} />)}
+              />
+            ))}
+          </List>
+        </>
+      )}
+      {filter !== "none" && !shown.length && !found.length && (
         <Empty>{filter === "look" ? "Không có gì phải xem." : "Chưa thấy save nào. Bấm Đồng bộ ngay để tìm."}</Empty>
       )}
       {filter !== "none" && shown.length > 0 && (
@@ -747,16 +771,15 @@ export function Saves({ go }: { go: Go }) {
           ))}
         </List>
       )}
-      {filter === "none" && !missing.length && !unknown.length && <Empty>Game nào cũng đã có chỗ save.</Empty>}
-      {filter === "none" && missing.length > 0 && (
+      {filter === "none" && !without.length && !unknown.length && <Empty>Game nào cũng đã có chỗ save.</Empty>}
+      {filter === "none" && without.length > 0 && (
         <List>
-          {missing.map((game) => (
+          {without.map((game) => (
             <ListRow
               key={game.game}
               left={<Small title={game.title} steam={game.steamId} />}
               title={game.title}
-              text={game.suggested.length ? "Có chỗ khả nghi, bấm để xem" : "Bấm để tìm hoặc chọn chỗ lưu"}
-              color={game.suggested.length ? AMBER : SUB}
+              text="Bấm để tìm hoặc chọn chỗ lưu"
               open={() => showModal(<MissingModal game={game} done={loadSaves} />)}
             />
           ))}
@@ -1266,7 +1289,7 @@ export function SettingsPage({ updates }: { updates: Updating }) {
   const { update } = updates;
   const [auto, setAutoShown] = useState(about?.auto ?? true);
   const toggle = (
-    name: "play" | "saves" | "steam" | "show" | "compact" | "today" | "last" | "save" | "right" | "tellSave" | "tellTrophy" | "quiet",
+    name: "play" | "saves" | "steam" | "show" | "compact" | "today" | "last" | "save" | "right" | "tellSave" | "tellTrophy" | "quiet" | "steams",
     label: string,
     description?: string,
     first = true,
@@ -1310,6 +1333,8 @@ export function SettingsPage({ updates }: { updates: Updating }) {
       {toggle("play", "Ghi giờ chơi", "Game ngoài Steam, trên máy này")}
       {toggle("saves", "Ghi hoạt động save")}
       {toggle("steam", "Tổng giờ ở chỗ giờ chơi của Steam", "Cộng mọi máy, chỉ cho game thêm bằng tay")}
+      {toggle("steams", "Hiện cả game của Steam", "Trong Thư viện, với giờ chơi Steam đã ghi")}
+      <Button open={() => showModal(<HoursCheck />)}>Kiểm tra giờ chơi</Button>
       <Head>Thẻ trên trang game của Steam</Head>
       {toggle("show", "Hiện thẻ giờ chơi")}
       {(settings.show ?? true) && (

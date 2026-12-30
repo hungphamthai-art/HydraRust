@@ -216,6 +216,9 @@ class Plugin:
                 if event.get("played"):
                     await decky.emit("played")
                     continue
+                if event.get("hours"):
+                    await decky.emit("hours")
+                    continue
                 if event.get("game"):
                     self.playing = None if event["game"]["step"] == "closed" else event["game"]
                     await decky.emit("game", event["game"])
@@ -269,7 +272,73 @@ class Plugin:
                 told.append({**time_, "minutes": minutes})
         if not told:
             return {"changed": False}
-        return await self._run("timeline", "steam", json.dumps(told), seconds=60)
+        answer = await self._run("timeline", "steam", json.dumps(told), seconds=60)
+        if answer.get("changed"):
+            await decky.emit("hours")
+        return answer
+
+    async def refresh_hours(self):
+        """Gets what the other devices played, when a page is opened."""
+        answer = await self._run("timeline", "sync", seconds=60)
+        if answer.get("changed"):
+            await decky.emit("hours")
+
+    async def shortcut_numbers(self):
+        """The numbers of the games added to Steam by hand, from its file."""
+        found = await asyncio.to_thread(self._shortcut_fields)
+        return list(found)
+
+    async def hours_check(self, shown: list):
+        """What every place says of the hours, for the page that explains."""
+        written = await asyncio.to_thread(self._counted_elsewhere)
+        rows = []
+        for one in shown:
+            minutes, _ = written.get(int(one["shortcut"]), (None, ""))
+            rows.append({**one, "file": minutes})
+        return rows
+
+    @staticmethod
+    def _shortcut_fields():
+        """{number: {name: value}} of Steam's shortcuts.vdf."""
+        found = {}
+        root = os.path.join(decky.DECKY_USER_HOME, ".local/share/Steam/userdata")
+        for path in glob.glob(os.path.join(root, "*", "config", "shortcuts.vdf")):
+            try:
+                with open(path, "rb") as file:
+                    data = file.read()
+                at, depth, fields = 0, 0, {}
+                while at < len(data):
+                    kind = data[at]
+                    at += 1
+                    if kind == 8:
+                        depth -= 1
+                        if depth == 1 and fields.get("appid"):
+                            found[fields["appid"]] = fields
+                        if depth < 0:
+                            break
+                        continue
+                    end = data.index(0, at)
+                    name = data[at:end].decode("utf-8", "replace").lower()
+                    at = end + 1
+                    if kind == 0:
+                        depth += 1
+                        if depth == 2:
+                            fields = {}
+                    elif kind == 1:
+                        end = data.index(0, at)
+                        if depth == 2:
+                            fields[name] = data[at:end].decode("utf-8", "replace")
+                        at = end + 1
+                    elif kind in (2, 7):
+                        size = 4 if kind == 2 else 8
+                        if depth == 2:
+                            fields[name] = int.from_bytes(data[at : at + size], "little")
+                        at += size
+                    else:
+                        break
+            except (OSError, ValueError) as error:
+                decky.logger.info("shortcuts.vdf: %s", error)
+        return found
 
     @staticmethod
     def _counted_elsewhere():
@@ -296,6 +365,11 @@ class Plugin:
                 number &= 0xFFFFFFFF
                 if minutes and number >= 2**31:
                     add(number, int(minutes[1]))
+        for number, fields in Plugin._shortcut_fields().items():
+            for name, value in fields.items():
+                if "playtime" in name and "last" not in name and "week" not in name:
+                    if isinstance(value, int) and 0 < value < 60 * 24 * 365 * 20:
+                        add(number, value, fields.get("appname", ""))
         data = os.path.join(os.path.dirname(decky.DECKY_PLUGIN_RUNTIME_DIR.rstrip("/")), "*")
         for path in glob.glob(os.path.join(data, "storage.db")):
             try:

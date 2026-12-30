@@ -256,7 +256,11 @@ fn read_files(root: &Path, tags: Tags) -> (Vec<FoundFile>, bool) {
             _ => entry.file_name().to_string_lossy().to_string(),
         };
         out.push(FoundFile {
-            kind: classify(&relative, tags),
+            kind: match classify(&relative, tags) {
+                // the rule or the user names this very file as the save
+                FileKind::Config if tags.save && entry.path() == root => FileKind::Save,
+                kind => kind,
+            },
             relative,
             path: entry.path().to_path_buf(),
             size: meta.len(),

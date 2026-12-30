@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hub_discovery::classify::is_settings;
 use hub_discovery::fingerprint::{hash_file, is_settled};
 use hub_discovery::machine::{Environment, Install, Machine};
 use hub_discovery::manifest::{Manifest, Os};
@@ -660,9 +661,15 @@ impl<'a> Engine<'a> {
                     system.file_name().to_string_lossy().to_string(),
                 );
                 for file in read(&system.path()) {
-                    let Ok(Some(version)) = read_json::<Version>(&file.path()) else {
+                    let Ok(Some(mut version)) = read_json::<Version>(&file.path()) else {
                         continue;
                     };
+                    // an early version sent settings that lay among the saves
+                    if version.only_files.is_empty()
+                        && version.files.iter().any(|f| !is_settings(&f.relative))
+                    {
+                        version.files.retain(|f| !is_settings(&f.relative));
+                    }
                     let named = file
                         .path()
                         .file_stem()

@@ -69,6 +69,71 @@ fn by_folder(folder: &str) -> Option<FileKind> {
     })
 }
 
+const SETTINGS_FOLDERS: &[&str] = &[
+    "settings",
+    "config",
+    "configs",
+    "configuration",
+    "options",
+    "preferences",
+];
+/// Names that are this device's screen, sound and keys and nothing else.
+const SETTINGS_STEMS: &[&str] = &[
+    "config",
+    "options",
+    "graphics",
+    "graphicsconfig",
+    "input",
+    "inputs",
+    "controls",
+    "keybindings",
+    "keybinds",
+    "bindings",
+    "prefs",
+    "preferences",
+    "video",
+    "display",
+    "audio",
+    "resolution",
+    "renderer",
+    "engine",
+];
+
+/// Settings of one device, also inside a save folder: another device has
+/// another screen and other keys, so they never travel with a save.
+pub fn is_settings(relative: &str) -> bool {
+    let lower = relative.to_lowercase().replace('\\', "/");
+    let mut folders: Vec<&str> = lower.split('/').collect();
+    let file = folders.pop().unwrap_or("");
+    let (stem, extension) = file.rsplit_once('.').unwrap_or((file, ""));
+    // a save folder below the settings' is one again
+    if let Some(at) = folders.iter().rposition(|f| SETTINGS_FOLDERS.contains(f))
+        && !folders[at..].iter().any(|f| is_save_folder(f))
+    {
+        return true;
+    }
+    if stem.starts_with("save") || stem.starts_with("autosave") {
+        return false;
+    }
+    let plain = stem.replace(['_', '-', ' '], "");
+    let written_as = matches!(
+        extension,
+        "" | "ini"
+            | "cfg"
+            | "conf"
+            | "config"
+            | "settings"
+            | "xml"
+            | "json"
+            | "sav"
+            | "txt"
+            | "toml"
+            | "yaml"
+            | "yml"
+    );
+    written_as && (plain.ends_with("settings") || SETTINGS_STEMS.contains(&plain.as_str()))
+}
+
 /// `relative` is the path below the location, with `/`.
 pub fn classify(relative: &str, tags: Tags) -> FileKind {
     let lower = relative.to_lowercase();
@@ -87,7 +152,7 @@ pub fn classify(relative: &str, tags: Tags) -> FileKind {
     if let Some(kind) = folders.iter().find_map(|f| by_folder(f)) {
         return kind;
     }
-    if tags.config && !tags.save {
+    if tags.config && !tags.save || is_settings(relative) {
         return FileKind::Config;
     }
     let config = CONFIG_EXTENSIONS.contains(&extension) || CONFIG_STEMS.contains(&stem);
@@ -140,4 +205,38 @@ pub fn looks_like_save(relative: &str) -> bool {
         classify(relative, Tags::default()),
         FileKind::Save | FileKind::SaveBackup
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_never_count_as_a_save() {
+        let save = Tags {
+            save: true,
+            config: false,
+        };
+        for path in [
+            "Settings/system.xml",
+            "SaveGames/GameUserSettings.sav",
+            "SaveGames/EnhancedInputUserSettings.sav",
+            "video.ini",
+            "76561/config/controls.json",
+            "Options",
+        ] {
+            assert!(!classify(path, save).is_progress(), "{path}");
+            assert!(!classify(path, Tags::default()).is_progress(), "{path}");
+        }
+        for path in [
+            "Profiles/A1B2/SRDR30000",
+            "Profiles/A1B2/profile.dat",
+            "SaveGames/ArchiveSaveFile.1.sav",
+            "config/saves/slot1.dat",
+            "savesettings.sav",
+            "user1.dat",
+        ] {
+            assert!(classify(path, save).is_progress(), "{path}");
+        }
+    }
 }

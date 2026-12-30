@@ -333,6 +333,8 @@ fn keep_watch() {
             }
             if !everything && now.auto && Instant::now() >= next {
                 next = Instant::now() + SYNC_EVERY;
+                // what was played on the other devices meanwhile
+                sync_history();
                 match in_session(shared, |s| s.news()) {
                     Ok(news) => due.extend(news),
                     Err(error) => log::warn!("[Save sync] {error}"),
