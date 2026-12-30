@@ -20,5 +20,6 @@ pub mod machine;
 pub mod manifest;
 pub mod mapping;
 pub mod process;
+pub mod reads;
 pub mod scan;
 pub mod shortcuts;

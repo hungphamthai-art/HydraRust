@@ -109,7 +109,7 @@ fn base_name(path: &Path) -> String {
 }
 
 /// The canonical path, without Windows' `\\?\` prefix.
-pub(crate) fn real_path(path: &Path) -> Option<PathBuf> {
+pub fn real_path(path: &Path) -> Option<PathBuf> {
     let canonical = std::fs::canonicalize(path).ok()?;
     #[cfg(windows)]
     {
@@ -258,7 +258,7 @@ pub fn collect_emulator_directories(executable: &Path) -> Vec<PathBuf> {
 }
 
 /// The real folder, only when it stays inside the root.
-pub(crate) fn resolve_contained_directory(root: &Path, candidate: &Path) -> Option<PathBuf> {
+pub fn resolve_contained_directory(root: &Path, candidate: &Path) -> Option<PathBuf> {
     let resolved = real_path(candidate)?;
     (resolved.starts_with(root) && is_dir(&resolved)).then_some(resolved)
 }

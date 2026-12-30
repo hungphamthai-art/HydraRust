@@ -271,6 +271,13 @@ fn read_files(root: &Path, tags: Tags) -> (Vec<FoundFile>, bool) {
 }
 
 pub fn scan(machine: &Machine, manifest: &Manifest) -> Report {
+    scan_for(machine, manifest, None)
+}
+
+/// As [`scan`], for one game (its index in the manifest): its own prefixes,
+/// its folder and its rules. The other installed games are only looked at to
+/// see that they don't claim the same files.
+pub fn scan_for(machine: &Machine, manifest: &Manifest, only: Option<usize>) -> Report {
     let folders = Folders::default();
     let mut report = Report::default();
 
@@ -305,9 +312,20 @@ pub fn scan(machine: &Machine, manifest: &Manifest) -> Report {
                 })
         });
         let games: Vec<usize> = match owner {
-            Some(Some((at, ..))) => vec![at],
-            Some(None) => continue,
-            None => (0..manifest.games.len()).collect(),
+            Some(Some((at, ..))) if only.is_none_or(|o| o == at) => vec![at],
+            Some(_) => continue,
+            None => match only {
+                None => (0..manifest.games.len()).collect(),
+                // the user's own folders are shared with the other games
+                Some(only) if !environment.is_prefix => {
+                    let mut games: Vec<usize> = ties.keys().copied().collect();
+                    games.push(only);
+                    games.sort_unstable();
+                    games.dedup();
+                    games
+                }
+                Some(only) => vec![only],
+            },
         };
         for at in games {
             let game = &manifest.games[at];
@@ -557,8 +575,249 @@ pub fn scan(machine: &Machine, manifest: &Manifest) -> Report {
         }
     }
 
-    unclaimed(machine, manifest, &folders, &claimed, &mut report);
+    match only {
+        None => unclaimed(machine, manifest, &folders, &claimed, &mut report),
+        Some(only) => {
+            let title = &manifest.games[only].name;
+            report.detections.retain(|d| d.title == *title);
+            report.without_saves.retain(|t| t == title);
+            report.registry_only.retain(|t| t == title);
+        }
+    }
+    in_own_folders(machine, manifest, &mut report);
     report
+}
+
+/// What a deep look reads at most in one game's folders.
+const MAX_DEEP: usize = 60_000;
+
+/// For the games no save was found for: everything in the prefix that is only
+/// theirs and in their install folder. Launchers and copies of games write to
+/// places no list has, like `Program Files (x86)/<Launcher>/savegames`.
+fn in_own_folders(machine: &Machine, manifest: &Manifest, report: &mut Report) {
+    let missing: Vec<String> = report
+        .without_saves
+        .iter()
+        .chain(&report.registry_only)
+        .cloned()
+        .collect();
+    for title in missing {
+        let Some(at) = manifest.games.iter().position(|g| g.name == title) else {
+            continue;
+        };
+        let is_it = |name: &str| manifest.by_name(name) == Some(at);
+        // (environment, folder, its name on every device)
+        let mut roots: Vec<(usize, PathBuf, &str)> = Vec::new();
+        for (index, environment) in machine.environments.iter().enumerate() {
+            let owned = match &environment.owner {
+                Some((store, id, name)) => {
+                    by_store_id(manifest, *store, id).map_or_else(|| is_it(name), |i| i == at)
+                }
+                None => machine
+                    .shortcuts
+                    .iter()
+                    .any(|(name, prefix)| environment.prefix() == Some(prefix) && is_it(name)),
+            };
+            if environment.is_prefix
+                && owned
+                && let Some(drive) = environment.places.get("winDrive")
+            {
+                roots.push((index, drive.clone(), "<winDrive>"));
+            }
+        }
+        let drives = roots.len();
+        for install in &machine.installs {
+            let named = install
+                .id
+                .as_deref()
+                .and_then(|id| by_store_id(manifest, install.store, id))
+                .map_or_else(|| is_it(&install.title), |i| i == at);
+            let inside = roots[..drives]
+                .iter()
+                .any(|r| install.dir.starts_with(&r.1));
+            if named && !inside && install.dir.is_dir() {
+                let index = roots.first().map_or(0, |r| r.0);
+                roots.push((index, install.dir.clone(), "<base>"));
+            }
+        }
+        // the save played last, of all these folders
+        let mut best: Option<(u64, Location)> = None;
+        for (index, root, portable) in roots {
+            // named like another game: it is that one's, put here by hand
+            let others = |part: &str| {
+                const COMMON: &[&str] = &[
+                    "steamuser",
+                    "documents",
+                    "my games",
+                    "appdata",
+                    "locallow",
+                    "roaming",
+                    "public",
+                    "program files",
+                    "program files (x86)",
+                    "programdata",
+                    "ubisoft",
+                ];
+                part.len() > 5
+                    && !COMMON.contains(&part.to_lowercase().as_str())
+                    && !crate::classify::is_save_folder(part)
+                    && manifest
+                        .by_name(part)
+                        .or_else(|| manifest.by_dir(part))
+                        .is_some_and(|i| i != at)
+            };
+            if let Some((newest, mut location)) = deep(&root, portable, &others)
+                && best.as_ref().is_none_or(|b| newest > b.0)
+            {
+                location.environment = machine.environments[index].label.clone();
+                location.environment_index = index;
+                // on one of the user's own folders the known name is better:
+                // it is the same on Windows
+                let places = &machine.environments[index].places.folders;
+                let known = places
+                    .iter()
+                    .filter(|(name, _)| portable == "<winDrive>" && **name != "winDrive")
+                    .filter_map(|(name, folder)| {
+                        let below = location.path.strip_prefix(folder).ok()?;
+                        Some((folder.components().count(), name, relative_text(below)))
+                    })
+                    .filter(|(_, _, below)| !below.is_empty())
+                    .max();
+                if let Some((_, name, below)) = known {
+                    location.portable = format!("<{name}>/{below}");
+                }
+                best = Some((newest, location));
+            }
+        }
+        let Some((_, location)) = best else {
+            continue;
+        };
+        let known = &manifest.games[at];
+        report.without_saves.retain(|t| *t != title);
+        report.registry_only.retain(|t| *t != title);
+        // the same folder isn't also a stranger's
+        report.detections.retain(|d| {
+            d.game_uuid.is_some()
+                || !d.locations.iter().any(|l| {
+                    l.path.starts_with(&location.path) || location.path.starts_with(&l.path)
+                })
+        });
+        report.detections.push(Detection {
+            game_uuid: Some(game_uuid(known)),
+            title: known.name.clone(),
+            steam_id: known.steam,
+            gog_id: known.gog,
+            installed: true,
+            locations: vec![location],
+        });
+    }
+}
+
+/// The save folder below `root` that was written last, and when.
+fn deep(root: &Path, portable: &str, others: &dyn Fn(&str) -> bool) -> Option<(u64, Location)> {
+    /// Windows' own, and what installers bring (lowercase).
+    const SKIP: &[&str] = &[
+        "windows",
+        "common files",
+        "internet explorer",
+        "windows nt",
+        "windows media player",
+        "windowspowershell",
+        "microsoft",
+        "microsoft.net",
+        "nvidia corporation",
+        "temp",
+        "tmp",
+        "cache",
+        "caches",
+        "logs",
+        "crashdumps",
+        "shadercache",
+        "streamingassets",
+        "steam_settings",
+        "redist",
+        "_commonredist",
+        "locales",
+        "screenshots",
+        "mods",
+        "backup",
+        "backups",
+    ];
+    let mut groups: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    let walk = WalkDir::new(root)
+        .max_depth(MAX_DEPTH)
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !e.file_type().is_dir()
+                || !SKIP.contains(&e.file_name().to_string_lossy().to_lowercase().as_str())
+        });
+    for entry in walk
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .take(MAX_DEEP)
+    {
+        let Ok(below) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        if !looks_like_save(&relative_text(below)) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.len() == 0 {
+            continue;
+        }
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+        // the outermost save folder, else the folder it is in
+        let mut place = root.to_path_buf();
+        for part in below.parent()?.components() {
+            place.push(part);
+            if crate::classify::is_save_folder(&part.as_os_str().to_string_lossy()) {
+                break;
+            }
+        }
+        let below = place.strip_prefix(root).unwrap_or(Path::new(""));
+        let foreign = below
+            .components()
+            .any(|c| others(&c.as_os_str().to_string_lossy()));
+        if place != root && !foreign {
+            let newest = groups.entry(place).or_default();
+            *newest = (*newest).max(modified);
+        }
+    }
+    let (path, newest) = groups.into_iter().max_by_key(|(_, newest)| *newest)?;
+    let (files, truncated) = read_files(&path, Tags::default());
+    if truncated {
+        return None;
+    }
+    let below = relative_text(path.strip_prefix(root).ok()?);
+    // a save folder with save files in a folder only this game uses
+    let named = path
+        .file_name()
+        .is_some_and(|n| crate::classify::is_save_folder(&n.to_string_lossy()));
+    Some((
+        newest,
+        Location {
+            environment: String::new(),
+            environment_index: 0,
+            path,
+            portable: format!("{portable}/{below}"),
+            user_id: None,
+            only: None,
+            files,
+            confidence: if named {
+                Confidence::High
+            } else {
+                Confidence::Medium
+            },
+            evidence: vec![Evidence::LooksLikeSave, Evidence::StoreId],
+            alternatives: Vec::new(),
+        },
+    ))
 }
 
 /// The folder or file the user picked for a game. `<custom>/…` when nothing on another

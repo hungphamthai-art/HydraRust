@@ -1,13 +1,17 @@
 //! Finds a game's save while the user plays: what changes in the places games
 //! write to, from before the game starts until it closes.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use hub_discovery::learn::{Candidate, Reason, Root, Snapshot, analyze, changes, roots};
+use hub_discovery::classify::{Tags, classify, looks_like_save};
+use hub_discovery::learn::{
+    Candidate, NOISE, Reason, Root, Snapshot, analyze, changes, location, roots,
+};
 use hub_discovery::machine::{Machine, prefix_environments};
 use hub_discovery::process::{self, Process, Role};
+use hub_discovery::reads::Reads;
 use hub_discovery::scan::Confidence;
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +22,8 @@ use crate::session::Session;
 pub const LOOK_EVERY: Duration = Duration::from_secs(3);
 /// Nobody started the game.
 const PATIENCE_MS: u64 = 15 * 60 * 1000;
+/// What a save without a telling name is mostly called.
+const DATA: &[&str] = &["dat", "bin", "json", "profile", "data", "gvas", "xml", "db"];
 const FILE: &str = "finding.json";
 const STOP: &str = "finding.stop";
 
@@ -77,6 +83,8 @@ pub struct Finder {
     /// What ran before: not the game.
     others: HashSet<u32>,
     written: HashSet<PathBuf>,
+    /// What is opened in its own folders.
+    reads: Option<Reads>,
     /// What its programs are called.
     names: HashSet<String>,
     pub seen: bool,
@@ -135,6 +143,7 @@ impl Finder {
             started_ms: now_ms(),
             others: running.iter().map(|p| p.pid).collect(),
             written: HashSet::new(),
+            reads: Reads::new(),
             names: HashSet::new(),
             seen: false,
         };
@@ -145,6 +154,12 @@ impl Finder {
     fn watch(&mut self, prefix: Option<PathBuf>) {
         let list = self.new_roots(prefix.as_deref());
         self.before.extend(Snapshot::take(&list));
+        if let Some(reads) = &mut self.reads {
+            // the user's own folders are read by everything
+            for root in list.iter().filter(|r| r.own) {
+                reads.watch(&root.path, &|name| NOISE.contains(&name));
+            }
+        }
         self.roots.extend(list);
         self.prefix = prefix.or(self.prefix.take());
     }
@@ -220,8 +235,21 @@ impl Finder {
             self.names
                 .insert(process.name.trim_end_matches(".exe").to_string());
         }
+        if let Some(reads) = &mut self.reads {
+            reads.take_in();
+            // before the game ran it was somebody else
+            if game.is_empty() && !self.seen {
+                reads.seen = Default::default();
+            }
+            self.written.extend(reads.seen.written.iter().cloned());
+        }
         self.seen |= !game.is_empty();
         !game.is_empty()
+    }
+
+    /// It opened something that looks like a save, or wrote anything.
+    pub fn has_read(&self) -> bool {
+        !self.written.is_empty() || !self.loaded().is_empty()
     }
 
     /// What looks like the game's save by now.
@@ -242,7 +270,7 @@ impl Finder {
         }
         let mut found = analyze(&all, &self.roots, &names, &self.written).candidates;
         found.sort_by_key(|c| (!likely(c), std::cmp::Reverse(c.confidence)));
-        found
+        let mut out: Vec<Found> = found
             .into_iter()
             .take(8)
             .map(|c| Found {
@@ -257,7 +285,56 @@ impl Finder {
                     .collect(),
                 path: c.path,
             })
-            .collect()
+            .collect();
+        // a save it only read so far: nothing changed
+        for (path, files) in self.loaded() {
+            match out.iter_mut().find(|f| f.path == path) {
+                Some(known) => known.likely = true,
+                None => out.push(Found {
+                    path,
+                    files: files.into_iter().take(6).collect(),
+                    likely: true,
+                    looks: true,
+                    sure: false,
+                }),
+            }
+        }
+        out.sort_by_key(|f| !f.likely);
+        out
+    }
+
+    /// The files that look like saves which were opened in the game's own
+    /// folders while it ran, by folder.
+    fn loaded(&self) -> BTreeMap<PathBuf, Vec<String>> {
+        let mut out: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+        for file in self.reads.iter().flat_map(|r| &r.seen.read) {
+            let Some(root) = self
+                .roots
+                .iter()
+                .filter(|r| r.own && file.starts_with(&r.path))
+                .max_by_key(|r| r.path.components().count())
+            else {
+                continue;
+            };
+            let below = file.strip_prefix(&root.path).unwrap_or(file);
+            // by any name: only this game keeps data in its prefix
+            let data = file
+                .extension()
+                .is_none_or(|e| DATA.contains(&e.to_string_lossy().to_lowercase().as_str()))
+                && !root.portable.contains("Program Files")
+                && root.portable != "<base>"
+                && classify(&below.to_string_lossy(), Tags::default()).is_progress();
+            if !looks_like_save(&below.to_string_lossy()) && !data
+                || !std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() > 0)
+            {
+                continue;
+            }
+            if let Some(place) = location(root, file).filter(|p| *p != root.path) {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                out.entry(place).or_default().push(name.to_string());
+            }
+        }
+        out
     }
 }
 

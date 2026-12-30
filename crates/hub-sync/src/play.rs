@@ -22,6 +22,7 @@ use crate::engine::{Outcome, Status, now_ms};
 use crate::model::{Result, State, is_safe_id, read_json, write_json};
 use crate::session::computer_name;
 use crate::store::Store;
+use crate::trophies::{self, News, Place, Watched};
 
 pub const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// Looks without the game before it counts as closed: games start again by
@@ -35,7 +36,7 @@ const GAMES_AGE: Duration = Duration::from_secs(60);
 /// Game Hub was away this long at most (an update, Decky's restart): a game
 /// that still runs is the same session.
 const AWAY_MS: u64 = 10 * 60 * 1000;
-const FOLDER: &str = "timeline";
+pub(crate) const FOLDER: &str = "timeline";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -49,6 +50,8 @@ pub enum Kind {
     Conflict,
     /// The user settled a conflict or brought a version back.
     Chosen,
+    /// An achievement; `detail` is its name.
+    Unlocked,
     /// Written by a newer version.
     #[serde(other)]
     Unknown,
@@ -173,7 +176,7 @@ fn system() -> &'static str {
 }
 
 /// This device, by the same id as in its saves' versions.
-fn device(folder: &Path) -> Result<Device> {
+pub(crate) fn device(folder: &Path) -> Result<Device> {
     let state: State = read_json(&folder.join("state.json"))?.unwrap_or_default();
     let own = folder.join(FOLDER).join("device");
     let id = if is_safe_id(&state.device_id) {
@@ -208,7 +211,7 @@ pub(crate) fn early_device_id(folder: &Path) -> Option<String> {
 }
 
 /// The app and the Decky plugin write the same files.
-fn writing<T>(folder: &Path, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+pub(crate) fn writing<T>(folder: &Path, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let base = folder.join(FOLDER);
     std::fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
     let lock = std::fs::File::create(base.join("write.lock")).map_err(|e| e.to_string())?;
@@ -260,7 +263,7 @@ pub fn edit(folder: &Path, ids: &[String], change: impl Fn(&mut Edit)) -> Result
     })
 }
 
-fn device_folders(folder: &Path) -> Vec<PathBuf> {
+pub(crate) fn device_folders(folder: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(folder.join(FOLDER))
         .into_iter()
         .flatten()
@@ -336,7 +339,8 @@ pub fn history(folder: &Path) -> Vec<Entry> {
             .map(|e| e.path())
             .filter(|p| {
                 p.extension().is_some_and(|e| e == "json")
-                    && p.file_name().is_some_and(|n| n != "edits.json")
+                    && p.file_name()
+                        .is_some_and(|n| n != "edits.json" && n != "trophies.json")
             })
             .collect();
         months.sort();
@@ -434,6 +438,78 @@ pub fn note_sync(folder: &Path, outcome: &Outcome) -> Result<()> {
     new.into_iter().try_for_each(|event| note(folder, event))
 }
 
+/// What Steam itself counted for a game the user added to it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SteamTime {
+    pub shortcut: u32,
+    pub title: String,
+    pub minutes: f64,
+    pub last_ms: u64,
+}
+
+/// Steam's own numbers have what was played before Game Hub was here, and
+/// while it was off. What is missing here is added as time without a day, so
+/// that this device's total is Steam's. True when something was added.
+pub fn note_steam(folder: &Path, list: &[SteamTime]) -> Result<bool> {
+    const NOTICED_MS: u64 = 5 * 60_000;
+    let known = history(folder);
+    let own = device(folder)?.id;
+    let mut changed = false;
+    for time in list {
+        let of = |e: &&Entry| e.own && e.event.shortcut == Some(time.shortcut);
+        // the two don't count at the same moment
+        if known.iter().filter(of).any(|e| e.event.end == End::Running) {
+            continue;
+        }
+        let id = format!("steam-{own}-{}", time.shortcut);
+        let counted: u64 = known
+            .iter()
+            .filter(of)
+            .filter(|e| e.event.kind == Kind::Played)
+            .map(|e| e.event.played_ms)
+            .sum();
+        let before = known
+            .iter()
+            .find(|e| e.event.id == id)
+            .map_or(0, |e| e.event.played_ms);
+        let steams = (time.minutes.max(0.) * 60_000.) as u64;
+        let missing = steams.saturating_sub(counted);
+        if missing < before + NOTICED_MS {
+            continue;
+        }
+        let at = if time.last_ms == 0 {
+            now_ms()
+        } else {
+            time.last_ms
+        };
+        // one month's file for good: the id is looked for in it
+        let at = known
+            .iter()
+            .find(|e| e.event.id == id)
+            .map_or(at, |e| e.event.started_ms);
+        note(
+            folder,
+            Event {
+                id,
+                kind: Kind::Earlier,
+                title: time.title.clone(),
+                shortcut: Some(time.shortcut),
+                started_ms: at,
+                ended_ms: at,
+                played_ms: missing,
+                detail: STEAM.into(),
+                ..Event::now()
+            },
+        )?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// `detail` of a time that Steam counted on one device.
+const STEAM: &str = "steam";
+
 /// The time a library game was played before Game Hub counted, once a game.
 pub fn note_earlier(folder: &Path, games: &[(LibraryGame, u64, u64)]) -> Result<()> {
     let known = history(folder);
@@ -464,7 +540,7 @@ pub fn note_earlier(folder: &Path, games: &[(LibraryGame, u64, u64)]) -> Result<
     Ok(())
 }
 
-fn steam_of(game: &LibraryGame) -> Option<u64> {
+pub(crate) fn steam_of(game: &LibraryGame) -> Option<u64> {
     (game.shop == "steam")
         .then(|| game.object_id.parse().ok())
         .flatten()
@@ -474,7 +550,7 @@ fn same_game(event: &Event, title: &str, steam: Option<u64>) -> bool {
     steam.is_some() && event.steam == steam || normalize(&event.title) == normalize(title)
 }
 
-fn in_steam(path: &Path) -> bool {
+pub(crate) fn in_steam(path: &Path) -> bool {
     path.to_string_lossy()
         .to_lowercase()
         .replace('\\', "/")
@@ -518,6 +594,9 @@ fn is_shared(dir: &Path) -> bool {
 pub struct Games {
     known: Vec<Known>,
     shortcuts: Vec<shortcuts::Shortcut>,
+    trophies: Vec<Place>,
+    /// Steam's own, by number: only to say that they run.
+    steams: HashMap<u64, String>,
 }
 
 impl Games {
@@ -542,7 +621,8 @@ impl Games {
         let Some(machine) = machine else {
             return Games {
                 known,
-                shortcuts: Vec::new(),
+                trophies: trophies::places(folder, None),
+                ..Games::default()
             };
         };
         known.extend(
@@ -565,8 +645,51 @@ impl Games {
         );
         Games {
             known,
+            steams: machine
+                .installs
+                .iter()
+                .filter(|i| i.store == machine::Store::Steam)
+                .filter_map(|i| Some((i.id.as_deref()?.parse().ok()?, i.title.clone())))
+                .collect(),
+            trophies: trophies::places(folder, Some(&machine)),
             shortcuts: shortcuts::all(&machine.steam_roots).unwrap_or_default(),
         }
+    }
+
+    /// The games that run, Steam's own too.
+    pub fn running(&self, processes: &[Process]) -> Vec<Event> {
+        let mut out: Vec<Event> = Vec::new();
+        for process in processes {
+            let game = self.game(process).or_else(|| {
+                let steam = process.steam_app?;
+                let title = self.steams.get(&steam)?;
+                (process::role(&process.name) == Role::Other).then(|| Event {
+                    title: title.clone(),
+                    steam: Some(steam),
+                    ..Event::now()
+                })
+            });
+            if let Some(game) = game
+                && !out.iter().any(|o| same_game(o, &game.title, game.steam))
+            {
+                out.push(game);
+            }
+        }
+        out
+    }
+
+    /// Everything here that can be played, by name.
+    pub fn names(&self) -> Vec<String> {
+        let known = self.known.iter().map(|k| &k.title);
+        let shortcuts = self.shortcuts.iter().map(|s| &s.title);
+        let mut out: Vec<String> = known
+            .chain(shortcuts)
+            .chain(self.steams.values())
+            .cloned()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// Which game a program is; `None` for one of Steam's own, too.
@@ -635,6 +758,7 @@ struct Running {
     gone: u32,
     /// From before Game Hub was away, not seen since.
     unsure: bool,
+    trophies: Watched,
 }
 
 /// Counts while it is asked to [`look`](Tracker::look). One program a device
@@ -677,6 +801,7 @@ impl Tracker {
                     looked: Instant::now(),
                     gone: 0,
                     unsure: true,
+                    trophies: Watched::default(),
                 });
             } else {
                 self.keep(Event {
@@ -759,6 +884,7 @@ impl Tracker {
             looked: Instant::now(),
             gone: 0,
             unsure: false,
+            trophies: Watched::default(),
         }));
         if changed || opened || (!self.running.is_empty() && self.is_time()) {
             self.remember();
@@ -766,12 +892,35 @@ impl Tracker {
         changed
     }
 
+    /// The achievements the running games have just written down.
+    pub fn trophies(&mut self, games: &Games) -> Vec<News> {
+        let mut out = Vec::new();
+        for running in &mut self.running {
+            let place = games
+                .trophies
+                .iter()
+                .find(|p| same_game(&running.event, &p.title, Some(p.steam)));
+            if let Some(place) = place
+                && let Ok(news) = trophies::check(&self.folder, place, &mut running.trophies)
+            {
+                out.extend(news);
+            }
+        }
+        out
+    }
+
     fn is_time(&self) -> bool {
         self.remembered.elapsed() >= REMEMBER_EVERY
     }
 
-    /// Looks until the program ends. `closed` hears of every game's end.
-    pub fn follow(mut self, machine: impl Fn() -> Option<Machine>, closed: impl Fn()) {
+    /// Looks until the program ends. `closed` hears of every game's end,
+    /// `reached` of every new achievement.
+    pub fn follow(
+        mut self,
+        machine: impl Fn() -> Option<Machine>,
+        closed: impl Fn(),
+        reached: impl Fn(News),
+    ) {
         let mut games = Games::default();
         let mut read: Option<Instant> = None;
         loop {
@@ -780,10 +929,12 @@ impl Tracker {
                 read = Some(Instant::now());
             }
             // an error is not "the game closed"
-            if let Ok(processes) = process::list()
-                && self.look(&processes, &games)
-            {
-                closed();
+            if let Ok(processes) = process::list() {
+                // before a game that closed is forgotten
+                self.trophies(&games).into_iter().for_each(&reached);
+                if self.look(&processes, &games) {
+                    closed();
+                }
             }
             std::thread::sleep(LOOK_EVERY);
         }
@@ -897,17 +1048,25 @@ fn summary_at(entries: &[Entry], today: NaiveDate, zone: FixedOffset) -> Summary
         let game = &mut out.games[at];
         game.steam = game.steam.or(event.steam);
         game.last_ms = game.last_ms.max(event.ended_ms);
+        if let Some(id) = event.shortcut.filter(|_| entry.own)
+            && !game.shortcuts.contains(&id)
+        {
+            game.shortcuts.push(id);
+        }
+        if event.kind == Kind::Earlier && event.detail == STEAM {
+            // that device's own count: nobody else has it
+            game.total_ms += event.played_ms;
+            out.total_ms += event.played_ms;
+            add(&mut game.devices, &entry.device, event.played_ms);
+            add(&mut out.devices, &entry.device, event.played_ms);
+            continue;
+        }
         if event.kind == Kind::Earlier {
             let known = earlier.entry(at).or_default();
             if event.played_ms > known.0 {
                 *known = (event.played_ms, entry.device.clone());
             }
             continue;
-        }
-        if let Some(id) = event.shortcut.filter(|_| entry.own)
-            && !game.shortcuts.contains(&id)
-        {
-            game.shortcuts.push(id);
         }
         if game.first_ms == 0 || event.started_ms < game.first_ms {
             game.first_ms = event.started_ms;
@@ -948,7 +1107,12 @@ fn summary_at(entries: &[Entry], today: NaiveDate, zone: FixedOffset) -> Summary
             part.played_ms += played;
         }
     }
-    out.average_ms = out.total_ms / out.sessions.max(1) as u64;
+    let counted: u64 = entries
+        .iter()
+        .filter(|e| e.event.kind == Kind::Played)
+        .map(|e| e.event.played_ms)
+        .sum();
+    out.average_ms = counted / out.sessions.max(1) as u64;
     for (at, (played, device)) in earlier {
         out.games[at].total_ms += played;
         out.total_ms += played;
@@ -1100,6 +1264,30 @@ mod tests {
     }
 
     #[test]
+    fn steams_own_count_fills_what_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path();
+        let mut played = session("1", "Shadows", "2026-12-30T12:00", 120);
+        played.shortcut = Some(77);
+        note(folder, played).unwrap();
+        let time = |minutes| SteamTime {
+            shortcut: 77,
+            title: "Shadows".into(),
+            minutes,
+            last_ms: 1_798_600_000_000,
+        };
+        // 52 hours in Steam, 2 of them were counted here too
+        assert!(note_steam(folder, &[time(52. * 60.)]).unwrap());
+        let total = || summary(&history(folder)).games[0].total_ms / 60_000;
+        assert_eq!(total(), 52 * 60);
+        assert!(!note_steam(folder, &[time(52. * 60. + 1.)]).unwrap());
+        // played while Game Hub was off
+        assert!(note_steam(folder, &[time(53. * 60.)]).unwrap());
+        assert_eq!(total(), 53 * 60);
+        assert_eq!(summary(&history(folder)).games[0].sessions, 1);
+    }
+
+    #[test]
     fn counts_games_that_are_not_steams() {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path();
@@ -1115,6 +1303,7 @@ mod tests {
                 title: "God of War".into(),
                 command: String::new(),
             }],
+            ..Games::default()
         };
         let library = Process {
             pid: 10,

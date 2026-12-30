@@ -168,6 +168,8 @@ fn windows_places(drive: &Path, home: &Path) -> Places {
         ("winPublic", drive.join("users/Public")),
         ("winProgramData", drive.join("ProgramData")),
         ("winDir", drive.join("windows")),
+        // for a save outside of every folder above
+        ("winDrive", drive.to_path_buf()),
     ]);
     places
 }

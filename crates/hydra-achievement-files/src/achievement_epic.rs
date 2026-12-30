@@ -5,9 +5,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
+use crate::StoredUnlock;
 use crate::achievement_files::{AchievementFile, AchievementSource, Folders};
 use crate::achievement_formats::read_stable;
-use crate::achievement_store::StoredUnlock;
 
 pub const ALAN_WAKE_2_NAMESPACE: &str = "c4763f236d08423eb47b4c3008779c84";
 const ALAN_WAKE_2_CONTAINER_NAME: &str = "achievements";

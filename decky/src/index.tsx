@@ -17,7 +17,12 @@ import type { ReactNode } from "react";
 import { CleanModal } from "./clean";
 import { FindCard, GameModal, MissingModal, PathRow, UnknownModal } from "./places";
 import { PlaySection, PlaySettings, patchGamePage } from "./play";
+import { TrophySection } from "./trophies";
+import { startSteamTime } from "./steamtime";
 import {
+  Playing,
+  nowPlaying,
+  describePlaying,
   Finding,
   Game,
   Outcome,
@@ -158,6 +163,32 @@ function Updates({ update, press, part }: ReturnType<typeof useUpdate>) {
   );
 }
 
+/** The game that runs, and how its save is. */
+function PlayingCard() {
+  const [now, setNow] = useState<Playing | null>(null);
+  useEffect(() => {
+    nowPlaying().then(setNow, () => undefined);
+    const listener = addEventListener<[Playing]>("game", (game) => setNow(game.step === "closed" ? null : game));
+    return () => removeEventListener("game", listener);
+  }, []);
+  if (!now) return null;
+  const color = { ready: GREEN, found: GREEN, written: BLUE, searching: BLUE }[now.step as string] ?? AMBER;
+  return (
+    <PanelSection title="Đang chơi">
+      <PanelSectionRow>
+        <Hero
+          color={color}
+          icon={now.step === "searching" ? <FaSync /> : color === AMBER ? <FaExclamation /> : <FaCheck />}
+          spin={now.step === "searching"}
+          title={now.title}
+          text={now.files ? `${now.files} file save` : "Chưa thấy save"}
+          detail={describePlaying(now)}
+        />
+      </PanelSectionRow>
+    </PanelSection>
+  );
+}
+
 function Content() {
   const updates = useUpdate();
   const [about, setAbout] = useState<Info>();
@@ -175,18 +206,24 @@ function Content() {
   }, []);
   const [live, setLive] = useState<Live>();
   const running = useRef(false);
+  const known = useRef(false);
   // the background sync may be at work: show it instead of waiting for it
   const look = useCallback(async () => {
     const now = await getLive().catch(() => undefined);
     running.current = !!now?.running && !!now.live && now.live.phase !== "done";
     setLive(running.current ? now?.live : undefined);
-    if (running.current && now?.live?.outcome.games?.length) setOutcome(now.live.outcome);
+    const found = now?.live?.outcome;
+    if (found?.games?.length || found?.lastSyncMs) {
+      known.current = true;
+      setOutcome(found);
+    }
     return running.current;
   }, []);
   const refresh = useCallback(async () => {
     const next = await info();
     setAbout(next);
-    if (next.connected && !(await look())) await load(status);
+    // what was found before; the background looks at what is new
+    if (next.connected && !(await look()) && !known.current) await load(status);
   }, [load, look]);
 
   useEffect(() => {
@@ -320,6 +357,7 @@ function Content() {
       <style>{CSS}</style>
       <NewVersion {...updates} />
       <FindCard done={refresh} />
+      <PlayingCard />
       <PanelSection>
         <PanelSectionRow>{hero}</PanelSectionRow>
         <PanelSectionRow>
@@ -350,6 +388,7 @@ function Content() {
         </PanelSectionRow>
       </PanelSection>
       <PlaySection />
+      <TrophySection />
       {waiting.length > 0 && (
         <PanelSection title={`Cần bạn xem (${waiting.length})`}>
           {sure.length > 1 && (
@@ -435,6 +474,18 @@ export default definePlugin(() => {
     if (step === "found") say(title, "Đã tìm thấy save. Bạn có thể đóng game.");
     if (step === "nothing") say(title, "Chưa thấy save. Mở Game Hub để tự chọn.");
   });
+  const playing = addEventListener<[Playing]>("game", (game) => {
+    const text = describePlaying(game);
+    if (text) say(game.title, text);
+  });
+  const reached = addEventListener<[{ game: string; earlier: boolean; trophies: { title: string }[] }]>(
+    "reached",
+    ({ game, earlier, trophies }) => {
+      if (earlier) say(game, `Tìm thấy ${trophies.length} thành tựu bạn đã đạt từ trước.`);
+      else trophies.slice(0, 3).forEach((one) => say(`Mở khóa: ${one.title}`, game));
+    },
+  );
+  const stopSteamTime = startSteamTime();
   const unpatch = patchGamePage();
   return {
     name: "Game Hub",
@@ -444,6 +495,9 @@ export default definePlugin(() => {
     onDismount: () => {
       removeEventListener("synced", synced);
       removeEventListener("finding", finding);
+      removeEventListener("game", playing);
+      removeEventListener("reached", reached);
+      stopSteamTime();
       unpatch();
     },
   };

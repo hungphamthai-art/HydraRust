@@ -12,6 +12,7 @@ path = "src/bin/gamehub-sync.rs"
 
 [dependencies]
 hub-discovery = { path = "../hub-discovery" }
+hydra-achievement-files = { path = "../hydra-achievement-files" }
 serde.workspace = true
 serde_json.workspace = true
 dirs.workspace = true

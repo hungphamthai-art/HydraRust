@@ -9,11 +9,14 @@
 //! [`engine`] decides and acts, [`store`] talks to Google Drive through
 //! rclone, [`session`] puts them together for the app and the Decky plugin,
 //! [`finder`] finds the save of a game no rule knows while it is played,
+//! [`trophies`] reads the achievements Steam doesn't keep,
 //! [`play`] remembers when what was played, on which device,
+//! [`companion`] tells the user how it stands while a game runs,
 //! [`clean`] frees the space old Proton folders take, and
 //! [`place`] puts files on disk so that a crash can be undone.
 
 pub mod clean;
+pub mod companion;
 pub mod engine;
 pub mod finder;
 pub mod model;
@@ -21,3 +24,4 @@ pub mod place;
 pub mod play;
 pub mod session;
 pub mod store;
+pub mod trophies;

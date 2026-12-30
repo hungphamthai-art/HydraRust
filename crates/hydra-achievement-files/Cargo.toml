@@ -1,0 +1,18 @@
+[package]
+name = "hydra-achievement-files"
+description = "Where games and Steam emulators keep their achievement files, and how each format reads: shared by the app and Game Hub's sync, which runs without it"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+hydra-db = { path = "../hydra-db" }
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+base64.workspace = true
+crc32fast = "1"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+flate2 = "1"

@@ -3,11 +3,11 @@
 //! Steam integration and the app's log.
 
 pub mod achievement_compare;
-pub mod achievement_epic;
-pub mod achievement_files;
-pub mod achievement_formats;
-pub mod achievement_game_files;
-pub mod achievement_games;
+pub use hydra_achievement_files::{
+    achievement_epic, achievement_files, achievement_formats, achievement_game_files,
+    achievement_games,
+};
+
 pub mod achievement_list;
 pub mod achievement_metadata;
 pub mod achievement_store;

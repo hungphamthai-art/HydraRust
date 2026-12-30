@@ -22,7 +22,7 @@ const MAX_DEPTH: usize = 9;
 pub const MAX_WATCHED: usize = 250_000;
 
 /// Folders that change all the time and are never a game's (lowercase).
-const NOISE: &[&str] = &[
+pub const NOISE: &[&str] = &[
     "microsoft",
     "google",
     "mozilla",
@@ -119,6 +119,12 @@ pub fn roots(environments: &[(&Environment, bool)], install: Option<&Path>) -> V
                 add("winLocalAppData", "");
                 add("winProgramData", "");
                 add("winPublic", "Documents");
+                // launchers in a prefix of the game's own keep saves by
+                // their own programs
+                if *own {
+                    add("winDrive", "Program Files (x86)");
+                    add("winDrive", "Program Files");
+                }
             }
             Os::Linux => {
                 add("xdgData", "");
@@ -337,7 +343,7 @@ fn pattern(file: &str) -> String {
 
 /// The folder to register for a changed file: the save folder it is in, else
 /// the folder it is in, never a root shared by many games.
-fn location(root: &Root, file: &Path) -> Option<PathBuf> {
+pub fn location(root: &Root, file: &Path) -> Option<PathBuf> {
     let below = file.parent()?.strip_prefix(&root.path).ok()?;
     let mut path = root.path.clone();
     for part in below.components() {

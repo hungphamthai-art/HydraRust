@@ -536,7 +536,7 @@ fn process_user_stats(ini: &Ini) -> Vec<Unlock> {
 }
 
 /// Goldberg and the same JSON elsewhere: an object or array with earned + earned_time
-pub(crate) fn process_goldberg(json: &Value) -> Vec<Unlock> {
+pub fn process_goldberg(json: &Value) -> Vec<Unlock> {
     let earned = |v: &Value| match v.get("earned") {
         Some(Value::Bool(b)) => *b,
         Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0),

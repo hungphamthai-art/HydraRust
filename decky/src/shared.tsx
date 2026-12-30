@@ -157,6 +157,38 @@ export const getFinding = callable<[], Finding>("finding");
 export const stopFinding = callable<[], void>("stop_finding");
 export const listJunk = callable<[inUse: string[]], { junk?: Junk[]; error?: string }>("list_junk");
 export const deleteJunk = callable<[paths: string[], inUse: string[]], Cleaned>("delete_junk");
+export interface Playing {
+  step: "ready" | "searching" | "found" | "needs-you" | "written" | "missing" | "closed";
+  title: string;
+  steam: number | null;
+  shortcut: number | null;
+  modifiedMs: number;
+  files: number;
+  synced: boolean;
+  place: string;
+}
+export const nowPlaying = callable<[], Playing | null>("now_playing");
+/** What to tell about the game that runs. */
+export function describePlaying(now: Playing): string {
+  switch (now.step) {
+    case "ready":
+      return now.synced
+        ? `Save đã an toàn trên Drive, lưu ${ago(now.modifiedMs)}.`
+        : `Đã có save, lưu ${ago(now.modifiedMs)}. Đóng game là app đưa lên Drive.`;
+    case "searching":
+      return "Chưa biết game này lưu ở đâu, đang tìm…";
+    case "found":
+      return `Đã tìm thấy save${now.modifiedMs ? `, lưu ${ago(now.modifiedMs)}` : ""}.`;
+    case "needs-you":
+      return "Save của game này cần bạn xem trong Game Hub.";
+    case "written":
+      return "Game vừa ghi save mới. Đóng game là app đưa lên Drive.";
+    case "missing":
+      return "Không tìm thấy save. Mở Game Hub, mục Chưa thấy save, để tự chọn.";
+    default:
+      return "";
+  }
+}
 export const checkUpdate = callable<[], Update>("check_update");
 export const downloadUpdate = callable<[], { path?: string; error?: string }>("download_update");
 export const connect = callable<[], { open?: string; error?: string }>("connect");

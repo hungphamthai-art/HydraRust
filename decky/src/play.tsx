@@ -110,6 +110,8 @@ interface Settings {
   today?: boolean;
   last?: boolean;
   save?: boolean;
+  /** The sum of all devices where Steam shows its own hours. */
+  steam?: boolean;
 }
 
 const getTimeline = callable<[], Timeline>("timeline");
@@ -401,7 +403,8 @@ export function PlaySettings() {
     <PanelSection title="Cài đặt giờ chơi">
       {toggle("play", "Ghi giờ chơi", "Game ngoài Steam, trên máy này")}
       {toggle("saves", "Ghi hoạt động save")}
-      {toggle("show", "Hiện trên trang game", "Trong thư viện Steam")}
+      {toggle("steam", "Tổng giờ ở chỗ giờ chơi của Steam", "Cộng mọi máy, chỉ cho game thêm bằng tay")}
+      {toggle("show", "Thẻ giờ chơi trên trang game", "Trong thư viện Steam")}
       {shows(settings, "show") && (
         <>
           {toggle("compact", "Kiểu gọn", "Chỉ một dòng tổng giờ", false)}

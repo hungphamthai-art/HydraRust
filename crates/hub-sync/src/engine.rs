@@ -9,7 +9,9 @@ use hub_discovery::machine::{Environment, Install, Machine};
 use hub_discovery::manifest::{Manifest, Os};
 use hub_discovery::mapping::{Target, target};
 use hub_discovery::process::{self, Process};
-use hub_discovery::scan::{Confidence, Detection, Location, by_store_id, chosen, game_uuid, scan};
+use hub_discovery::scan::{
+    Confidence, Detection, Location, by_store_id, chosen, game_uuid, scan, scan_for,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
@@ -1072,7 +1074,12 @@ impl<'a> Engine<'a> {
             live.phase = Phase::Scanning;
             self.tell(&live);
         }
-        let report = scan(self.machine, self.manifest);
+        // one game's own places: the others were looked at before
+        let index = match only {
+            Some(game) => Some(self.index_of(game).ok_or("unknown game")?),
+            None => None,
+        };
+        let report = scan_for(self.machine, self.manifest, index);
         // a shortcut whose prefix has a known game's save is that game under
         // the user's own name
         let explained: Vec<&str> = self
@@ -1239,6 +1246,33 @@ impl<'a> Engine<'a> {
             self.tell(&live);
         }
         Ok(outcome)
+    }
+
+    /// The games other devices have sent something of since the last look.
+    /// Reads no folder of a game.
+    pub fn news(&self) -> Result<Vec<String>> {
+        let known = |game: &std::fs::DirEntry| {
+            walkdir::WalkDir::new(game.path())
+                .into_iter()
+                .flatten()
+                .filter(|e| e.file_type().is_file())
+                .count()
+        };
+        let count = || -> BTreeMap<String, usize> {
+            std::fs::read_dir(self.cloud_folder())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|g| (g.file_name().to_string_lossy().to_string(), known(&g)))
+                .collect()
+        };
+        let before = count();
+        self.store.pull(VERSIONS, &self.cloud_folder())?;
+        Ok(count()
+            .into_iter()
+            .filter(|(game, files)| before.get(game) != Some(files))
+            .map(|(game, _)| game)
+            .collect())
     }
 
     /// The user's choice: this device's save (`None`) or a version. Every

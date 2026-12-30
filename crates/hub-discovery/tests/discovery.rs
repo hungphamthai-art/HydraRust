@@ -13,7 +13,7 @@ use hub_discovery::machine::{Install, Machine, Store};
 use hub_discovery::manifest::Manifest;
 use hub_discovery::mapping::{Target, target};
 use hub_discovery::process::{self, Identity, Process, Role};
-use hub_discovery::scan::{Confidence, Detection, Evidence, Report, scan};
+use hub_discovery::scan::{Confidence, Detection, Evidence, Report, scan, scan_for};
 use tempfile::TempDir;
 
 const MANIFEST: &str = r#"
@@ -674,4 +674,35 @@ fn learns_an_unknown_game() {
         Learned::load(&file).is_err(),
         "a damaged list is not an empty one"
     );
+}
+
+#[test]
+fn a_games_own_folders_are_looked_through() {
+    let home = TempDir::new().unwrap();
+    let steam = home.path().join(".local/share/Steam");
+    libraries(&steam, &[]);
+    app(&steam, 1245620, "ELDEN RING", "ELDEN RING");
+    app(&steam, 292030, "The Witcher 3 Wild Hunt", "The Witcher 3");
+    let drive = steam.join("steamapps/compatdata/1245620/pfx/drive_c");
+    std::fs::create_dir_all(user(&steam, 1245620)).unwrap();
+    // where a launcher keeps them, which no list says
+    let saves = drive.join("Program Files (x86)/Some Launcher/savegames/8f3a/6100");
+    put(saves.join("1.save"), "chapter one");
+    put(saves.join("2.save"), "chapter two");
+    put(drive.join("windows/system32/saves/x.sav"), "not a game's");
+    let machine = Machine::linux(home.path());
+    let list = manifest();
+    let at = list.by_steam(1245620);
+    for report in [scan(&machine, &list), scan_for(&machine, &list, at)] {
+        let game = find(&report, "ELDEN RING");
+        assert_eq!(game.locations.len(), 1);
+        let place = &game.locations[0];
+        assert_eq!(
+            place.portable,
+            "<winDrive>/Program Files (x86)/Some Launcher/savegames"
+        );
+        assert_eq!(place.saves().count(), 2);
+        assert_eq!(place.confidence, Confidence::High);
+        assert!(!report.without_saves.contains(&"ELDEN RING".to_string()));
+    }
 }

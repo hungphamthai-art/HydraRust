@@ -1,19 +1,23 @@
 //! One device's sync, put together: the game list, this computer with the
 //! Hydra library, Google Drive, and the engine.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hub_discovery::machine::{LibraryGame, Machine};
-use hub_discovery::manifest::Manifest;
+use hub_discovery::manifest::{Manifest, normalize};
 use hub_discovery::process;
 use hub_discovery::scan::game_uuid;
 use hub_discovery::shortcuts;
 
-use crate::engine::{Engine, OnLive, Outcome};
+use serde::{Deserialize, Serialize};
+
+use crate::engine::{Engine, OnLive, Outcome, now_ms};
 use crate::model::{Result, read_json, write_json};
 use crate::play::{self, Event};
 use crate::store::{Client, Folder, Rclone, Store, rclone_program};
+use crate::trophies;
 
 const MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml";
@@ -32,6 +36,24 @@ pub struct Session {
     /// Told how a sync goes on.
     pub on_live: Option<OnLive>,
     manifest: Option<Manifest>,
+}
+
+const CACHED: &str = "outcome.json";
+
+/// What the last looks found, of every game.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Cached {
+    /// When every game was looked at.
+    pub full_ms: u64,
+    pub outcome: Outcome,
+}
+
+pub fn cached(folder: &Path) -> Cached {
+    read_json(&folder.join(CACHED))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// What this device is called, for the user.
@@ -157,10 +179,24 @@ impl Session {
             .unwrap_or_default();
         if let Some(manifest) = &mut self.manifest {
             machine.add_library(&games, manifest);
+            let mut names: Vec<String> = games.iter().map(|g| g.title.clone()).collect();
             if cfg!(target_os = "linux")
                 && let Some(list) = shortcuts::all(&machine.steam_roots)
             {
+                names.extend(list.iter().map(|s| s.title.clone()));
                 machine.add_shortcuts(&list, manifest);
+            }
+            // for what runs without the list of all games
+            let numbers: BTreeMap<String, u64> = names
+                .iter()
+                .filter_map(|n| {
+                    let at = manifest.by_name(n)?;
+                    Some((normalize(n), manifest.games[at].steam?))
+                })
+                .collect();
+            let path = self.folder.join(trophies::NUMBERS);
+            if read_json(&path).ok().flatten().as_ref() != Some(&numbers) {
+                write_json(&path, &numbers)?;
             }
         }
         Ok(machine)
@@ -206,16 +242,73 @@ impl Session {
         work(&mut engine)
     }
 
+    /// The games other devices sent something of.
+    pub fn news(&mut self) -> Result<Vec<String>> {
+        self.with_engine(|engine| engine.news())
+    }
+
+    /// Remembers what was found, so that no page has to look again.
+    fn remember(&self, outcome: &Outcome, only: Option<&str>) -> Result<()> {
+        let mut cached = cached(&self.folder);
+        match only {
+            None => {
+                cached = Cached {
+                    full_ms: now_ms(),
+                    outcome: outcome.clone(),
+                }
+            }
+            Some(game) => {
+                let all = &mut cached.outcome;
+                all.games.retain(|g| g.game != game);
+                all.games.extend(outcome.games.iter().cloned());
+                all.without_saves.retain(|m| m.game != game);
+                all.without_saves.extend(
+                    outcome
+                        .without_saves
+                        .iter()
+                        .filter(|m| m.game == game)
+                        .cloned(),
+                );
+                let places: Vec<&PathBuf> = outcome.games.iter().flat_map(|g| &g.places).collect();
+                all.unknown.retain(|u| {
+                    !places
+                        .iter()
+                        .any(|p| p.starts_with(&u.path) || u.path.starts_with(p))
+                });
+                all.offline.clone_from(&outcome.offline);
+                if outcome.offline.is_none() {
+                    all.last_sync_ms = now_ms();
+                }
+            }
+        }
+        cached.outcome.uploaded.clear();
+        cached.outcome.restored.clear();
+        write_json(&self.folder.join(CACHED), &cached)
+    }
+
     pub fn sync(&mut self, only: Option<&str>, act: bool) -> Result<Outcome> {
         let outcome = self.with_engine(|engine| engine.sync(only, act))?;
+        self.remember(&outcome, only)?;
         if act {
             // the history is worth less than the saves: it never fails a sync
-            let noted = play::note_sync(&self.folder, &outcome).and_then(|()| {
-                if outcome.offline.is_some() || self.quick {
-                    return Ok(());
-                }
-                play::sync(&self.folder, self.open_store()?.as_ref())
-            });
+            // its numbers were just written
+            let machine = match &self.home {
+                Some(home) => Some(Machine::linux(home)),
+                None => Machine::current(),
+            };
+            let scanned = if self.quick || only.is_some() {
+                Ok(Vec::new())
+            } else {
+                trophies::scan(&self.folder, machine.as_ref())
+            };
+            let noted = scanned
+                .and_then(|_| play::note_sync(&self.folder, &outcome))
+                .and_then(|()| {
+                    if outcome.offline.is_some() || self.quick {
+                        return Ok(());
+                    }
+                    play::sync(&self.folder, self.open_store()?.as_ref())
+                });
             if let Err(error) = noted {
                 let _ = std::fs::write(self.folder.join("timeline.error"), error);
             }

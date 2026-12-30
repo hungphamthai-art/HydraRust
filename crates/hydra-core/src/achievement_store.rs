@@ -10,47 +10,7 @@ use serde_json::{Value, json};
 
 use crate::api::{ApiError, Conditional, HydraApi, Options};
 
-/// An unlock, `{ name, unlockTime, hardcoreUnlockTime }` in JSON.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StoredUnlock {
-    pub name: String,
-    /// Milliseconds since the epoch.
-    pub unlock_time: i64,
-    pub hardcore_unlock_time: Option<i64>,
-}
-
-impl StoredUnlock {
-    pub fn new(name: impl Into<String>, unlock_time: i64) -> Self {
-        Self {
-            name: name.into(),
-            unlock_time,
-            hardcore_unlock_time: None,
-        }
-    }
-
-    pub fn from_json(value: &Value) -> Option<Self> {
-        let name = value.get("name")?.as_str()?.to_string();
-        Some(Self {
-            name,
-            unlock_time: value
-                .get("unlockTime")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0) as i64,
-            hardcore_unlock_time: value
-                .get("hardcoreUnlockTime")
-                .and_then(Value::as_f64)
-                .map(|t| t as i64),
-        })
-    }
-
-    pub fn to_json(&self) -> Value {
-        let mut value = json!({ "name": self.name, "unlockTime": self.unlock_time });
-        if let Some(hardcore) = self.hardcore_unlock_time {
-            value["hardcoreUnlockTime"] = json!(hardcore);
-        }
-        value
-    }
-}
+pub use hydra_achievement_files::StoredUnlock;
 
 /// One game's entry.
 #[derive(Clone, Debug, Default)]

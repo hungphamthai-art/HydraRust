@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 hydra-db = { path = "../hydra-db" }
+hydra-achievement-files = { path = "../hydra-achievement-files" }
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
@@ -51,12 +52,9 @@ hydra-anim = { path = "../hydra-anim" }
 # `sanitize_html` / `sanitize_comment_html`: html5ever's parser, as browsers
 # parse HTML (already in the tree through hydra-bp-data and wry)
 dom_query = "0.28"
-crc32fast = "1"
 # Hydra Support's messages (Chatwoot's markdown); already in the tree through
 # hydra-gpui
 pulldown-cmark.workspace = true
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

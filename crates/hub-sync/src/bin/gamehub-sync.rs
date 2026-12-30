@@ -14,6 +14,8 @@
 //! gamehub-sync watch                          sync when games close
 //! gamehub-sync timeline [delete <id>...]      what was played, on every device
 //! gamehub-sync timeline settings [on|off on|off]   count play time; note syncs
+//! gamehub-sync trophies [scan]                achievements; look for them now
+//! gamehub-sync trophies mark <title> <steam|-> <name> on|off   by hand
 //! gamehub-sync track                          only count play time
 //! ```
 //!
@@ -28,19 +30,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hub_discovery::machine::Machine;
-use hub_discovery::process::{self, Process, Role};
+use hub_discovery::process;
 use hub_sync::clean;
-use hub_sync::engine::{Missing, Outcome, Status, live};
-use hub_sync::finder::{self, Finder};
+use hub_sync::companion::{Companion, Note, sync_games};
+use hub_sync::engine::{Outcome, Phase, Status, live};
+use hub_sync::finder;
 use hub_sync::model::Result;
-use hub_sync::play::{self, Tracker};
-use hub_sync::session::{Session, computer_name, default_folder};
+use hub_sync::play::{self, Games, Tracker};
+use hub_sync::session::{Session, cached, computer_name, default_folder};
+use hub_sync::trophies;
 use serde_json::json;
 
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// Entries of the history the page gets.
 const SHOWN: usize = 300;
 const SYNC_EVERY: Duration = Duration::from_secs(10 * 60);
+const GAMES_AGE: Duration = Duration::from_secs(60);
+/// Another sync on this device may take minutes.
+const BUSY_RETRIES: usize = 60;
 /// Steam's own cloud and the game's last writes come first.
 const AFTER_GAME: Duration = Duration::from_secs(8);
 
@@ -103,19 +110,6 @@ impl App {
         })
     }
 
-    /// The game with no known save that has just started, being watched.
-    fn follow(&mut self, all: &[Process], missing: &[Missing]) -> Option<(String, Finder)> {
-        if finder::is_busy(&self.session.folder) {
-            return None;
-        }
-        let machine = self.session.machine().ok()?;
-        let game = missing
-            .iter()
-            .find(|m| Finder::runs(machine.clone(), &m.title, m.steam_id, all))?;
-        let finder = Finder::new(machine, &game.title, game.steam_id, all);
-        Some((game.game.clone(), finder))
-    }
-
     /// Counts how long games are played, on a thread of its own: a sync takes
     /// minutes.
     fn track(&self) -> Arc<AtomicBool> {
@@ -134,6 +128,10 @@ impl App {
                     println!("{}", json!({ "played": true }));
                     let _ = std::io::stdout().flush();
                 },
+                |news| {
+                    println!("{}", json!({ "reached": news }));
+                    let _ = std::io::stdout().flush();
+                },
             );
         });
         played
@@ -141,94 +139,102 @@ impl App {
 
     fn watch(&mut self) -> Result<()> {
         let played = self.track();
-        let mut playing = false;
+        let mut companion = Companion::default();
+        let mut games = Games::default();
+        let mut read: Option<Instant> = None;
         let mut next = Instant::now();
-        let mut following: Option<(String, Finder)> = None;
-        let mut missing: Vec<Missing> = Vec::new();
+        let home = self.session.home.clone();
+        let tell = |note: &Note| {
+            println!("{}", json!({ "game": note }));
+            let _ = std::io::stdout().flush();
+        };
         loop {
-            if !self.session.is_connected() {
-                std::thread::sleep(LOOK_EVERY);
-                continue;
+            std::thread::sleep(LOOK_EVERY);
+            let fresh = read.is_none_or(|t| t.elapsed() > GAMES_AGE);
+            if fresh {
+                let machine = match &home {
+                    Some(home) => Some(Machine::linux(home)),
+                    None => Machine::current(),
+                };
+                games = Games::of(&self.session.folder, machine);
+                read = Some(Instant::now());
             }
+            let connected = self.session.is_connected();
+            // an error is not "the game closed"
             let all = process::list()?;
-            let now = self.session.machine().is_ok_and(|m| is_playing(&all, &m));
-            if now && !playing {
-                following = self.follow(&all, &missing);
-            }
-            if let Some((_, finder)) = &mut following {
-                finder.note(&all, false);
-            }
-            if playing && !now {
-                std::thread::sleep(AFTER_GAME);
-                next = Instant::now();
-                if let Some((game, mut finder)) = following.take()
-                    && let Err(error) = finder::keep(&mut self.session, &game, &finder.look())
-                {
-                    println!("{}", json!({ "error": error }));
-                }
-            }
-            playing = now;
-            // the next sync tries again
+            let closed = if connected {
+                companion.look(&mut self.session, &all, &games, &tell)
+            } else {
+                Vec::new()
+            };
             if played.swap(false, Ordering::Relaxed)
+                && connected
                 && let Err(error) = self.session.sync_history()
             {
+                // the next sync tries again
                 println!("{}", json!({ "error": error }));
             }
-            if !playing && Instant::now() >= next {
-                match self.session.sync(None, true) {
-                    Ok(outcome) => {
-                        let conflicts = titles(&outcome, Status::Conflict);
-                        missing.clone_from(&outcome.without_saves);
-                        let found: Vec<&str> = missing
+            if !connected {
+                continue;
+            }
+            let mut due: Vec<String> = closed.into_iter().filter_map(|c| c.game).collect();
+            if !due.is_empty() {
+                std::thread::sleep(AFTER_GAME);
+            }
+            let mut everything = false;
+            if !companion.is_playing() {
+                if fresh {
+                    let more = companion.due(&mut self.session, &games);
+                    everything = more.all;
+                    due.extend(more.games);
+                }
+                if !everything && Instant::now() >= next {
+                    next = Instant::now() + SYNC_EVERY;
+                    match self.session.news() {
+                        Ok(news) => due.extend(news),
+                        Err(error) => println!("{}", json!({ "offline": error })),
+                    }
+                }
+            }
+            due.sort();
+            due.dedup();
+            if !everything && due.is_empty() {
+                continue;
+            }
+            let mut result = Err(String::new());
+            for _ in 0..BUSY_RETRIES {
+                result = if everything {
+                    self.session.sync(None, true)
+                } else {
+                    sync_games(&mut self.session, &due)
+                };
+                // the page is at it: right after it
+                match &result {
+                    Err(error) if error.starts_with("busy:") => std::thread::sleep(LOOK_EVERY),
+                    _ => break,
+                }
+            }
+            match result {
+                Ok(outcome) => println!(
+                    "{}",
+                    json!({
+                        "uploaded": outcome.uploaded,
+                        "restored": outcome.restored,
+                        "conflicts": titles(&outcome, Status::Conflict),
+                        "found": outcome
+                            .without_saves
                             .iter()
                             .filter(|m| !m.suggested.is_empty())
                             .map(|m| m.title.as_str())
-                            .collect();
-                        println!(
-                            "{}",
-                            json!({
-                                "uploaded": outcome.uploaded,
-                                "restored": outcome.restored,
-                                "conflicts": conflicts,
-                                "found": found,
-                                "offline": outcome.offline,
-                            })
-                        );
-                    }
-                    // the page is looking: right after it
-                    Err(error) if error.starts_with("busy:") => {
-                        std::thread::sleep(LOOK_EVERY);
-                        continue;
-                    }
-                    Err(error) => println!("{}", json!({ "error": error })),
-                }
-                let _ = std::io::stdout().flush();
-                next = Instant::now() + SYNC_EVERY;
+                            .collect::<Vec<_>>(),
+                        "offline": outcome.offline,
+                    })
+                ),
+                Err(error) => println!("{}", json!({ "error": error })),
             }
-            std::thread::sleep(LOOK_EVERY);
+            let _ = std::io::stdout().flush();
         }
     }
-}
-
-fn is_playing(all: &[Process], machine: &Machine) -> bool {
-    all.iter().any(|p| {
-        process::role(&p.name) == Role::Other
-            && (p.steam_app.is_some()
-                || p.shortcut.is_some()
-                || p.prefix
-                    .as_ref()
-                    .is_some_and(|prefix| machine.shortcuts.iter().any(|(_, s)| s == prefix))
-                    && !p
-                        .executable
-                        .as_deref()
-                        .is_some_and(|e| e.to_string_lossy().contains("/drive_c/windows/"))
-                || p.executable.as_deref().is_some_and(|e| {
-                    machine
-                        .installs
-                        .iter()
-                        .any(|i| process::is_inside(e, &i.dir))
-                }))
-    })
 }
 
 fn titles(outcome: &Outcome, status: Status) -> Vec<&str> {
@@ -285,7 +291,12 @@ fn run(app: &mut App) -> Result<()> {
         }
         // for the page, also while another process syncs
         ["live"] => {
-            let (running, live) = live(&app.session.folder);
+            let (running, mut live) = live(&app.session.folder);
+            // between two syncs: what is known of every game
+            if !running || live.phase == Phase::Done {
+                live.phase = Phase::Done;
+                live.outcome = cached(&app.session.folder).outcome;
+            }
             println!("{}", json!({ "running": running, "live": live }));
             Ok(())
         }
@@ -358,6 +369,36 @@ fn run(app: &mut App) -> Result<()> {
                 "{}",
                 json!({ "summary": play::summary(&entries), "entries": shown })
             );
+            Ok(())
+        }
+        ["trophies"] => {
+            println!("{}", json!({ "games": trophies::all(&app.session.folder) }));
+            Ok(())
+        }
+        // looks at every game now: also what was reached long ago
+        ["trophies", "scan"] => {
+            app.session.machine()?;
+            let machine = match &app.session.home {
+                Some(home) => Some(Machine::linux(home)),
+                None => Machine::current(),
+            };
+            let news = trophies::scan(&app.session.folder, machine.as_ref())?;
+            println!("{}", json!({ "news": news }));
+            Ok(())
+        }
+        ["trophies", "mark", title, steam, name, done] => trophies::mark(
+            &app.session.folder,
+            title,
+            steam.parse().ok(),
+            name,
+            *done == "on",
+        ),
+        // what Steam counted: a list as JSON
+        ["timeline", "steam", list] => {
+            let list: Vec<play::SteamTime> =
+                serde_json::from_str(list).map_err(|e| e.to_string())?;
+            let changed = play::note_steam(&app.session.folder, &list)?;
+            println!("{}", json!({ "changed": changed }));
             Ok(())
         }
         ["timeline", "delete", ids @ ..] => {

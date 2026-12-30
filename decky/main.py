@@ -35,6 +35,8 @@ class Plugin:
         self.watch_task = None
         self.sign_in = None
         self.finder = None
+        # the last word about the game that runs
+        self.playing = None
         self.bin = self._programs()
         self._start_watch()
 
@@ -161,6 +163,13 @@ class Plugin:
                 if event.get("played"):
                     await decky.emit("played")
                     continue
+                if event.get("game"):
+                    self.playing = None if event["game"]["step"] == "closed" else event["game"]
+                    await decky.emit("game", event["game"])
+                    continue
+                if event.get("reached"):
+                    await decky.emit("reached", event["reached"])
+                    continue
                 if event.get("error"):
                     decky.logger.warning("sync: %s", event["error"])
                 await decky.emit("synced", event)
@@ -187,6 +196,22 @@ class Plugin:
         """{"summary", "entries"} of every device, without the network."""
         return await self._run("timeline", seconds=60)
 
+    async def steam_times(self, times: list):
+        """What Steam counted for the games added to it by hand."""
+        return await self._run("timeline", "steam", json.dumps(times), seconds=60)
+
+    # ---- achievements
+
+    async def trophies(self):
+        return await self._run("trophies", seconds=60)
+
+    async def scan_trophies(self):
+        return await self._run("trophies", "scan")
+
+    async def mark_trophy(self, title: str, steam: int, name: str, done: bool):
+        number = str(steam) if steam else "-"
+        return await self._run("trophies", "mark", title, number, name, "on" if done else "off")
+
     async def delete_entries(self, ids: list):
         return await self._run("timeline", "delete", *ids, seconds=60) if ids else {}
 
@@ -201,7 +226,9 @@ class Plugin:
         with open(self._settings_file(), "w", encoding="utf-8") as file:
             json.dump({**self._settings(), "badge": badge}, file)
         words = ["on" if wanted.get(name, True) else "off" for name in ("play", "saves")]
-        return await self._run("timeline", "settings", *words, seconds=20)
+        answer = await self._run("timeline", "settings", *words, seconds=20)
+        await decky.emit("play-settings")
+        return answer
 
     async def live(self):
         """How a sync goes on, whoever started it: {"running", "live"}."""
@@ -213,18 +240,29 @@ class Plugin:
     async def sync(self):
         return await self._run("sync", seconds=SYNC_SECONDS)
 
+    async def now_playing(self):
+        return self.playing
+
+    async def _then_look(self, answer, *games):
+        """After a choice about a few games only those are looked at again."""
+        if not answer.get("error"):
+            for game in games:
+                await self._run("sync", game, seconds=SYNC_SECONDS)
+        return answer
+
     async def choose(self, game: str, system: str, version: str):
-        return await self._run("choose", game, system, *([version] if version else []))
+        answer = await self._run("choose", game, system, *([version] if version else []))
+        return await self._then_look(answer, game)
 
     async def confirm(self, games: list):
-        return await self._run("confirm", *games)
+        return await self._then_look(await self._run("confirm", *games), *games)
 
     async def folders(self, game: str, paths: list):
         """The folders and files that are the game's save; [] finds them."""
-        return await self._run("folders", game, *paths)
+        return await self._then_look(await self._run("folders", game, *paths), game)
 
     async def use_copy(self, game: str, prefix: str):
-        return await self._run("copy", game, prefix)
+        return await self._then_look(await self._run("copy", game, prefix), game)
 
     # ---- the search while playing
 
@@ -276,7 +314,7 @@ class Plugin:
         return ["--in-use", ",".join(ids)] if ids else []
 
     async def ignore(self, game: str):
-        return await self._run("ignore", game)
+        return await self._then_look(await self._run("ignore", game), game)
 
     async def connect(self):
         """Starts the sign-in and answers with the page to open; "connected"
