@@ -76,7 +76,10 @@ fn t(key: &str) -> SharedString {
 }
 
 fn with(key: &str, values: &[(&str, SharedString)]) -> SharedString {
-    let values: Vec<_> = values.iter().map(|(k, v)| (*k, v.to_string().into())).collect();
+    let values: Vec<_> = values
+        .iter()
+        .map(|(k, v)| (*k, v.to_string().into()))
+        .collect();
     tr_with(&format!("hub_patches.{key}"), &values)
 }
 

@@ -25,6 +25,7 @@ import { patchGamePage } from "./play";
 import { CSS, describePlaying } from "./shared";
 import type { Finding, Playing, Synced } from "./shared";
 import { startSteamTime } from "./steamtime";
+import { Store } from "./store";
 import { useUpdate } from "./update";
 import { Viet, startViet } from "./viet";
 
@@ -73,6 +74,8 @@ function Content() {
         return <Saves go={go} />;
       case "viet":
         return <Viet />;
+      case "store":
+        return <Store />;
       case "timeline":
         return <TimelinePage />;
       case "trophies":

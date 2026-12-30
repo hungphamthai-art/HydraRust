@@ -377,6 +377,7 @@ impl Session {
     pub fn use_copy(&mut self, game: &str, prefix: &Path) -> Result<()> {
         self.with_engine(|engine| {
             engine.state.copies.insert(game.into(), prefix.into());
+            engine.state.chosen_now.insert(game.into());
             engine.state.confirmed.insert(game.into());
             engine.state.ignored.remove(game);
             engine.save_state()

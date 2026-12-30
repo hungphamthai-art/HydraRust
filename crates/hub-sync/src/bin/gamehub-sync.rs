@@ -501,16 +501,22 @@ fn run(app: &mut App) -> Result<()> {
                 Some(home) => Some(Machine::linux(home)),
                 None => Machine::current(),
             };
-            let news = trophies::scan(&app.session.folder, machine.as_ref())?;
+            // with the lists more files can be told apart
             let learned = trophies::learn_all(&app.session.folder, machine.as_ref());
+            let news = trophies::scan(&app.session.folder, machine.as_ref())?;
             println!("{}", json!({ "news": news, "lists": learned.err() }));
             Ok(())
         }
         // the whole list of one game
         ["trophies", "learn", title, steam] => {
             let steam = steam.parse().map_err(|_| "not a Steam number")?;
-            let count = trophies::learn(&app.session.folder, title, steam)?;
-            println!("{}", json!({ "count": count }));
+            let machine = match &app.session.home {
+                Some(home) => Some(Machine::linux(home)),
+                None => Machine::current(),
+            };
+            let (count, reached) =
+                trophies::learn_and_scan(&app.session.folder, machine.as_ref(), title, steam)?;
+            println!("{}", json!({ "count": count, "reached": reached }));
             Ok(())
         }
         ["trophies", "mark", title, steam, name, done] => trophies::mark(

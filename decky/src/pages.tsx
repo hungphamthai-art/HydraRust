@@ -7,6 +7,7 @@ import {
   LuBell,
   LuBrush,
   LuCloud,
+  LuDownload,
   LuGamepad2,
   LuHistory,
   LuLanguages,
@@ -17,6 +18,7 @@ import {
 } from "react-icons/lu";
 
 import { CleanModal } from "./clean";
+import { plain } from "./steamtime";
 import {
   change,
   entriesOf,
@@ -57,6 +59,7 @@ import {
   line,
 } from "./kit";
 import { GameViet, offers } from "./viet";
+import { PickGame } from "./pick";
 import { FindCard, GameModal, MissingModal, UnknownModal } from "./places";
 import { Days, EntryRow, FILTERS, day, long } from "./play";
 import type { Entry } from "./play";
@@ -80,20 +83,42 @@ import type { GameTrophies, Trophy } from "./trophies";
 import type { Updating } from "./update";
 
 export type Page =
-  | { name: "home" | "library" | "saves" | "viet" | "timeline" | "trophies" | "stats" | "clean" | "notices" | "settings" }
+  | { name: "home" | "library" | "saves" | "viet" | "store" | "timeline" | "trophies" | "stats" | "clean" | "notices" | "settings" }
   | { name: "game" | "game-trophies" | "game-timeline"; key: string };
 export type Go = (page: Page) => void;
 
 const find = (key: string): Whole | undefined => games().find((game) => game.key === key);
 
+/** What is known of the game while it runs: newer than the last sync. */
+const playingNow = (game: Whole) => {
+  const now = state.playing;
+  if (!now) return undefined;
+  const same = (!!now.shortcut && now.shortcut === game.shortcut) || plain(now.title) === game.key;
+  return same ? now : undefined;
+};
+
 /** One line on how a game's save is, with its color. */
 function saveWords(game: Whole): { text: string; color: string } {
+  const now = playingNow(game);
+  if (now && !(game.save && game.save.localFiles > 0)) {
+    if (now.step === "searching") return { text: "Đang tìm, bạn hãy lưu trong game", color: BLUE };
+    if (now.step === "fresh") return { text: "Save cũ được chép vào khi đóng game", color: BLUE };
+    if (["found", "ready", "written"].includes(now.step)) {
+      return { text: "Đã thấy save, lên Drive khi đóng game", color: GREEN };
+    }
+  }
   if (game.save) return { text: WORDS[game.save.status], color: COLORS[game.save.status] };
   if (game.missing?.suggested.length) return { text: "Có chỗ khả nghi, bấm để xem", color: AMBER };
   return { text: "Chưa thấy save", color: SUB };
 }
 
 const openSave = (game: Whole) => {
+  const now = playingNow(game);
+  if (now && !(game.save && game.save.localFiles > 0) && now.step !== "missing") {
+    const place = now.place ? ` Chỗ lưu: ${now.place.replace(/^.*\/drive_c\//, "")}` : "";
+    say(game.title, `${saveWords(game).text}.${place}`);
+    return;
+  }
   if (game.save) showModal(<GameModal game={game.save} done={loadSaves} />);
   else if (game.missing) showModal(<MissingModal game={game.missing} done={loadSaves} />);
   else say(game.title, "Mở game một lần, app sẽ tự tìm save.");
@@ -181,8 +206,13 @@ function Front({ go }: { go: Go }) {
   const now = state.playing;
   const all = games();
   const game = now
-    ? (all.find((one) => (now.shortcut && one.shortcut === now.shortcut) || one.title === now.title) ??
-      ({ key: "", title: now.title, steam: now.steam, installed: true } as Whole))
+    ? (all.find(
+        (one) =>
+          (!!now.shortcut && one.shortcut === now.shortcut) ||
+          one.key === plain(now.title) ||
+          (!!now.steam && one.steam === now.steam),
+      ) ??
+      ({ key: plain(now.title), title: now.title, steam: now.steam, installed: true } as Whole))
     : all[0];
   if (!game) return null;
   const save = saveWords(game);
@@ -391,6 +421,7 @@ export function Home({ go, updates }: { go: Go; updates: Updating }) {
         <Tile icon={<LuLanguages />} label="Việt hoá" badge={offers().length} open={() => go({ name: "viet" })} />
       </Focusable>
       <List>
+        <ListRow left={<LuDownload color={SUB} size={18} />} title="Tải game" open={() => go({ name: "store" })} />
         <ListRow left={<LuHistory color={SUB} size={18} />} title="Timeline" open={() => go({ name: "timeline" })} />
         <ListRow left={<LuTrophy color={SUB} size={18} />} title="Thành tựu" open={() => go({ name: "trophies" })} />
         <ListRow left={<LuBarChart3 color={SUB} size={18} />} title="Thống kê" open={() => go({ name: "stats" })} />
@@ -992,7 +1023,7 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
   const [asking, setAsking] = useState(false);
   const [problem, setProblem] = useState("");
   const own = game.trophies;
-  const steam = own?.steam ?? game.steam;
+  const steam = game.steam ?? own?.steam;
   const whole = !!own?.complete && own.trophies.some((one) => one.percent !== undefined);
   const learn = async () => {
     if (!steam) return;
@@ -1015,6 +1046,7 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
   useEffect(() => {
     if (steam && !whole && !learned.has(steam)) learn();
   }, [steam]);
+  const choose = () => showModal(<PickGame title={game.title} />);
   if (!own) {
     return (
       <>
@@ -1033,6 +1065,7 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
             Lấy danh sách thành tựu
           </Button>
         )}
+        <Button open={choose}>{steam ? "Sai game? Chọn lại" : "Chọn đúng game trên Steam"}</Button>
         <ScanButton />
       </>
     );
@@ -1112,6 +1145,7 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
       <Text size={11} color={SUB} wrap>
         Bấm vào cái chưa đạt để tự đánh dấu. Cái đọc từ file của game thì không sửa được.
       </Text>
+      <Button open={choose}>Sai game? Chọn lại</Button>
       <ScanButton />
     </>
   );
@@ -1302,6 +1336,7 @@ export const TITLES: Record<Exclude<Page["name"], "home" | "game">, string> = {
   library: "Thư viện",
   saves: "Save game",
   viet: "Việt hoá",
+  store: "Tải game",
   timeline: "Timeline",
   trophies: "Thành tựu",
   stats: "Thống kê",

@@ -315,6 +315,7 @@ fn on_event(event: Event, cx: &mut App) {
             shell::reload_library(cx);
             if notify {
                 crate::services::notify::extraction_complete(&game_id);
+                crate::services::installer::after_extraction(&game_id, cx);
             }
         }
         Event::ExtractionFailed { failure, .. } => {

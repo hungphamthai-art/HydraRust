@@ -7850,6 +7850,7 @@
     "game_ready_local": "It has a save. It goes to Drive when you close the game.",
     "game_searching": "Looking for where this game saves…",
     "game_found": "Its save was found.",
+    "game_fresh": "This new install has no save yet. Close the game and the old one is put in, then start it again.",
     "game_needs_you": "Its save needs a decision from you in Game Hub.",
     "game_written": "It has just saved. The save goes to Drive when you close the game.",
     "game_missing": "No save was found. Choose it on the Saves page."

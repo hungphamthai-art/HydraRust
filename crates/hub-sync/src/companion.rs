@@ -34,6 +34,9 @@ const MAX_FILES: usize = 2_000;
 pub enum Step {
     /// The game runs and its save is known.
     Ready,
+    /// It was added to Steam again and has no save yet: the old one is put
+    /// in when it closes.
+    Fresh,
     /// It runs and has no known save: it is being looked for.
     Searching,
     /// Found just now.
@@ -230,6 +233,10 @@ impl Companion {
                 .game_id("steam", &steam.unwrap_or_default(), &playing.event.title)
                 .ok()
         });
+        if playing.is_fresh() {
+            tell(&note(Step::Fresh, &playing));
+            return playing;
+        }
         if !playing.save.as_ref().is_some_and(has_files) {
             tell(&note(Step::Searching, &playing));
             // this game alone, everywhere it can have written
@@ -268,6 +275,24 @@ impl Companion {
 }
 
 impl Playing {
+    /// Its save is known, but not in the prefix it runs in.
+    fn is_fresh(&self) -> bool {
+        let (Some(save), Some(shortcut)) = (&self.save, self.event.shortcut) else {
+            return false;
+        };
+        if save.local_files == 0 {
+            return !save.versions.is_empty() && save.system == "windows";
+        }
+        let own = format!("/compatdata/{shortcut}/");
+        let text = |p: &PathBuf| p.to_string_lossy().to_string();
+        save.places.iter().any(|p| text(p).contains("/compatdata/"))
+            && !save.places.iter().any(|p| text(p).contains(&own))
+            && !save
+                .copies
+                .iter()
+                .any(|c| format!("{}/", c.prefix.display()).contains(&own))
+    }
+
     /// Looks in the places known for this game. True when its save is there.
     fn search(&mut self, session: &mut Session) -> bool {
         let Some(game) = self.game.clone() else {

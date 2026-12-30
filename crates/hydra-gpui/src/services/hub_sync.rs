@@ -247,17 +247,25 @@ pub fn folder() -> Option<PathBuf> {
     SHARED.get().map(|s| s.folder.clone())
 }
 
-/// The games of this computer with a folder a translation can be in.
-pub fn patch_targets() -> Vec<patches::Target> {
+/// Writes the library down now, for what else runs on this device.
+pub fn keep_library() {
     let Some(shared) = SHARED.get() else {
-        return Vec::new();
+        return;
     };
-    // the library may have changed since the last sync
     let known = Session::new(shared.folder.clone())
         .and_then(|session| session.set_library(&library(&shared.db)));
     if let Err(error) = known {
         log::warn!("[Save sync] library: {error}");
     }
+}
+
+/// The games of this computer with a folder a translation can be in.
+pub fn patch_targets() -> Vec<patches::Target> {
+    let Some(shared) = SHARED.get() else {
+        return Vec::new();
+    };
+    // it may have changed since the last sync
+    keep_library();
     patches::targets(&shared.folder, &Machine::current().unwrap_or_default())
 }
 
@@ -274,10 +282,10 @@ pub fn with_drive<T>(
 pub fn scan_trophies() -> Result<usize, String> {
     let folder = folder().ok_or("no folder")?;
     let machine = Machine::current();
-    let news = trophies::scan(&folder, machine.as_ref())?;
     if let Err(error) = trophies::learn_all(&folder, machine.as_ref()) {
         log::warn!("[Achievements] lists: {error}");
     }
+    let news = trophies::scan(&folder, machine.as_ref())?;
     sync_history();
     Ok(news.iter().map(|n| n.trophies.len()).sum())
 }
@@ -349,6 +357,7 @@ fn tell_game(note: &Note) {
         Step::Ready => "game_ready_local",
         Step::Searching => "game_searching",
         Step::Found => "game_found",
+        Step::Fresh => "game_fresh",
         Step::NeedsYou => "game_needs_you",
         Step::Written => "game_written",
         Step::Missing => "game_missing",

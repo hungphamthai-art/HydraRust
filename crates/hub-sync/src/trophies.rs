@@ -34,6 +34,8 @@ const FILE: &str = "trophies.json";
 const DEFINITIONS: &str = "definitions";
 /// Steam's numbers of the games it only knows by a name the user gave.
 pub const NUMBERS: &str = "numbers.json";
+/// The same as the user or Steam's store search said; these win.
+const OWN_NUMBERS: &str = "own-numbers.json";
 /// How often the places are looked for again while a game runs.
 const PLACES_AGE: Duration = Duration::from_secs(60);
 
@@ -104,6 +106,157 @@ pub struct Place {
     pub steam: u64,
     executable: Option<PathBuf>,
     folders: Folders,
+    /// The Wine prefix, for files in places nobody has a rule for.
+    prefix: Option<PathBuf>,
+}
+
+/// Steam's numbers by title.
+fn numbers(folder: &Path) -> BTreeMap<String, u64> {
+    let read = |name: &str| -> BTreeMap<String, u64> {
+        read_json(&folder.join(name))
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
+    let mut out = read(NUMBERS);
+    let own = read(OWN_NUMBERS);
+    out.extend(
+        own.into_iter()
+            .filter(|(_, id)| *id > 0)
+            .map(|(title, id)| (normalize(&title), id)),
+    );
+    out
+}
+
+/// The number a copy of a game carries for its Steam stand-in.
+fn number_beside(executable: &Path) -> Option<u64> {
+    let root = hub_discovery::machine::install_root(executable, &[])
+        .filter(|d| !hub_discovery::machine::is_shared(d))?;
+    let digits = |text: &str| {
+        let text: String = text
+            .trim()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        text.parse::<u64>().ok().filter(|id| *id > 480)
+    };
+    walkdir::WalkDir::new(root)
+        .max_depth(5)
+        .into_iter()
+        .flatten()
+        .take(20_000)
+        .filter(|e| e.file_type().is_file())
+        .find_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            let small = || entry.metadata().is_ok_and(|m| m.len() < 256 * 1024);
+            match name.as_str() {
+                "steam_appid.txt" if small() => {
+                    digits(&std::fs::read_to_string(entry.path()).ok()?)
+                }
+                "steam_emu.ini" | "steam_api.ini" | "steam_api64.ini" | "onlinefix.ini"
+                | "cream_api.ini" | "valve.ini"
+                    if small() =>
+                {
+                    let text = std::fs::read(entry.path()).ok()?;
+                    let text = String::from_utf8_lossy(&text).to_lowercase();
+                    let value = |key: &str| {
+                        text.lines().find_map(|line| {
+                            let (name, value) = line.split_once('=')?;
+                            (name.trim() == key).then(|| digits(value))?
+                        })
+                    };
+                    value("realappid").or_else(|| value("appid"))
+                }
+                _ => None,
+            }
+        })
+}
+
+/// Files that say what was reached, wherever a game's stand-in for Steam puts
+/// them. Only one whose every name is on the game's own list counts.
+fn guess_files(place: &Place, list: &[Definition]) -> Vec<AchievementFile> {
+    use hydra_achievement_files::achievement_files::AchievementSource as Source;
+    const INI: &[Source] = &[
+        Source::IniSections,
+        Source::IniHaveAchieved,
+        Source::IniAchieved,
+        Source::IniHexState,
+        Source::IniStateAndTime,
+        Source::IniAtSeparated,
+        Source::CreamApi,
+        Source::UserStats,
+        Source::Anadius,
+    ];
+    const JSON: &[Source] = &[Source::Goldberg, Source::Steam];
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let mut roots: Vec<PathBuf> = place
+        .prefix
+        .iter()
+        .flat_map(|p| ["drive_c/users", "drive_c/ProgramData"].map(|below| p.join(below)))
+        .collect();
+    roots.extend(
+        place
+            .executable
+            .as_deref()
+            .and_then(|e| hub_discovery::machine::install_root(e, &[]))
+            .filter(|d| !hub_discovery::machine::is_shared(d)),
+    );
+    let number = place.steam.to_string();
+    let mut out = Vec::new();
+    let mut tried = 0;
+    for root in roots {
+        let walk = walkdir::WalkDir::new(&root)
+            .max_depth(10)
+            .into_iter()
+            .flatten()
+            .take(60_000);
+        for entry in walk.filter(|e| e.file_type().is_file()) {
+            let path = entry.path();
+            let below = path
+                .strip_prefix(&root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .to_lowercase();
+            let named = ["achiev", "trophy", "stats"]
+                .iter()
+                .any(|w| below.contains(w))
+                || below.split(['/', '\\']).any(|part| part == number);
+            let kinds = match path.extension().and_then(|e| e.to_str()) {
+                Some(e) if e.eq_ignore_ascii_case("json") => JSON,
+                Some(e)
+                    if ["ini", "cfg", "txt"]
+                        .iter()
+                        .any(|k| e.eq_ignore_ascii_case(k)) =>
+                {
+                    INI
+                }
+                _ => continue,
+            };
+            let small = entry.metadata().is_ok_and(|m| m.len() < 4 * 1024 * 1024);
+            if !named || !small || tried >= 400 {
+                continue;
+            }
+            tried += 1;
+            let known = |name: &str| list.iter().any(|d| d.name.eq_ignore_ascii_case(name));
+            let best = kinds
+                .iter()
+                .filter_map(|source| {
+                    let found = achievement_files::parse_checked(path, *source)?;
+                    let all = !found.is_empty() && found.iter().all(|u| known(&u.name));
+                    all.then_some((found.len(), *source))
+                })
+                .max_by_key(|(count, _)| *count);
+            if let Some((_, source)) = best {
+                out.push(AchievementFile {
+                    source,
+                    path: path.to_path_buf(),
+                });
+            }
+        }
+    }
+    out
 }
 
 fn key(title: &str, steam: Option<u64>) -> String {
@@ -137,10 +290,7 @@ pub fn places(folder: &Path, machine: Option<&Machine>) -> Vec<Place> {
         .ok()
         .flatten()
         .unwrap_or_default();
-    let numbers: BTreeMap<String, u64> = read_json(&folder.join(NUMBERS))
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let numbers = numbers(folder);
     let number = |title: &str| numbers.get(&normalize(title)).copied();
     let own = Folders::windows().filter(|_| cfg!(windows));
     let mut out: Vec<Place> = Vec::new();
@@ -151,19 +301,20 @@ pub fn places(folder: &Path, machine: Option<&Machine>) -> Vec<Place> {
         if game.executable.as_deref().is_some_and(play::in_steam) {
             continue;
         }
-        let folders = own.clone().or_else(|| {
-            let prefix = game
-                .prefix
-                .clone()
-                .or_else(|| prefix_of(game.executable.as_deref()?))?;
-            Some(Folders::wine(&prefix, ""))
-        });
+        let prefix = game
+            .prefix
+            .clone()
+            .or_else(|| prefix_of(game.executable.as_deref()?));
+        let folders = own
+            .clone()
+            .or_else(|| Some(Folders::wine(prefix.as_deref()?, "")));
         if let Some(folders) = folders {
             out.push(Place {
                 title: game.title.clone(),
                 steam,
                 executable: game.executable.clone(),
                 folders,
+                prefix,
             });
         }
     }
@@ -171,7 +322,9 @@ pub fn places(folder: &Path, machine: Option<&Machine>) -> Vec<Place> {
         return out;
     };
     for shortcut in shortcuts::all(&machine.steam_roots).unwrap_or_default() {
-        let Some(steam) = number(&shortcut.title) else {
+        let executable = program(&shortcut.command);
+        let Some(steam) = number(&shortcut.title).or_else(|| number_beside(executable.as_deref()?))
+        else {
             continue;
         };
         let prefix = machine.steam_roots.iter().find_map(|root| {
@@ -182,8 +335,9 @@ pub fn places(folder: &Path, machine: Option<&Machine>) -> Vec<Place> {
             out.push(Place {
                 title: shortcut.title.clone(),
                 steam,
-                executable: program(&shortcut.command),
+                executable,
                 folders: Folders::wine(&prefix, ""),
+                prefix: Some(prefix),
             });
         }
     }
@@ -201,6 +355,7 @@ pub fn places(folder: &Path, machine: Option<&Machine>) -> Vec<Place> {
             if copy.prefix.join("drive_c").is_dir() {
                 out.push(Place {
                     folders,
+                    prefix: Some(copy.prefix.clone()),
                     ..known.clone()
                 });
             }
@@ -215,6 +370,7 @@ pub struct Watched {
     files: Vec<AchievementFile>,
     looked: Option<Instant>,
     seen: HashMap<PathBuf, i64>,
+    guessed: bool,
     cache: LocationsCache,
 }
 
@@ -309,6 +465,11 @@ pub struct News {
 /// returned.
 pub fn check(folder: &Path, place: &Place, watched: &mut Watched) -> Result<Option<News>> {
     watched.find(place);
+    if watched.files.is_empty() && !watched.guessed {
+        let list = definitions(folder, place.steam);
+        watched.guessed = !list.is_empty();
+        watched.files = guess_files(place, &list);
+    }
     let found = watched.read();
     let (_, base) = own_path(folder)?;
     let known: Cabinet = read_json(&base.join(FILE))?.unwrap_or_default();
@@ -759,6 +920,23 @@ pub fn learn(folder: &Path, title: &str, steam: u64) -> Result<usize> {
     Ok(count)
 }
 
+/// The same, and what of it was reached before.
+pub fn learn_and_scan(
+    folder: &Path,
+    machine: Option<&Machine>,
+    title: &str,
+    steam: u64,
+) -> Result<(usize, usize)> {
+    let count = learn(folder, title, steam)?;
+    let mut reached = 0;
+    for place in places(folder, machine).iter().filter(|p| p.steam == steam) {
+        if let Some(news) = check(folder, place, &mut Watched::default())? {
+            reached += news.trophies.len();
+        }
+    }
+    Ok((count, reached))
+}
+
 /// Gets the lists that are missing or old, of every game here. Stops at the
 /// first one nobody answers for: there is no network then.
 pub fn learn_all(folder: &Path, machine: Option<&Machine>) -> Result<()> {
@@ -1021,7 +1199,41 @@ mod tests {
             steam: 1145360,
             executable: Some(game.join("Hades.exe")),
             folders: Folders::wine(&prefix, ""),
+            prefix: Some(prefix),
         }
+    }
+
+    #[test]
+    fn a_file_in_an_unknown_place_counts_when_every_name_is_the_games() {
+        let root = tempfile::tempdir().unwrap();
+        let place = place(root.path());
+        let list = |names: &[&str]| -> Vec<Definition> {
+            names
+                .iter()
+                .map(|n| Definition {
+                    name: (*n).into(),
+                    ..Definition::default()
+                })
+                .collect()
+        };
+        let odd = place
+            .prefix
+            .as_ref()
+            .unwrap()
+            .join("drive_c/users/steamuser/AppData/Roaming/XyzEmu/1145360");
+        std::fs::create_dir_all(&odd).unwrap();
+        std::fs::write(
+            odd.join("achievements.ini"),
+            "[AchFirstRun]\nAchieved=1\nUnlockTime=1700000000\n",
+        )
+        .unwrap();
+        std::fs::write(odd.join("stats.ini"), "[Other]\nAchieved=1\n").unwrap();
+        let found = guess_files(&place, &list(&["AchFirstRun", "AchTen"]));
+        assert_eq!(found.len(), 1);
+        assert!(found[0].path.ends_with("achievements.ini"));
+        assert!(guess_files(&place, &list(&["Something"])).is_empty());
+        let exe = place.executable.clone().unwrap();
+        assert_eq!(number_beside(&exe), Some(1145360));
     }
 
     fn earn(place: &Place, text: &str) {

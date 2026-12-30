@@ -158,7 +158,7 @@ export const stopFinding = callable<[], void>("stop_finding");
 export const listJunk = callable<[inUse: string[]], { junk?: Junk[]; error?: string }>("list_junk");
 export const deleteJunk = callable<[paths: string[], inUse: string[]], Cleaned>("delete_junk");
 export interface Playing {
-  step: "ready" | "searching" | "found" | "needs-you" | "written" | "missing" | "closed";
+  step: "fresh" | "ready" | "searching" | "found" | "needs-you" | "written" | "missing" | "closed";
   title: string;
   steam: number | null;
   shortcut: number | null;
@@ -175,6 +175,8 @@ export function describePlaying(now: Playing): string {
       return now.synced
         ? `Save đã an toàn trên Drive, lưu ${ago(now.modifiedMs)}.`
         : `Đã có save, lưu ${ago(now.modifiedMs)}. Đóng game là app đưa lên Drive.`;
+    case "fresh":
+      return "Bản cài mới này chưa có save. Đóng game, app chép save cũ vào rồi bạn mở lại.";
     case "searching":
       return "Chưa biết game này lưu ở đâu, đang tìm…";
     case "found":
@@ -249,6 +251,7 @@ export function explain(error: string): string {
   if (error.includes("no longer in Drive")) return "Bản này không còn trên Drive.";
   if (error.includes("it was stopped")) return "Đã dừng. Bấm Cài lại thì tải tiếp từ chỗ cũ.";
   if (error.includes("leads out of the game")) return "Thư mục game có liên kết ra ngoài nên app không dám ghi.";
+  if (error === "new-install") return "Bản cài mới có save riêng, khác save cũ. Chọn bản bạn muốn chơi tiếp.";
   if (error.includes("two saves")) return "Có hai chỗ save giống nhau, hãy chọn một.";
   if (error.startsWith("rclone:")) return "Không vào được Google Drive.";
   if (error.startsWith("busy:")) return "Đang đồng bộ, thử lại sau.";

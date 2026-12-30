@@ -39,12 +39,51 @@ def plain(name):
     return "".join(letter for letter in name.lower() if letter.isalnum())
 
 
+SHORT = {
+    "nfs": "need for speed",
+    "gta": "grand theft auto",
+    "rdr": "red dead redemption",
+    "rdr2": "red dead redemption 2",
+    "gow": "god of war",
+    "cod": "call of duty",
+    "ac": "assassin's creed",
+    "re": "resident evil",
+    "tlou": "the last of us",
+    "fh4": "forza horizon 4",
+    "fh5": "forza horizon 5",
+    "ff7": "final fantasy vii",
+    "mk1": "mortal kombat 1",
+}
+EXTRA = re.compile(
+    r"\b(deluxe|ultimate|complete|definitive|gold|premium|digital|standard|goty|game of the year"
+    r"|edition|repack|fitgirl|dodi|build|v?\d+(\.\d+)+|việt h[oó][aá]|viet hoa|crack|update)\b",
+    re.IGNORECASE,
+)
+
+
+def forms(title):
+    """How else a title may be written in the store, the closest first."""
+    spaced = re.sub(r"[_™®©]+", " ", title)
+    # NeedForSpeedHeat
+    spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", spaced)
+    bare = " ".join(EXTRA.sub(" ", re.sub(r"[\[(].*?[\])]", " ", spaced)).split())
+    words = bare.split()
+    long = " ".join([SHORT.get(words[0].lower(), words[0]), *words[1:]]) if words else ""
+    out = []
+    for form in (title, spaced, bare, long):
+        form = form.strip(" -:")
+        if form and form not in out:
+            out.append(form)
+    return out
+
+
 class Plugin:
     async def _main(self):
         self.watcher = None
         self.watch_task = None
         self.sign_in = None
         self.finder = None
+        self.fetching = False
         # the translation being installed
         self.patching = None
         self.patcher = None
@@ -296,27 +335,52 @@ class Plugin:
                         return f"data:image/{kind};base64,{base64.b64encode(file.read()).decode()}"
         return ""
 
-    async def steam_numbers(self, titles: list):
-        """The numbers in Steam's store of these titles, 0 when there is none:
-        for the pictures of games added by hand. Asked once per title."""
-        path = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "steam-numbers.json")
-        known = {}
+    def _numbers_file(self):
+        # where the program that reads achievements looks too
+        return os.path.join(decky.DECKY_USER_HOME, ".config/gamehub/sync/own-numbers.json")
+
+    def _known_numbers(self):
         try:
-            with open(path, encoding="utf-8") as file:
-                known = json.load(file)
+            with open(self._numbers_file(), encoding="utf-8") as file:
+                return json.load(file)
         except (OSError, json.JSONDecodeError):
-            pass
+            return {}
+
+    def _keep_numbers(self, numbers):
+        path = self._numbers_file()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".new", "w", encoding="utf-8") as file:
+            json.dump(numbers, file)
+        os.replace(path + ".new", path)
+
+    async def steam_numbers(self, titles: list):
+        """The numbers in Steam's store of these titles, 0 when nothing fits.
+        What was found is kept; what wasn't is asked again after a start."""
+        known = self._known_numbers()
         wanted = [title for title in titles if title and title not in known]
         if wanted:
-            known.update(await asyncio.to_thread(self._numbers, wanted))
-            os.makedirs(decky.DECKY_PLUGIN_RUNTIME_DIR, exist_ok=True)
-            with open(path + ".new", "w", encoding="utf-8") as file:
-                json.dump(known, file)
-            os.replace(path + ".new", path)
+            found = await asyncio.to_thread(self._numbers, wanted)
+            known.update({title: number for title, number in found.items() if number})
+            self._keep_numbers(known)
         return {title: known.get(title, 0) for title in titles}
 
+    async def set_steam_number(self, title: str, number: int):
+        """The user says which game it is."""
+        self._keep_numbers({**self._known_numbers(), title: int(number)})
+
+    async def search_steam(self, text: str):
+        """[{"id", "name"}] of Steam's store, or {"error"}."""
+        try:
+            return await asyncio.to_thread(self._ask_store, text)
+        except (OSError, ValueError) as error:
+            return {"error": f"offline: {error}"}
+
     def _numbers(self, titles):
-        left = {plain(title): title for title in titles if plain(title)}
+        # by every way of writing it, the title itself first
+        left = {}
+        for title in titles:
+            for form in forms(title):
+                left.setdefault(plain(form), title)
         found = {}
         # the list of save places knows most games by name
         name, inside = "", False
@@ -327,27 +391,159 @@ class Plugin:
                 elif name in left and line.startswith("  steam:"):
                     inside = True
                 elif inside and line.startswith("    id: "):
-                    found[left.pop(name)] = int(line[8:])
+                    found.setdefault(left[name], int(line[8:]))
                     inside = False
-        for key, title in left.items():
+        for title in titles:
+            if title in found:
+                continue
             try:
-                found[title] = self._search_store(key, title)
+                found[title] = self._search_store(title)
             except (OSError, ValueError) as error:
-                # asked again another time
                 decky.logger.info("no answer from Steam's store: %s", error)
         return found
 
     @staticmethod
-    def _search_store(key, title):
-        query = urllib.parse.urlencode({"term": title, "l": "english", "cc": "US"})
+    def _ask_store(text):
+        query = urllib.parse.urlencode({"term": text, "l": "english", "cc": "US"})
         address = f"https://store.steampowered.com/api/storesearch/?{query}"
         with urllib.request.urlopen(address, timeout=10, context=Plugin._certificates()) as answer:
             items = json.load(answer).get("items", [])
-        same = [item for item in items if plain(item["name"]) == key]
-        # "Control" is there as "Control Ultimate Edition"; a short name could
-        # be anything
-        near = [item for item in items if len(key) >= 6 and plain(item["name"]).startswith(key)]
-        return int((same or near or [{"id": 0}])[0]["id"])
+        return [{"id": int(item["id"]), "name": str(item["name"])} for item in items]
+
+    @staticmethod
+    def _search_store(title):
+        for form in forms(title):
+            items = Plugin._ask_store(form)
+            words = set(re.findall(r"\w+", form.lower()))
+            same = [item for item in items if plain(item["name"]) == plain(form)]
+            # "Control" is there as "Control Ultimate Edition"; a short name
+            # could be anything
+            near = [
+                item
+                for item in items
+                if len(plain(form)) >= 6
+                and words <= set(re.findall(r"\w+", item["name"].lower()))
+                and not re.search(r"soundtrack|artbook|demo|season pass|dlc|pack", item["name"], re.I)
+            ]
+            if same or near:
+                return (same or sorted(near, key=lambda item: len(item["name"])))[0]["id"]
+        return 0
+
+    # ---- the app that downloads games
+
+    def _store_path(self):
+        return os.path.join(decky.DECKY_USER_HOME, ".local/share/gamehub/GameHub-x86_64.AppImage")
+
+    @staticmethod
+    def _store_feed():
+        with urllib.request.urlopen(
+            f"{RELEASES}/latest-linux.yml", timeout=20, context=Plugin._certificates()
+        ) as answer:
+            # JSON is YAML
+            feed = json.loads(answer.read(65536))
+        return {"version": feed["version"], **feed["files"][0]}
+
+    async def store(self):
+        """{"path", "version", "newer", "busy", "games"}: the app, and what
+        it installed."""
+        path = self._store_path()
+        version = ""
+        if os.path.isfile(path):
+            try:
+                with open(path + ".version", encoding="utf-8") as file:
+                    version = file.read().strip() or "?"
+            except OSError:
+                version = "?"
+        answer = {"path": path, "version": version, "newer": "", "busy": self.fetching}
+        library = os.path.join(decky.DECKY_USER_HOME, ".config/gamehub/sync/library.json")
+        try:
+            with open(library, encoding="utf-8") as file:
+                games = json.load(file)
+        except (OSError, json.JSONDecodeError):
+            games = []
+        answer["games"] = [
+            {name: game.get(name) for name in ("shop", "objectId", "title")}
+            for game in games
+            if game.get("executable") and os.path.exists(game["executable"])
+        ]
+        if version:
+            try:
+                feed = await asyncio.to_thread(self._store_feed)
+                if feed["version"] != version:
+                    answer["newer"] = feed["version"]
+            except (OSError, ValueError, KeyError) as error:
+                decky.logger.info("no word on a new app: %s", error)
+        return answer
+
+    async def get_store(self):
+        """Downloads the app, or its new version: {"path"} or {"error"}."""
+        if self.fetching:
+            return {"error": "busy: it is being downloaded"}
+        self.fetching = True
+        loop = asyncio.get_running_loop()
+
+        def tell(done, total):
+            asyncio.run_coroutine_threadsafe(decky.emit("store", {"done": done, "total": total}), loop)
+
+        path = self._store_path()
+        error = "offline"
+        try:
+            feed = await asyncio.to_thread(self._store_feed)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            part = f"{path}.{feed['version']}.part"
+            for old in glob.glob(glob.escape(path) + ".*.part"):
+                if old != part:
+                    os.remove(old)
+            for attempt in range(UPDATE_TRIES):
+                try:
+                    await asyncio.to_thread(self._download, feed["url"], part, tell)
+                    if await asyncio.to_thread(self._hash512, part) != feed["sha512"]:
+                        os.remove(part)
+                        error = "damaged"
+                        continue
+                    os.chmod(part, 0o755)
+                    # a running one keeps its own file
+                    os.replace(part, path)
+                    with open(path + ".version", "w", encoding="utf-8") as file:
+                        file.write(feed["version"])
+                    return {"path": path}
+                except OSError as problem:
+                    error = f"offline: {problem}"
+                    await asyncio.sleep(min(20, 2**attempt))
+        except (OSError, ValueError, KeyError) as problem:
+            error = f"offline: {problem}"
+        finally:
+            self.fetching = False
+        return {"error": error}
+
+    @staticmethod
+    def _hash512(path):
+        with open(path, "rb") as file:
+            return base64.b64encode(hashlib.file_digest(file, "sha512").digest()).decode()
+
+    async def art(self, steam: int):
+        """Steam's own pictures of a game, for its place in the library."""
+        return await asyncio.to_thread(self._art, int(steam))
+
+    @staticmethod
+    def _art(steam):
+        found = {}
+        for kind, name in (
+            ("tall", "library_600x900.jpg"),
+            ("hero", "library_hero.jpg"),
+            ("logo", "logo.png"),
+            ("wide", "header.jpg"),
+        ):
+            address = f"https://shared.steamstatic.com/store_item_assets/steam/apps/{steam}/{name}"
+            try:
+                with urllib.request.urlopen(
+                    address, timeout=15, context=Plugin._certificates()
+                ) as answer:
+                    data = answer.read(MAX_COVER)
+                found[kind] = [base64.b64encode(data).decode(), name.rsplit(".", 1)[1]]
+            except OSError:
+                continue
+        return found
 
     # ---- translations
 

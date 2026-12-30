@@ -38,6 +38,8 @@ fn vdf(list: &[(u32, &str, &str)]) -> Vec<u8> {
 }
 
 struct Deck {
+    /// As a session does; without: only the prefixes are known.
+    with_shortcuts: bool,
     root: TempDir,
     cloud: TempDir,
 }
@@ -45,6 +47,7 @@ struct Deck {
 impl Deck {
     fn new() -> Deck {
         let deck = Deck {
+            with_shortcuts: false,
             root: TempDir::new().unwrap(),
             cloud: TempDir::new().unwrap(),
         };
@@ -86,7 +89,13 @@ impl Deck {
 
     fn with<T>(&self, work: impl FnOnce(&mut Engine) -> T) -> T {
         let manifest = Manifest::parse(MANIFEST).unwrap();
-        let machine = Machine::linux(self.root.path());
+        let mut manifest = manifest;
+        let mut machine = Machine::linux(self.root.path());
+        if self.with_shortcuts
+            && let Some(list) = shortcuts::all(&machine.steam_roots)
+        {
+            machine.add_shortcuts(&list, &mut manifest);
+        }
         let store = Folder(self.cloud.path().into());
         let folder = self.root.path().join("state");
         let mut engine = Engine::open(&folder, &store, &machine, &manifest, Vec::new()).unwrap();
@@ -166,6 +175,7 @@ fn the_save_played_last_is_the_games_until_the_user_says_otherwise() {
     let old = deck.prefix(&OLD.to_string()).join("pfx");
     deck.with(|e| {
         e.state.copies.insert(game.game.clone(), old.clone());
+        e.state.chosen_now.insert(game.game.clone());
         e.save_state().unwrap();
     });
     let after = deck.sync();
@@ -270,4 +280,89 @@ fn what_is_used_is_never_deleted() {
     let done = deck.delete(&[&old]);
     assert_eq!(done.failed.len(), 1);
     assert!(deck.file(&old).exists() && deck.file(&now).exists());
+}
+
+/// Played in one prefix and synced, then removed from Steam and added again.
+fn added_again() -> (Deck, String) {
+    let deck = Deck {
+        with_shortcuts: true,
+        root: TempDir::new().unwrap(),
+        cloud: TempDir::new().unwrap(),
+    };
+    deck.save(&OLD.to_string(), "80 hours", 20);
+    deck.shortcuts(&[(OLD, "God of War", "/games/gow/GoW.exe")]);
+    deck.confirm();
+    let game = deck.sync();
+    assert_eq!(game.status, Status::Synced);
+    deck.shortcuts(&[(NOW, "God of War", "/games/gow/GoW.exe")]);
+    fs::create_dir_all(deck.user(&NOW.to_string())).unwrap();
+    (deck, game.game)
+}
+
+fn text(deck: &Deck, id: u32) -> String {
+    fs::read_to_string(deck.file(&id.to_string())).unwrap_or_default()
+}
+
+#[test]
+fn a_game_added_again_gets_its_save() {
+    let (deck, _) = added_again();
+    deck.sync();
+    assert_eq!(text(&deck, NOW), "80 hours");
+    assert_eq!(text(&deck, OLD), "80 hours");
+    // from now on the new one is the game's
+    deck.save(&NOW.to_string(), "81 hours", 0);
+    let game = deck.sync();
+    assert_eq!(game.status, Status::Synced);
+    assert_eq!(game.versions.len(), 2);
+    assert_eq!(text(&deck, OLD), "80 hours");
+}
+
+#[test]
+fn also_when_the_old_prefix_is_deleted() {
+    let (deck, _) = added_again();
+    fs::remove_dir_all(deck.prefix(&OLD.to_string())).unwrap();
+    assert_eq!(deck.sync().status, Status::Synced);
+    assert_eq!(text(&deck, NOW), "80 hours");
+}
+
+#[test]
+fn a_new_start_never_replaces_the_old_save() {
+    for gone in [false, true] {
+        let (deck, id) = added_again();
+        deck.save(&NOW.to_string(), "a new start", 0);
+        if gone {
+            fs::remove_dir_all(deck.prefix(&OLD.to_string())).unwrap();
+        }
+        let game = deck.sync();
+        assert_eq!(game.status, Status::Conflict);
+        assert_eq!(game.message.as_deref(), Some("new-install"));
+        assert_eq!(game.versions.len(), 1);
+        assert_eq!(text(&deck, NOW), "a new start");
+        // the user wants the old one: the new start is kept in the cloud
+        let old = game.versions[0].id.clone();
+        deck.with(|e| e.choose(&id, "windows", Some(&old)).unwrap());
+        assert_eq!(text(&deck, NOW), "80 hours");
+        let after = deck.sync();
+        assert_eq!(after.status, Status::Synced);
+        assert!(after.versions.iter().any(|v| v.size == 11));
+    }
+}
+
+#[test]
+fn the_copy_the_user_picks_goes_where_the_game_runs() {
+    let (deck, id) = added_again();
+    deck.save(&NOW.to_string(), "a new start", 0);
+    assert_eq!(deck.sync().status, Status::Conflict);
+    let old = deck.prefix(&OLD.to_string()).join("pfx");
+    deck.with(|e| {
+        e.state.copies.insert(id.clone(), old);
+        e.state.chosen_now.insert(id.clone());
+        e.save_state().unwrap();
+    });
+    deck.sync();
+    assert_eq!(text(&deck, NOW), "80 hours");
+    let game = deck.sync();
+    assert_eq!(game.status, Status::Synced);
+    assert!(game.versions.iter().any(|v| v.size == 11));
+    assert!(deck.with(|e| e.state.chosen_now.is_empty()));
 }

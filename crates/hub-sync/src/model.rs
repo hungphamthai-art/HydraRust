@@ -148,6 +148,14 @@ pub struct State {
     /// without a choice, the one played last.
     #[serde(default)]
     pub copies: BTreeMap<String, PathBuf>,
+    /// Games whose copy the user chose just now: it goes where the game is
+    /// played, over what is there.
+    #[serde(default)]
+    pub chosen_now: BTreeSet<String>,
+    /// `<game>/<system>` -> the prefix its save was last synced in. The game
+    /// added to Steam again has another one.
+    #[serde(default)]
+    pub prefixes: BTreeMap<String, PathBuf>,
     /// `<game>/<system>` -> the version the files here were last equal to.
     pub base: BTreeMap<String, String>,
     pub last_sync_ms: u64,

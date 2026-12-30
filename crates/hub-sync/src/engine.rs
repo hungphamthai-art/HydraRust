@@ -186,6 +186,8 @@ struct Local {
     files: Vec<SavedFile>,
     paths: HashMap<(Place, String), PathBuf>,
     copies: Vec<Copy>,
+    /// The Wine prefix it is in.
+    prefix: Option<PathBuf>,
     problem: Option<(Status, String)>,
 }
 
@@ -374,6 +376,7 @@ impl<'a> Engine<'a> {
                     files: Vec::new(),
                     paths: HashMap::new(),
                     copies: Vec::new(),
+                    prefix: None,
                     problem: None,
                 });
                 entry.locations.push(location);
@@ -384,6 +387,11 @@ impl<'a> Engine<'a> {
             // the user named the places: all of them count
             if !self.state.folders.contains_key(game) {
                 self.pick_copy(game, local);
+                local.prefix = local.locations.iter().find_map(|l| {
+                    self.machine.environments[l.environment_index]
+                        .prefix()
+                        .map(Path::to_path_buf)
+                });
             }
             local.confidence = local
                 .locations
@@ -410,8 +418,25 @@ impl<'a> Engine<'a> {
         out
     }
 
+    /// The prefixes a game the user added to Steam runs in now. The others it
+    /// has are left over from before it was added again.
+    fn live_prefixes(&self, game: &str) -> Vec<PathBuf> {
+        let index = self.index_of(game);
+        let mut out: Vec<PathBuf> = self
+            .machine
+            .shortcuts
+            .iter()
+            .filter(|(title, _)| index.is_some() && self.manifest.by_name(title) == index)
+            .map(|(_, prefix)| prefix.clone())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Of saves in several prefixes only one is synced: the user's choice,
-    /// else the one that was played last. The others stay as they are.
+    /// else the one that was played last, of those the game still runs in.
+    /// The others stay as they are.
     fn pick_copy(&self, game: &str, local: &mut Local) {
         let prefix_of = |l: &Location| {
             self.machine.environments[l.environment_index]
@@ -439,14 +464,21 @@ impl<'a> Engine<'a> {
         if copies.len() < 2 {
             return;
         }
+        let live = self.live_prefixes(game);
+        let any_live = copies.keys().any(|p| live.contains(p));
+        let just_chosen = self.state.chosen_now.contains(game);
+        let counts = |p: &PathBuf| just_chosen || !any_live || live.contains(p);
         let used = self
             .state
             .copies
             .get(game)
-            .filter(|p| copies.contains_key(*p))
+            .filter(|p| copies.contains_key(*p) && counts(p))
             .cloned()
             .or_else(|| {
-                let last = copies.values().max_by_key(|c| c.modified_ms)?;
+                let last = copies
+                    .values()
+                    .filter(|c| !any_live || live.contains(&c.prefix))
+                    .max_by_key(|c| c.modified_ms)?;
                 Some(last.prefix.clone())
             });
         local
@@ -487,6 +519,8 @@ impl<'a> Engine<'a> {
         let histories = self.histories();
         let mut titles = Vec::new();
         for (key, here) in &mut local {
+            // the synced save stays where it is
+            here.prefix = None;
             // also a save the user doesn't sync, or never confirmed
             if here.files.is_empty() {
                 self.read(here).map_err(|(_, message)| message)?;
@@ -695,10 +729,24 @@ impl<'a> Engine<'a> {
             if self.installs_of(game).is_empty() {
                 return (Status::NotInstalled, None);
             }
+            // installed anew: the save isn't lost, it was never here
+            let elsewhere = self.state.prefixes.get(key).is_some_and(|last| {
+                let live = self.live_prefixes(game);
+                !live.is_empty() && !live.contains(last)
+            });
             return match base {
-                Some(_) => (Status::LocalMissing, None),
-                None => (Status::CloudNewer, None),
+                Some(_) if !elsewhere => (Status::LocalMissing, None),
+                _ => (Status::CloudNewer, None),
             };
+        }
+        // a new start in a new prefix is no later part of the old save
+        let prefix = local.and_then(|l| l.prefix.as_ref());
+        if let (Some(base), Some(last), Some(prefix)) = (base, self.state.prefixes.get(key), prefix)
+            && last != prefix
+            && !self.state.chosen_now.contains(game)
+            && !same_files(files, &base.files)
+        {
+            return (Status::Conflict, Some("new-install".into()));
         }
         match base {
             Some(base)
@@ -834,8 +882,59 @@ impl<'a> Engine<'a> {
         self.store.push(&blobs, BLOBS)?;
         self.publish(&version)?;
         self.state.base.insert(key.into(), version.id.clone());
+        self.settle(key, local.prefix.clone());
         self.save_state()?;
         Ok(version)
+    }
+
+    /// Remembers where the save was when it was last the same as the cloud's.
+    fn settle(&mut self, key: &str, prefix: Option<PathBuf>) {
+        let Some(prefix) = prefix else {
+            return;
+        };
+        let game = key.split('/').next().unwrap_or_default();
+        let live = self.live_prefixes(game);
+        if live.is_empty() || live.contains(&prefix) {
+            self.state.chosen_now.remove(game);
+        }
+        self.state.prefixes.insert(key.into(), prefix);
+    }
+
+    /// The game was added to Steam again and runs in a new prefix, while the
+    /// save is in the old one: it is put into the new one too. Not over a
+    /// save that is there, unless the user just chose this one. True when it
+    /// was done.
+    fn move_in(&mut self, key: &str, here: &Local, head: &Version) -> Result<bool> {
+        let (game, system) = key.split_once('/').ok_or("bad key")?;
+        let live = self.live_prefixes(game);
+        let (Some(from), [to]) = (&here.prefix, live.as_slice()) else {
+            return Ok(false);
+        };
+        let occupied = here.copies.iter().any(|c| c.prefix == *to);
+        let chosen = self.state.chosen_now.contains(game);
+        if from == to || occupied && !chosen {
+            return Ok(false);
+        }
+        let before = self.state.copies.insert(game.into(), to.clone());
+        self.state.chosen_now.remove(game);
+        let done = if occupied {
+            // what is there goes to the cloud first
+            self.choose(game, system, Some(&head.id))
+        } else {
+            self.restore(key, None, head)
+        };
+        if let Err(error) = done {
+            match before {
+                Some(before) => self.state.copies.insert(game.into(), before),
+                None => self.state.copies.remove(game),
+            };
+            if chosen {
+                self.state.chosen_now.insert(game.into());
+            }
+            return Err(error);
+        }
+        self.settle(key, Some(to.clone()));
+        Ok(true)
     }
 
     /// Writes a version whose files are all in the cloud.
@@ -879,6 +978,12 @@ impl<'a> Engine<'a> {
             .collect();
         if let Some(chosen) = self.state.copies.get(game)
             && let Some(one) = owned.iter().find(|e| e.prefix() == Some(chosen))
+        {
+            return Ok(one);
+        }
+        // the others are left over from before it was added again
+        if let [live] = self.live_prefixes(game).as_slice()
+            && let Some(one) = owned.iter().find(|e| e.prefix() == Some(live))
         {
             return Ok(one);
         }
@@ -942,6 +1047,7 @@ impl<'a> Engine<'a> {
             Some(environment) => environment,
             None => self.home_for(game, system)?,
         };
+        let prefix = environment.prefix().map(Path::to_path_buf);
         let installs = self.installs_of(game);
         let base = match installs.as_slice() {
             [one] => Some(one.dir.as_path()),
@@ -1061,6 +1167,7 @@ impl<'a> Engine<'a> {
             self.state.folders.insert(game.into(), remember);
         }
         self.state.base.insert(key.into(), version.id.clone());
+        self.settle(key, prefix);
         self.save_state()
     }
 
@@ -1203,6 +1310,9 @@ impl<'a> Engine<'a> {
             let history = histories.get(key).unwrap_or(&empty);
             let (status, message) = self.judge(key, here, history);
             let head = history.heads().first().map(|v| (*v).clone());
+            if status == Status::Synced {
+                self.settle(key, here.and_then(|h| h.prefix.clone()));
+            }
             if status == Status::Synced
                 && let Some(head) = &head
                 && self.state.base.get(key) != Some(&head.id)
@@ -1265,6 +1375,29 @@ impl<'a> Engine<'a> {
                 Err(error) => {
                     game.status = Status::Blocked;
                     game.message = Some(error);
+                }
+            }
+        }
+        if act && outcome.offline.is_none() {
+            let histories = self.histories();
+            for at in 0..outcome.games.len() {
+                let game = &outcome.games[at];
+                let key = key(&game.game, &game.system);
+                let (Some(here), Some(history)) = (local.get(&key), histories.get(&key)) else {
+                    continue;
+                };
+                if game.status != Status::Synced || here.files.is_empty() {
+                    continue;
+                }
+                let [head] = history.heads()[..] else {
+                    continue;
+                };
+                let head = head.clone();
+                match self.move_in(&key, here, &head) {
+                    Ok(true) => outcome.restored.push(here.title.clone()),
+                    Ok(false) => {}
+                    // the old one is safe; the next sync tries again
+                    Err(error) => outcome.games[at].message = Some(error),
                 }
             }
         }

@@ -49,6 +49,77 @@ const RECHECK_MAX_AGE_MS: i64 = 24 * 60 * 60_000;
 #[cfg(windows)]
 const ELEVATED_INSTALLER_COMMAND: &str = "$ErrorActionPreference = 'Stop'; try {; $info = New-Object System.Diagnostics.ProcessStartInfo; $info.FileName = $env:HYDRA_INSTALLER_PATH; $info.WorkingDirectory = [System.IO.Path]::GetDirectoryName($env:HYDRA_INSTALLER_PATH); $info.Verb = 'runas'; $info.UseShellExecute = $true; $installer = [System.Diagnostics.Process]::Start($info); Write-Output 'HYDRA_INSTALLER_STARTED'; if ($installer) { $installer.WaitForExit(); Write-Output ('HYDRA_INSTALLER_EXIT=' + $installer.ExitCode) }; } catch {; $failure = $_.Exception.GetBaseException(); if ($failure.NativeErrorCode -eq 1223) { Write-Output 'HYDRA_INSTALLER_EXIT=1223' } else { Write-Output $failure.Message }; }";
 
+/// Started from the Decky plugin: a finished download is installed at once,
+/// and what it came in is deleted once the game is there.
+static UNATTENDED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_unattended() {
+    UNATTENDED.store(true, Ordering::Relaxed);
+}
+
+/// A download was unpacked: its installer starts by itself in Gaming Mode.
+pub fn after_extraction(game_id: &str, cx: &mut App) {
+    let Some((shop, object_id)) = game_id.split_once(':') else {
+        return;
+    };
+    if !UNATTENDED.load(Ordering::Relaxed) {
+        return;
+    }
+    let handles = Handles::current();
+    let (shop, object_id) = (shop.to_string(), object_id.to_string());
+    let (find_shop, find_id) = (shop.clone(), object_id.clone());
+    ui_thread::spawn(
+        "unattended-install",
+        move || {
+            let game: Option<Map<String, Value>> = handles
+                .db
+                .get_in(keys::GAMES, &keys::game(&find_shop, &find_id));
+            !has_executable(game.as_ref()) && has_installer(&handles, &find_shop, &find_id)
+        },
+        move |wanted, cx| {
+            if wanted {
+                open_from_downloads(&shop, &object_id, cx);
+            }
+        },
+    );
+    let _ = cx;
+}
+
+/// The game is installed: its installer isn't needed any more. Never when the
+/// game runs from the download itself.
+fn clean_up(handles: &Handles, shop: &str, object_id: &str) {
+    crate::services::hub_sync::keep_library();
+    if !UNATTENDED.load(Ordering::Relaxed) {
+        return;
+    }
+    let key = keys::game(shop, object_id);
+    let game: Option<Map<String, Value>> = handles.db.get_in(keys::GAMES, &key);
+    let executable = game
+        .as_ref()
+        .and_then(|g| g.get("executablePath"))
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let folder = layout::get(&handles.db, &key)
+        .as_ref()
+        .and_then(installer::download_folder_path);
+    let (Some(executable), Some(folder)) = (executable, folder) else {
+        return;
+    };
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let (Some(executable), Some(folder)) = (real(&executable), real(&folder)) else {
+        return;
+    };
+    if executable.starts_with(&folder) {
+        return;
+    }
+    match hydra_downloads::removal::delete_game_folder(&handles.db, &key, true) {
+        Ok(()) => log::info!("[GameInstaller] Deleted the installer of {object_id}"),
+        Err(error) => {
+            log::error!("[GameInstaller] The installer of {object_id} stays: {error}");
+        }
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -279,6 +350,7 @@ fn handle_installer_exit(run: &Run, code: Option<i32>) {
     let exited_quickly = now_ms() - run.started_at < QUICK_INSTALLER_EXIT_MS;
     if found {
         log::info!("[GameInstaller] Found the installed executable for {object_id}");
+        clean_up(&run.handles, &run.shop, object_id);
     } else {
         log::info!(
             "[GameInstaller] No installed executable found for {object_id} yet, polling for it"
@@ -379,6 +451,7 @@ fn start_polling(
                 log::info!(
                     "[GameInstaller] Found the installed executable for {object_id} while polling"
                 );
+                clean_up(&handles, &shop, &object_id);
                 ui_thread::invoke(|cx| installer_closed(true, cx));
                 return;
             }
@@ -839,6 +912,7 @@ pub fn recheck_installed_executable(handles: &Handles, shop: &str, object_id: &s
         log::info!(
             "[GameInstaller] Found the installed executable for {object_id} on a later check"
         );
+        clean_up(handles, shop, object_id);
         ui_thread::invoke(shell::reload_library);
     }
     found

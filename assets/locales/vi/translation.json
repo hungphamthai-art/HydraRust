@@ -2099,6 +2099,7 @@
     "game_ready_local": "Đã có save. Đóng game là app đưa lên Drive.",
     "game_searching": "Chưa biết game này lưu ở đâu, đang tìm…",
     "game_found": "Đã tìm thấy save.",
+    "game_fresh": "Bản cài mới này chưa có save. Đóng game, app chép save cũ vào rồi bạn mở lại.",
     "game_needs_you": "Save của game này cần bạn xem trong Game Hub.",
     "game_written": "Game vừa ghi save mới. Đóng game là app đưa lên Drive.",
     "game_missing": "Không tìm thấy save. Mở trang Save game, mục Chưa thấy save, để tự chọn."

@@ -41,10 +41,14 @@ interface State {
   ready: boolean;
 }
 
+/** What the app that downloads games is called in Steam. */
+export const STORE_NAME = "Game Hub";
+
 const getTimeline = callable<[], Timeline>("timeline");
 const getTrophies = callable<[], { games?: GameTrophies[] }>("trophies");
 const getNumbers = callable<[titles: string[]], Record<string, number>>("steam_numbers");
 const getNotices = callable<[], Notice[]>("notices");
+const setNumber = callable<[title: string, number: number], void>("set_steam_number");
 const saveNotices = callable<[list: Notice[]], void>("save_notices");
 
 export const state: State = {
@@ -137,6 +141,13 @@ async function loadNumbers(): Promise<void> {
   changed();
 }
 
+/** The user says which game of Steam's it is. */
+export async function chooseNumber(title: string, number: number): Promise<void> {
+  await setNumber(title, number).catch(() => undefined);
+  state.numbers = { ...state.numbers, [title]: number };
+  changed();
+}
+
 let loading: Promise<void> | undefined;
 /** The first page asks for it; later ones find it done. */
 export function loadAll(): Promise<void> {
@@ -214,8 +225,18 @@ export function games(): Whole[] {
     return game;
   };
   for (const app of shortcuts()) {
+    // Game Hub's own app is no game
+    if (app.display_name === STORE_NAME) continue;
     const game = of(app.display_name);
     game.shortcut = app.appid;
+    game.installed = true;
+  }
+  const now = state.playing;
+  if (now) {
+    // the one that runs is always there, whatever else is known of it
+    const same = [...all.values()].find((one) => !!now.shortcut && one.shortcut === now.shortcut);
+    const game = same ?? of(now.title, now.steam);
+    game.shortcut ??= now.shortcut ?? undefined;
     game.installed = true;
   }
   for (const save of state.outcome.games ?? []) {
@@ -230,8 +251,8 @@ export function games(): Whole[] {
   }
   for (const play of state.timeline.summary?.games ?? []) of(play.title, play.steam).play = play;
   for (const trophies of state.trophies) of(trophies.title, trophies.steam).trophies = trophies;
-  // only for the picture: two games are never put together by it
-  for (const game of all.values()) game.steam ??= state.numbers[game.title] || null;
+  // the user's or the store's word: two games are never put together by it
+  for (const game of all.values()) game.steam = state.numbers[game.title] || game.steam;
   const hidden = state.settings.hidden ?? [];
   const last = (game: Whole) => Math.max(game.play?.lastMs ?? 0, game.save?.localModifiedMs ?? 0);
   return [...all.values()]
@@ -272,6 +293,8 @@ export function startData(): () => void {
       addEventListener<[Playing]>("game", (game) => {
         state.playing = game.step === "closed" ? null : game;
         changed();
+        // what it found just now is written down
+        loadSaves();
       }),
     ],
   ] as const;

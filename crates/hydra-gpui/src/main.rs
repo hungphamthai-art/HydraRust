@@ -165,6 +165,8 @@ fn parse_args() -> Args {
             }
             "--hidden" => args.hidden = true,
             "--big-picture" => args.big_picture = true,
+            // Gaming Mode, from the Decky plugin: nobody has a mouse there
+            "--deck" => services::installer::set_unattended(),
             // the updater's restart (services::app_update::wait_for_previous)
             "--updated-from" => {
                 it.next();
