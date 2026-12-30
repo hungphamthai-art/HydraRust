@@ -16,8 +16,9 @@ use hub_discovery::scan::{
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    FORMAT, History, Own, Place, Result, SavedFile, State, Version, account_in, for_accounts,
-    is_account, is_safe_id, is_safe_relative, keys, read_json, same_files, write_json,
+    FORMAT, History, Own, Place, Result, SavedFile, State, Version, account_in, accounts,
+    for_accounts, is_account, is_safe_id, is_safe_relative, keys, read_json, same_files,
+    write_json,
 };
 use crate::place::{self, NewFile};
 use crate::store::Store;
@@ -549,6 +550,13 @@ impl<'a> Engine<'a> {
             }
         }
         let known = self.state.accounts.get(game);
+        // a folder that another device sent first is here only because it was
+        // put here, however new it looks
+        let sent = if known.is_none() && found.values().any(|copies| copies.len() > 1) {
+            self.sent_by_others(game)
+        } else {
+            BTreeSet::new()
+        };
         for (group, copies) in &mut found {
             let before = known
                 .into_iter()
@@ -556,7 +564,9 @@ impl<'a> Engine<'a> {
                 .flatten()
                 .filter(|own| copies.contains_key(&own.id))
                 .max_by_key(|own| own.since_ms);
-            let last = copies.iter().max_by_key(|(_, copy)| copy.modified_ms);
+            let last = copies
+                .iter()
+                .max_by_key(|(id, copy)| (!sent.contains(*id), copy.modified_ms));
             let own = match (before, last) {
                 (Some(before), Some((_, last))) if last.modified_ms <= before.since_ms => {
                     before.id.clone()
@@ -594,6 +604,31 @@ impl<'a> Engine<'a> {
                 .copies
                 .sort_by_key(|c| (!c.used, std::cmp::Reverse(c.modified_ms)));
         }
+    }
+
+    /// The accounts whose save came from another device first.
+    fn sent_by_others(&self, game: &str) -> BTreeSet<String> {
+        let of_game = format!("{game}/");
+        let mut versions: Vec<Version> = self
+            .histories()
+            .into_iter()
+            .filter(|(key, _)| key.starts_with(&of_game))
+            .flat_map(|(_, history)| history.versions.into_values())
+            .collect();
+        versions.sort_by_key(|v| v.created_ms);
+        let mut first: BTreeMap<String, bool> = BTreeMap::new();
+        for version in &versions {
+            for (_, id) in accounts(&version.files) {
+                first
+                    .entry(id.to_string())
+                    .or_insert(version.device_id != self.state.device_id);
+            }
+        }
+        first
+            .into_iter()
+            .filter(|(_, others)| *others)
+            .map(|(id, _)| id)
+            .collect()
     }
 
     /// The game was the account's that `local` says when both were the same.

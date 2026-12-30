@@ -680,6 +680,31 @@ fn a_save_goes_to_the_account_the_game_uses_here() {
     assert_eq!(pc.sync(&store).restored, ["God of War"]);
     assert_eq!(read(&pc, PC).as_deref(), Some("deck 3"));
 
+    // an earlier version put the other device's folder beside this one's, and
+    // it is the newer one: the game still uses its own
+    play(&deck, DECK, "deck 4");
+    assert_eq!(deck.sync(&store).uploaded, ["God of War"]);
+    put(&saves(&pc).join(DECK), "deck 4");
+    let new = fs::File::options()
+        .write(true)
+        .open(saves(&pc).join(DECK))
+        .unwrap();
+    new.set_modified(std::time::SystemTime::now()).unwrap();
+    drop(new);
+    pc.with(&store, Vec::new(), |e| {
+        e.state.accounts.clear();
+        e.save_state().unwrap();
+    });
+    let seen = war(&pc.sync(&store));
+    let used = seen.copies.iter().find(|c| c.used).unwrap();
+    assert!(used.prefix.ends_with("2067922899"), "{seen:#?}");
+    if seen.status == Status::Conflict {
+        let newest = seen.versions.iter().find(|v| v.newest).unwrap();
+        pc.choose(&store, &seen, Some(&newest.id));
+    }
+    assert_eq!(read(&pc, PC).as_deref(), Some("deck 4"));
+    fs::remove_dir_all(saves(&pc).join("1420711335")).unwrap();
+
     // another number's folder too: the one played last is the game's, and
     // the other stays as it is
     let other = Device::new(true);
@@ -699,7 +724,7 @@ fn a_save_goes_to_the_account_the_game_uses_here() {
     assert!(seen.copies[0].used && seen.copies[0].prefix.ends_with("123456789"));
     let newest = |g: &GameStatus| g.versions.iter().find(|v| v.newest).unwrap().id.clone();
     other.choose(&store, &seen, Some(&newest(&seen)));
-    assert_eq!(read(&other, OTHER).as_deref(), Some("deck 3"));
+    assert_eq!(read(&other, OTHER).as_deref(), Some("deck 4"));
     assert_eq!(read(&other, PC).as_deref(), Some("old"));
     let time = std::time::Duration::from_secs(5);
     let step = |d: &Device, name: &str| {
