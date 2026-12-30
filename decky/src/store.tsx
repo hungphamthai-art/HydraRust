@@ -344,6 +344,70 @@ function words(one: Loading): string {
   }
 }
 
+interface Speed {
+  line: number;
+  one: number;
+  many: number;
+  disk: number;
+  now: number;
+  open: number;
+  ranges: boolean;
+  why: "app" | "server" | "line" | "disk" | "one-connection" | "offline" | "no-server" | "no-download";
+}
+const WHY: Record<Speed["why"], string> = {
+  app: "Lỗi ở app: cùng file này, cùng mạng này tải thử nhanh hơn hẳn. App vừa nối lại, nếu vẫn chậm thì chụp bảng này gửi mình.",
+  server: "Do máy chủ của file: mạng của bạn nhanh hơn nhiều so với tốc độ máy chủ này gửi. Thử bản khác, hoặc đổi máy chủ trong tài khoản Real-Debrid.",
+  "one-connection": "Do máy chủ chỉ cho tải một luồng với file này, nên không nhanh hơn được. Thử bản khác của game.",
+  line: "Do mạng: máy đang tải gần hết tốc độ mạng hiện có. Thử lại gần Wi-Fi, dùng băng tần 5 GHz hoặc cắm dây.",
+  disk: "Do ổ đĩa ghi không kịp. Chọn ổ khác ở mục Nguồn, phần Nơi tải về.",
+  offline: "Không vào được mạng để đo.",
+  "no-server": "Máy chủ của file không trả lời. Link có thể đã hết hạn, bấm Dừng rồi Tải tiếp.",
+  "no-download": "Chỉ đo được mạng và ổ đĩa vì chưa có game nào đang tải.",
+};
+
+function SpeedTest() {
+  const [working, setWorking] = useState(false);
+  const [found, setFound] = useState<Speed>();
+  const [problem, setProblem] = useState("");
+  const measure = async () => {
+    setWorking(true);
+    setProblem("");
+    try {
+      setFound(await get<Speed>("speed"));
+    } catch (error) {
+      setProblem(why(error));
+    }
+    setWorking(false);
+  };
+  const rate = (speed: number) => (speed ? `${size(speed)}/giây` : "Không đo được");
+  return (
+    <>
+      <Button disabled={working} open={measure}>
+        {working ? "Đang đo, khoảng 25 giây" : "Kiểm tra vì sao chậm"}
+      </Button>
+      {problem && <Empty>{problem}</Empty>}
+      {found && !working && (
+        <Card>
+          <Text size={13} bold wrap>
+            {WHY[found.why]}
+          </Text>
+          <div style={{ height: "10px" }} />
+          <Facts
+            list={[
+              [rate(found.line), "Mạng của máy"],
+              [rate(found.now), "App đang tải"],
+              [rate(found.one), "File này, 1 kết nối"],
+              [rate(found.many), `File này, ${found.open} kết nối`],
+              [rate(found.disk), "Ổ đĩa ghi"],
+              [found.ranges ? "Có" : "Không", "Cho tải nhiều luồng"],
+            ]}
+          />
+        </Card>
+      )}
+    </>
+  );
+}
+
 /** Where a game is on its way into Steam. */
 function Steps({ one }: { one: Loading }) {
   const at = one.step === "done" ? 2 : one.step === "unpacking" ? 1 : 0;
@@ -510,6 +574,7 @@ function Downloads() {
           </div>
         </Card>
       ))}
+      {list.length > 0 && <SpeedTest />}
       {next.length > 0 && <Head right={next.length}>Tiếp theo</Head>}
       {next.map(card)}
       {done.length > 0 && <Head right={done.length}>Tải xong</Head>}

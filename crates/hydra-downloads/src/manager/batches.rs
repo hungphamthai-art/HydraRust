@@ -228,11 +228,11 @@ fn entry_options(state: &BatchState, entry: &Entry, url: &str) -> http::Options 
     let mut options = http::Options::new(url, &state.save_path, Some(filename));
     options.headers = entry.headers.clone();
     options.allow_parallel_ranges = match provider {
-        Provider::AllDebrid | Provider::Hoster => true,
+        // Real-Debrid's zip files too: one connection to a far server is slow,
+        // and a server that can't name the exact file gets only one anyway
+        // (the size and a strong validator are asked for first)
+        Provider::AllDebrid | Provider::Hoster | Provider::RealDebrid => true,
         Provider::TorBox => !entry.is_zip,
-        Provider::RealDebrid => {
-            !entry.is_zip && !debrid::files::is_zip_download_url(url, Some(&entry.filename))
-        }
     };
     if tor_box_parallel {
         options.parallel_range_size = Some(http::range_size_for_request_budget(

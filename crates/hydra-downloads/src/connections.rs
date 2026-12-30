@@ -105,14 +105,19 @@ fn learn(server: &str, change: impl FnOnce(&mut Known)) {
 static NOW: Mutex<Option<(String, usize)>> = Mutex::new(None);
 
 pub fn note(url: &str, running: usize) {
-    let host = reqwest::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_default();
-    *NOW.lock().unwrap_or_else(PoisonError::into_inner) = Some((host, running));
+    *NOW.lock().unwrap_or_else(PoisonError::into_inner) = Some((url.to_string(), running));
 }
 
+/// The server's name and the connections to it.
 pub fn now() -> Option<(String, usize)> {
+    let (url, running) = address()?;
+    let host = reqwest::Url::parse(&url).ok()?.host_str()?.to_string();
+    Some((host, running))
+}
+
+/// The whole address, which may be good for anyone who has it: for a
+/// measurement on this device, never to show or write down.
+pub fn address() -> Option<(String, usize)> {
     NOW.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 

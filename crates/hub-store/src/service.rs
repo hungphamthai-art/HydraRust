@@ -461,6 +461,7 @@ impl Service {
                 files::empty(&Places::here(), one.as_deref())?;
                 Ok(json!({}))
             }
+            "speed" => Ok(self.speed()),
             "record" => self.record(),
             "add-source" => self.add_source(text(with, "url")),
             "remove-source" => {
@@ -1004,6 +1005,39 @@ impl Service {
         removal::delete_game_folder(&self.db, &key, true)?;
         self.set_ours(&key, false)?;
         Ok(json!({ "cleaned": true }))
+    }
+
+    /// Why it is slow: see [`crate::speed`]. The download rests meanwhile.
+    fn speed(&self) -> Value {
+        let (active, size, now) = {
+            let state = lock(&self.now);
+            let recent: Vec<f64> = state.speeds.iter().rev().take(10).copied().collect();
+            let speed = recent.iter().sum::<f64>() / recent.len().max(1) as f64;
+            let size = state
+                .progress
+                .as_ref()
+                .and_then(|p| p.download.get("fileSize")?.as_u64());
+            (self.manager.active_download_id(), size, speed)
+        };
+        let address = active
+            .as_ref()
+            .and_then(|_| hydra_downloads::connections::address());
+        let game = active.as_deref().and_then(|id| id.split_once(':'));
+        if let Some((shop, id)) = game {
+            self.manager.pause_by_id_confirmed(shop, id, true);
+        }
+        let folder = self.folder();
+        let _ = std::fs::create_dir_all(&folder);
+        let address = address.as_ref().map(|(url, _)| url.as_str());
+        let answer = crate::speed::test(address, size, &folder, now);
+        if let Some((shop, id)) = game
+            && let Err(error) = self
+                .manager
+                .resume_checked(shop, id, "interruptActive", None)
+        {
+            eprintln!("after the speed test: {}", error.message());
+        }
+        answer
     }
 
     // ---- the user's folders

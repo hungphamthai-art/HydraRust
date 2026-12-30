@@ -21,6 +21,7 @@ hydra-store = { path = "../hydra-store" }
 hydra-torrent = { path = "../hydra-torrent" }
 serde.workspace = true
 serde_json.workspace = true
+reqwest.workspace = true
 log.workspace = true
 dirs.workspace = true
 chrono.workspace = true

@@ -363,10 +363,6 @@ impl Manager {
             .ok_or_else(|| DlError::msg(key::NOT_CACHED_ON_REAL_DEBRID))?;
         let filename = resolve_filename(resuming, &uri, &url);
         let mut options = JsOptions::new(url.clone(), &path, filename);
-        options.allow_parallel_ranges = Some(!debrid::files::is_zip_download_url(
-            &url,
-            first.map(|f| f.path.as_str()),
-        ));
         options.parallel_range_connections =
             Some(real_debrid_connections(first.and_then(|f| f.chunks)));
         options.probe_unbounded_range = true;

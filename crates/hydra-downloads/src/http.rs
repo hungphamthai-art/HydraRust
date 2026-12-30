@@ -1331,6 +1331,8 @@ impl HttpDownloader {
             self.track_resume_capability(&response, range.as_deref(), if_range.as_deref());
         }
 
+        // the whole file, or its rest, over this one connection
+        crate::connections::note(url.as_str(), 1);
         let content_type = header(&response, "content-type")
             .unwrap_or("unknown")
             .to_string();
