@@ -3,6 +3,7 @@
 //! program is Steam's part: only what Steam starts gets the screen in Gaming
 //! Mode, and Steam gives every game its own Proton prefix.
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +27,9 @@ const IDLE_MS: u64 = 3 * 60_000;
 const SOURCES_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// There while something loads, so that a restart goes on with it.
 const BUSY_MARK: &str = "store-busy";
+/// The downloads that were started here. The library may come from a Hydra on
+/// this device, and its downloads are not ours: the games may run from them.
+const OURS: &str = "store-downloads.json";
 const MOST_PROGRAMS: usize = 40;
 
 #[derive(Default)]
@@ -43,6 +47,7 @@ pub struct Service {
     asked_ms: AtomicU64,
     data: PathBuf,
     refreshing: Mutex<()>,
+    ours: Mutex<BTreeSet<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -95,6 +100,11 @@ pub fn serve() -> Result<(), String> {
     let now = Arc::new(Mutex::new(Now::default()));
     let manager = Manager::new(db.clone(), Some(api.clone()), &data, listener(&now));
     manager.set_torrent_bridge(Arc::new(crate::torrent::Engine::default()));
+    let ours: BTreeSet<String> = std::fs::read(data.join(OURS))
+        .ok()
+        .and_then(|text| serde_json::from_slice(&text).ok())
+        .unwrap_or_default();
+    leave_alone(&db, &ours);
     let service = Arc::new(Service {
         db,
         api,
@@ -103,6 +113,7 @@ pub fn serve() -> Result<(), String> {
         asked_ms: AtomicU64::new(now_ms()),
         data,
         refreshing: Mutex::new(()),
+        ours: Mutex::new(ours),
     });
     say(&json!({ "event": "ready" }));
     service.clone().start();
@@ -123,6 +134,29 @@ pub fn serve() -> Result<(), String> {
     }
     service.manager.pause_active_for_quit();
     Ok(())
+}
+
+/// Nobody here asked for the other downloads: they neither go on nor seed.
+fn leave_alone(db: &Db, ours: &BTreeSet<String>) {
+    for mut download in layout::all(db) {
+        if ours.contains(&layout::id(&download)) {
+            continue;
+        }
+        let before = download.clone();
+        if layout::is_active_like(&download) {
+            download.insert("status".into(), json!("paused"));
+        } else if layout::is_seeding(&download) {
+            download.insert("status".into(), json!("complete"));
+        }
+        for name in ["queued", "shouldSeed", "debridAutoResume"] {
+            if download.get(name).and_then(Value::as_bool) == Some(true) {
+                download.insert(name.into(), json!(false));
+            }
+        }
+        if download != before {
+            layout::put(db, &download);
+        }
+    }
 }
 
 fn listener(now: &Arc<Mutex<Now>>) -> Box<dyn Fn(Event) + Send + Sync> {
@@ -204,10 +238,39 @@ impl Service {
     fn is_busy(&self) -> bool {
         self.manager.has_active_download()
             || layout::all(&self.db).iter().any(|d| {
-                layout::is_active_like(d)
-                    || layout::is_queued(d)
-                    || d.get("extracting").and_then(Value::as_bool) == Some(true)
+                self.is_ours(&layout::id(d))
+                    && (layout::is_active_like(d)
+                        || layout::is_queued(d)
+                        || d.get("extracting").and_then(Value::as_bool) == Some(true))
             })
+    }
+
+    fn is_ours(&self, key: &str) -> bool {
+        lock(&self.ours).contains(key)
+    }
+
+    fn check_ours(&self, key: &str) -> Result<(), String> {
+        if self.is_ours(key) {
+            return Ok(());
+        }
+        Err("not-ours: this download is another program's".into())
+    }
+
+    fn set_ours(&self, key: &str, on: bool) -> Result<(), String> {
+        let mut ours = lock(&self.ours);
+        if on {
+            ours.insert(key.into());
+        } else {
+            ours.remove(key);
+        }
+        let text = serde_json::to_vec(&*ours).map_err(|e| e.to_string())?;
+        std::fs::write(self.data.join(OURS), text).map_err(|e| e.to_string())
+    }
+
+    /// The game's program, when it is there.
+    fn program(&self, key: &str) -> Option<PathBuf> {
+        let game: Value = self.db.get_in(keys::GAMES, key)?;
+        Some(PathBuf::from(text(&game, "executablePath"))).filter(|p| p.is_file())
     }
 
     /// What the app on another device sent: see [`crate::setup`].
@@ -458,6 +521,13 @@ impl Service {
                     .filter_map(|p| p.as_str().map(str::to_string))
                     .collect()
             });
+        let key = keys::game(&shop, &object_id);
+        if self.is_ours(&key)
+            && self.program(&key).is_none()
+            && layout::get(&self.db, &key).is_some()
+        {
+            return Err("already-loading".into());
+        }
         let folder = self.folder();
         std::fs::create_dir_all(&folder).map_err(|e| format!("folder: {e}"))?;
         let size = map.get("fileSize").and_then(Value::as_str);
@@ -493,10 +563,15 @@ impl Service {
             &payload.title,
             None,
         );
-        if self.manager.has_active_download() {
-            self.manager.add_game_to_queue(payload)?;
+        self.set_ours(&key, true)?;
+        let started = if self.manager.has_active_download() {
+            self.manager.add_game_to_queue(payload)
         } else {
-            self.manager.start_game_download(payload)?;
+            self.manager.start_game_download(payload)
+        };
+        if let Err(error) = started {
+            let _ = self.set_ours(&key, false);
+            return Err(error);
         }
         Ok(self.downloads())
     }
@@ -505,6 +580,11 @@ impl Service {
         let now = lock(&self.now);
         let list: Vec<Value> = layout::all(&self.db)
             .iter()
+            // a game that runs from its download is a game now
+            .filter(|d| {
+                let id = layout::id(d);
+                self.is_ours(&id) && !(layout::is_completed_like(d) && self.program(&id).is_some())
+            })
             .map(|d| {
                 let id = layout::id(d);
                 let game: Value = self.db.get_in(keys::GAMES, &id).unwrap_or_default();
@@ -541,6 +621,7 @@ impl Service {
     fn control(&self, what: &str, with: &Value) -> Answer {
         let (shop, id) = game_of(with)?;
         let key = keys::game(&shop, &id);
+        self.check_ours(&key)?;
         match what {
             "pause" => {
                 self.manager.pause_by_id_confirmed(&shop, &id, true);
@@ -556,8 +637,16 @@ impl Service {
                 self.manager.extract_game_download(&key);
             }
             _ => {
+                let runs_from_it = self
+                    .program(&key)
+                    .zip(self.download_folder(&key))
+                    .is_some_and(|(program, folder)| program.starts_with(folder));
+                if runs_from_it {
+                    return Err("not-ours: the game runs from this folder".into());
+                }
                 self.manager.cancel_by_id(&shop, &id);
                 removal::delete_game_folder(&self.db, &key, true)?;
+                self.set_ours(&key, false)?;
             }
         }
         Ok(self.downloads())
@@ -611,6 +700,7 @@ impl Service {
     fn plan(&self, with: &Value) -> Answer {
         let (shop, id) = game_of(with)?;
         let key = keys::game(&shop, &id);
+        self.check_ours(&key)?;
         let folder = self
             .download_folder(&key)
             .filter(|f| f.exists())
@@ -725,6 +815,9 @@ impl Service {
     fn clean(&self, with: &Value) -> Answer {
         let (shop, id) = game_of(with)?;
         let key = keys::game(&shop, &id);
+        if !self.is_ours(&key) {
+            return Ok(json!({ "cleaned": false }));
+        }
         let game: Value = self.db.get_in(keys::GAMES, &key).unwrap_or_default();
         let program = std::fs::canonicalize(text(&game, "executablePath"))
             .map_err(|_| "the game isn't installed")?;
@@ -738,6 +831,7 @@ impl Service {
             return Ok(json!({ "cleaned": false }));
         }
         removal::delete_game_folder(&self.db, &key, true)?;
+        self.set_ours(&key, false)?;
         Ok(json!({ "cleaned": true }))
     }
 

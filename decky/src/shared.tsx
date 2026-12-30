@@ -255,6 +255,8 @@ export function explain(error: string): string {
   if (error.includes("isn't one game's own")) return "Thư mục này có thể chứa thứ khác nên app không dám xóa.";
   if (error.startsWith("app-open:")) return "App Game Hub đang mở. Đóng app đó rồi thử lại.";
   if (error === "disk-full") return "Ổ này không đủ chỗ trống. Chọn ổ khác ở mục Nguồn.";
+  if (error.startsWith("not-ours")) return "Thư mục này không phải do Game Hub tải, hoặc game đang chạy từ đó, nên app không xóa.";
+  if (error === "already-loading") return "Game này đang ở mục Đang tải rồi.";
   if (error === "source-known") return "Nguồn này đã có rồi.";
   if (error.startsWith("source:")) return "Không đọc được nguồn này. Xem lại địa chỉ.";
   if (error.startsWith("offline")) return "Không vào được mạng hoặc máy chủ. Thử lại sau.";
