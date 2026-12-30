@@ -586,7 +586,7 @@ fn same_game(event: &Event, title: &str, steam: Option<u64>) -> bool {
     steam.is_some() && event.steam == steam || normalize(&event.title) == normalize(title)
 }
 
-pub(crate) fn in_steam(path: &Path) -> bool {
+pub fn in_steam(path: &Path) -> bool {
     path.to_string_lossy()
         .to_lowercase()
         .replace('\\', "/")

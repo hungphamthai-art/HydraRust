@@ -256,6 +256,13 @@ export function explain(error: string): string {
   if (error.startsWith("app-open:")) return "App Game Hub đang mở. Đóng app đó rồi thử lại.";
   if (error === "disk-full") return "Ổ này không đủ chỗ trống. Chọn ổ khác ở mục Nguồn.";
   if (error.startsWith("not-ours")) return "Thư mục này không phải do Game Hub tải, hoặc game đang chạy từ đó, nên app không xóa.";
+  if (error.startsWith("file-kept")) return "Thư mục này của hệ thống, của Steam hoặc chứa nhiều thứ khác, app không động vào.";
+  if (error === "file-there") return "Chỗ đó đã có thư mục cùng tên.";
+  if (error === "file-into-itself") return "Không để vào chính nó được.";
+  if (error === "file-gone") return "Không còn thấy thư mục này.";
+  if (error === "file-name") return "Tên thư mục không dùng được.";
+  if (error.startsWith("file-copy")) return `Chưa chuyển được, bản gốc vẫn còn nguyên: ${error.slice(11)}`;
+  if (error === "already-moving") return "Đang chuyển một game khác, chờ xong đã.";
   if (error === "already-loading") return "Game này đang ở mục Đang tải rồi.";
   if (error === "source-known") return "Nguồn này đã có rồi.";
   if (error.startsWith("source:")) return "Không đọc được nguồn này. Xem lại địa chỉ.";

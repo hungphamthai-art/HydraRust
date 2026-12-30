@@ -3,7 +3,7 @@
 //! program is Steam's part: only what Steam starts gets the screen in Gaming
 //! Mode, and Steam gives every game its own Proton prefix.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,6 +19,8 @@ use hydra_downloads::manager::{Event, Manager, Progress, StartPayload};
 use hydra_downloads::{installer, layout, removal};
 use serde_json::{Map, Value, json};
 
+use crate::files::{self, Places};
+
 type Answer = Result<Value, String>;
 
 /// Nobody asked for anything and nothing is loading: the memory is the
@@ -30,6 +32,8 @@ const BUSY_MARK: &str = "store-busy";
 /// The downloads that were started here. The library may come from a Hydra on
 /// this device, and its downloads are not ours: the games may run from them.
 const OURS: &str = "store-downloads.json";
+/// Version 1.0.15 wrote no such list. What began after it came out is ours.
+const FIRST_STORE_MS: f64 = 1_798_628_400_000.0;
 const MOST_PROGRAMS: usize = 40;
 
 #[derive(Default)]
@@ -37,6 +41,29 @@ struct Now {
     progress: Option<Progress>,
     extraction: Option<(String, f64)>,
     failed: Vec<(String, String)>,
+    /// The active download's speeds, a sample every two seconds, and its best.
+    speeds: VecDeque<f64>,
+    peak: f64,
+}
+
+const MOST_SPEEDS: usize = 60;
+
+impl Now {
+    fn hear(&mut self, progress: Option<Progress>) {
+        let of = |p: &Option<Progress>| p.as_ref().map(|p| p.game_id.clone());
+        if progress.is_some() && of(&progress) != of(&self.progress) {
+            self.speeds.clear();
+            self.peak = 0.0;
+        }
+        if let Some(progress) = &progress {
+            self.speeds.push_back(progress.download_speed);
+            self.peak = self.peak.max(progress.download_speed);
+            if self.speeds.len() > MOST_SPEEDS {
+                self.speeds.pop_front();
+            }
+        }
+        self.progress = progress;
+    }
 }
 
 pub struct Service {
@@ -48,6 +75,8 @@ pub struct Service {
     data: PathBuf,
     refreshing: Mutex<()>,
     ours: Mutex<BTreeSet<String>>,
+    /// The folder on its way to another place: its name, done, total.
+    moving: Mutex<Option<(String, u64, u64)>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -79,6 +108,15 @@ fn game_of(with: &Value) -> Result<(String, String), String> {
     Ok((shop.into(), id.into()))
 }
 
+fn path_of(with: &Value, name: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(text(with, name));
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err("no folder".into())
+    }
+}
+
 /// Opens everything and answers until the input ends or nothing is left to
 /// do.
 pub fn serve() -> Result<(), String> {
@@ -103,7 +141,7 @@ pub fn serve() -> Result<(), String> {
     let ours: BTreeSet<String> = std::fs::read(data.join(OURS))
         .ok()
         .and_then(|text| serde_json::from_slice(&text).ok())
-        .unwrap_or_default();
+        .unwrap_or_else(|| begun_here(&db));
     leave_alone(&db, &ours);
     let service = Arc::new(Service {
         db,
@@ -114,6 +152,7 @@ pub fn serve() -> Result<(), String> {
         data,
         refreshing: Mutex::new(()),
         ours: Mutex::new(ours),
+        moving: Mutex::new(None),
     });
     say(&json!({ "event": "ready" }));
     service.clone().start();
@@ -134,6 +173,18 @@ pub fn serve() -> Result<(), String> {
     }
     service.manager.pause_active_for_quit();
     Ok(())
+}
+
+fn begun_here(db: &Db) -> BTreeSet<String> {
+    layout::all(db)
+        .iter()
+        .filter(|d| {
+            d.get("timestamp")
+                .and_then(Value::as_f64)
+                .is_some_and(|at| at > FIRST_STORE_MS)
+        })
+        .map(layout::id)
+        .collect()
 }
 
 /// Nobody here asked for the other downloads: they neither go on nor seed.
@@ -162,7 +213,7 @@ fn leave_alone(db: &Db, ours: &BTreeSet<String>) {
 fn listener(now: &Arc<Mutex<Now>>) -> Box<dyn Fn(Event) + Send + Sync> {
     let now = now.clone();
     Box::new(move |event| match event {
-        Event::Progress(progress) => lock(&now).progress = progress,
+        Event::Progress(progress) => lock(&now).hear(progress),
         Event::Updated => say(&json!({ "event": "changed" })),
         Event::ExtractionProgress { game_id, progress } => {
             lock(&now).extraction = Some((game_id, progress));
@@ -237,6 +288,7 @@ impl Service {
 
     fn is_busy(&self) -> bool {
         self.manager.has_active_download()
+            || lock(&self.moving).is_some()
             || layout::all(&self.db).iter().any(|d| {
                 self.is_ours(&layout::id(d))
                     && (layout::is_active_like(d)
@@ -332,6 +384,41 @@ impl Service {
             "installed" => self.installed(with),
             "choose" => self.choose(with),
             "clean" => self.clean(with),
+            "places" => Ok(self.folders()),
+            "list" => files::list(&Places::here(), &path_of(with, "path")?),
+            "size" => {
+                let path = path_of(with, "path")?;
+                Ok(json!({ "size": files::size(&path) }))
+            }
+            "make-folder" => {
+                let name = text(with, "name").trim();
+                if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
+                    return Err("file-name".into());
+                }
+                let places = Places::here();
+                files::list(&places, &path_of(with, "path")?)?;
+                std::fs::create_dir(path_of(with, "path")?.join(name))
+                    .map_err(|e| e.to_string())?;
+                files::list(&places, &path_of(with, "path")?)
+            }
+            "move" => self.move_folder(with),
+            "trash" => {
+                self.keep_folder(&path_of(with, "path")?)?;
+                let (from, shortcuts) =
+                    files::trash(&Places::here(), &path_of(with, "path")?, now_ms())?;
+                self.moved(&from, None);
+                Ok(json!({ "shortcuts": shortcuts }))
+            }
+            "bin" => Ok(json!(files::bin(&Places::here()))),
+            "restore" => {
+                files::restore(&Places::here(), &path_of(with, "id")?)?;
+                Ok(json!({}))
+            }
+            "empty" => {
+                let one = path_of(with, "id").ok();
+                files::empty(&Places::here(), one.as_deref())?;
+                Ok(json!({}))
+            }
             "record" => self.record(),
             "add-source" => self.add_source(text(with, "url")),
             "remove-source" => {
@@ -578,7 +665,10 @@ impl Service {
 
     fn downloads(&self) -> Value {
         let now = lock(&self.now);
-        let list: Vec<Value> = layout::all(&self.db)
+        let mut all = layout::all(&self.db);
+        let begun = |d: &layout::Download| d.get("timestamp").and_then(Value::as_i64);
+        all.sort_by_key(|d| std::cmp::Reverse(begun(d)));
+        let mut list: Vec<Value> = all
             .iter()
             // a game that runs from its download is a game now
             .filter(|d| {
@@ -606,6 +696,17 @@ impl Service {
                         .or(live.map(|p| p.progress))
                         .or(field("progress").as_f64()),
                     "speed": live.map(|p| p.download_speed),
+                    "speeds": live.map(|_| &now.speeds),
+                    "peak": live.map(|_| now.peak),
+                    "seeds": live.map(|p| p.num_seeds),
+                    "peers": live.map(|p| p.num_peers),
+                    "note": live.and_then(|p| {
+                        if p.is_reconnecting { Some("reconnecting") }
+                        else if p.is_checking_files || p.is_recovering { Some("checking") }
+                        else if p.is_downloading_metadata { Some("metadata") }
+                        else { None }
+                    }),
+                    "folder": d.get("downloadPath"),
                     "leftMs": live.map(|p| p.time_remaining).filter(|t| t.is_finite() && *t > 0.0),
                     "size": field("fileSize"),
                     "way": field("downloader").as_i64().and_then(Downloader::from_i64)
@@ -615,6 +716,15 @@ impl Service {
                 })
             })
             .collect();
+        const ORDER: [&str; 6] = [
+            "loading",
+            "unpacking",
+            "waiting",
+            "queued",
+            "paused",
+            "done",
+        ];
+        list.sort_by_key(|d| ORDER.iter().position(|step| *step == text(d, "step")));
         json!(list)
     }
 
@@ -659,12 +769,25 @@ impl Service {
             .db
             .entries::<Value>(keys::GAMES)
             .map_err(|e| e.to_string())?;
+        let machine = hub_discovery::machine::Machine::current();
+        let shortcuts: Vec<String> = machine
+            .and_then(|m| hub_discovery::shortcuts::all(&m.steam_roots))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.command.to_lowercase())
+            .collect();
         let mut list: Vec<Value> = games
             .into_iter()
             .filter(|(_, g)| g["isDeleted"].as_bool() != Some(true) && text(g, "shop") == "steam")
             .map(|(_, g)| {
                 let program = text(&g, "executablePath");
+                let steams = hub_sync::play::in_steam(Path::new(program));
+                let added = !program.is_empty()
+                    && shortcuts
+                        .iter()
+                        .any(|s| s.contains(&program.to_lowercase()));
                 json!({
+                    "inSteam": steams || added,
                     "shop": g["shop"], "objectId": g["objectId"], "title": g["title"],
                     "program": (!program.is_empty() && Path::new(program).is_file())
                         .then_some(program),
@@ -766,6 +889,7 @@ impl Service {
             return Ok(json!({ "programs": [] }));
         };
         let key = keys::game(&shop, &id);
+        self.keep_game(with, &key);
         // knows the names of the game's programs, for the search below
         executables::fetch_game(&self.api, &shop, &id);
         if installer::search_and_bind_installed_executable(
@@ -807,7 +931,9 @@ impl Service {
         if !program.is_file() {
             return Err("the program is gone".into());
         }
-        self.bind(&keys::game(&shop, &id), &program)
+        let key = keys::game(&shop, &id);
+        self.keep_game(with, &key);
+        self.bind(&key, &program)
     }
 
     /// The game is installed: what it was installed from isn't needed.
@@ -833,6 +959,109 @@ impl Service {
         removal::delete_game_folder(&self.db, &key, true)?;
         self.set_ours(&key, false)?;
         Ok(json!({ "cleaned": true }))
+    }
+
+    // ---- the user's folders
+
+    fn folders(&self) -> Value {
+        let places = Places::here();
+        let chosen = self.folder();
+        let mut roots = vec![("Thư mục tải", chosen), ("Máy", places.home.clone())];
+        roots.extend(places.drives.iter().map(|d| ("Ổ", d.clone())));
+        let machine = hub_discovery::machine::Machine::current();
+        let games: Vec<Value> = default_folder()
+            .ok()
+            .zip(machine)
+            .map(|(folder, machine)| hub_sync::patches::targets(&folder, &machine))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| !hub_sync::play::in_steam(&t.dir.join("x")))
+            .map(|t| json!({ "title": t.title, "path": t.dir }))
+            .collect();
+        json!({
+            "roots": roots.iter().filter(|(_, p)| p.is_dir()).map(|(name, path)| json!({
+                "name": name, "path": path, "free": free(path),
+            })).collect::<Vec<_>>(),
+            "games": games,
+            "moving": lock(&self.moving).as_ref().map(|(name, done, total)| json!({
+                "name": name, "done": done, "total": total,
+            })),
+        })
+    }
+
+    /// The folder everything is downloaded into stays where it is.
+    fn keep_folder(&self, path: &Path) -> Result<(), String> {
+        if self.folder().starts_with(path) {
+            return Err("file-kept: games are downloaded into it".into());
+        }
+        Ok(())
+    }
+
+    fn move_folder(&self, with: &Value) -> Answer {
+        let (path, to) = (path_of(with, "path")?, path_of(with, "to")?);
+        self.keep_folder(&path)?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or("no name")?;
+        {
+            let mut moving = lock(&self.moving);
+            if moving.is_some() {
+                return Err("already-moving".into());
+            }
+            *moving = Some((name.clone(), 0, 0));
+        }
+        let done = files::move_to(&Places::here(), &path, &to, &|done, total| {
+            *lock(&self.moving) = Some((name.clone(), done, total));
+        });
+        *lock(&self.moving) = None;
+        let (from, now, shortcuts) = done?;
+        self.moved(&from, Some(&now));
+        Ok(json!({ "path": now, "shortcuts": shortcuts }))
+    }
+
+    /// The library follows a folder that went elsewhere, or away.
+    fn moved(&self, from: &Path, to: Option<&Path>) {
+        let games = self.db.entries::<Value>(keys::GAMES).unwrap_or_default();
+        for (key, game) in games {
+            let program = Path::new(text(&game, "executablePath"));
+            let Ok(below) = program.strip_prefix(from) else {
+                continue;
+            };
+            let program = to.map(|to| to.join(below));
+            let _ = library_actions::update_game_record(&self.db, &key, |game| {
+                game.insert("executablePath".into(), json!(program));
+            });
+        }
+        for mut download in layout::all(&self.db) {
+            if installer::download_folder_path(&download).as_deref() != Some(from) {
+                continue;
+            }
+            match to.and_then(Path::parent) {
+                Some(parent) => {
+                    download.insert("downloadPath".into(), json!(parent));
+                    layout::put(&self.db, &download);
+                }
+                None => {
+                    let id = layout::id(&download);
+                    let _ = self.db.delete_in(keys::DOWNLOADS, &id);
+                    layout::remove(&self.db, &id, &layout::all(&self.db));
+                    let _ = self.set_ours(&id, false);
+                }
+            }
+        }
+        say(&json!({ "event": "changed" }));
+    }
+
+    /// A program the user picked is a game of the library from now on.
+    fn keep_game(&self, with: &Value, key: &str) {
+        let known = self.db.get_in::<Value>(keys::GAMES, key);
+        if known.is_some_and(|g| g["isDeleted"].as_bool() != Some(true)) {
+            return;
+        }
+        let (shop, id) = (text(with, "shop"), text(with, "objectId"));
+        let title = text(with, "title");
+        let _ = library_actions::add_to_library(&self.db, &self.api, shop, id, title, None);
     }
 
     /// Achievements are only written down by a game's stand-in for Steam when

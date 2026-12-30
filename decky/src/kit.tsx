@@ -108,7 +108,7 @@ export function Button(props: {
 /** A choice between a few views. */
 export function Tabs<T extends string>(props: { value: T; options: [T, string][]; change: (value: T) => void }) {
   return (
-    <Focusable style={{ display: "flex", gap: "6px" }}>
+    <Focusable style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
       {props.options.map(([value, label]) => (
         <Press
           key={value}
@@ -364,3 +364,45 @@ export function Art(props: { title: string; steam?: number | null; shape: Shape;
 }
 
 export { AMBER, BLUE, GREEN, RED };
+
+/** A game's wide picture with something written over its lower part. */
+export function Banner(props: { title: string; steam?: number | null; height?: number; children?: ReactNode; style?: CSSProperties }) {
+  return (
+    <div style={{ position: "relative", height: `${props.height ?? 130}px`, borderRadius: "13px", overflow: "hidden", ...props.style }}>
+      <Art title={props.title} steam={props.steam} shape="wide" style={{ position: "absolute", inset: 0, fontSize: "30px" }} />
+      <div style={{ position: "absolute", inset: 0, background: "linear-gradient(180deg,#07090d00 25%,#07090df2)" }} />
+      <div style={{ position: "absolute", left: "11px", right: "11px", bottom: "9px" }}>{props.children}</div>
+    </div>
+  );
+}
+
+/** Two or more facts beside each other, the value over what it is. */
+export function Facts({ list }: { list: [value: ReactNode, name: string][] }) {
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "9px 12px" }}>
+      {list.map(([value, name]) => (
+        <div key={name} style={{ minWidth: 0 }}>
+          <Text size={14} bold>
+            {value}
+          </Text>
+          <Text size={11} color={SUB}>
+            {name}
+          </Text>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** A line over time, filled below. */
+export function Graph({ list, height = 54 }: { list: number[]; height?: number }) {
+  const top = Math.max(...list, 1) * 1.1;
+  const step = 100 / Math.max(1, list.length - 1);
+  const points = list.map((value, at) => `${(at * step).toFixed(2)},${(height - (value / top) * height).toFixed(2)}`);
+  return (
+    <svg width="100%" height={height} viewBox={`0 0 100 ${height}`} preserveAspectRatio="none" style={{ display: "block" }}>
+      <polygon points={`0,${height} ${points.join(" ")} 100,${height}`} fill="#7c3aed44" />
+      <polyline points={points.join(" ")} fill="none" stroke="#b07cff" strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
+    </svg>
+  );
+}

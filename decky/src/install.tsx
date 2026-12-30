@@ -150,7 +150,7 @@ function Programs(props: { game: StoreGame; list: string[]; closeModal?: () => v
 
 const pick = (game: StoreGame, list: string[]) => showModal(<Programs game={game} list={list} />);
 
-async function runInstaller(game: StoreGame, installer: string): Promise<void> {
+export async function runInstaller(game: StoreGame, installer: string): Promise<void> {
   const app = await shortcut(game.title, installer);
   setJobs([...jobs().filter((one) => one.objectId !== game.objectId), { ...game, app, since: Date.now() }]);
   Navigation.CloseSideMenus();

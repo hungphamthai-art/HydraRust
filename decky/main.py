@@ -32,7 +32,8 @@ PROGRAMS = (
     "libhydra_torrent_bridge.so",
     "manifest.yaml",
 )
-STORE_SECONDS = 600
+# a big game goes to a slow card
+STORE_SECONDS = 6 * 60 * 60
 SIGN_IN_SECONDS = 600
 COMMAND_SECONDS = 900
 # the first one sends every save

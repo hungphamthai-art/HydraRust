@@ -1,11 +1,12 @@
-import { ConfirmModal, ModalRoot, TextField, showModal, staticClasses } from "@decky/ui";
+import { ConfirmModal, Focusable, ModalRoot, TextField, showModal, staticClasses } from "@decky/ui";
 import { addEventListener, removeEventListener } from "@decky/api";
 import { useCallback, useEffect, useState } from "react";
 import { LuDownload, LuPause, LuPlay, LuPlus, LuRefreshCw, LuSearch, LuTrash2, LuX } from "react-icons/lu";
 
 import { addGame, ask, chooseFile, finish, install, jobOf } from "./install";
 import type { StoreGame } from "./install";
-import { Art, Button, Card, Empty, GREEN, Head, List, ListRow, Meter, SUB, Tabs, Text, line, shortcutOf } from "./kit";
+import { Folders } from "./folders";
+import { Art, Banner, Button, Card, Empty, Facts, GREEN, Graph, Head, List, ListRow, Meter, Press, SUB, Tabs, Text, VIOLET, line, shortcutOf } from "./kit";
 import { AMBER, explain, say, size } from "./shared";
 
 /**
@@ -38,8 +39,17 @@ interface Loading extends StoreGame {
   size: number | null;
   way: string | null;
   error: string | null;
+  /** Of the one that loads now. */
+  speeds: number[] | null;
+  peak: number | null;
+  seeds: number | null;
+  peers: number | null;
+  note: "reconnecting" | "checking" | "metadata" | null;
+  folder: string | null;
 }
 interface Owned extends Found {
+  /** Steam has it: its own, or a shortcut to this very file. */
+  inSteam: boolean;
   program: string | null;
 }
 interface State {
@@ -49,7 +59,7 @@ interface State {
   free: number | null;
   places: { path: string; free: number | null }[];
 }
-type View = "find" | "loading" | "library" | "setup";
+type View = "find" | "loading" | "library" | "files" | "setup";
 
 /** Where the user was: the menu closes when a game or an installer starts. */
 let view: View = "find";
@@ -91,6 +101,7 @@ function useStore<T>(what: string, details: object = {}, everyMs = 0): [T | unde
   return [value, problem, load];
 }
 
+const steamOf = (game: StoreGame) => (game.shop === "steam" ? Number(game.objectId) : null);
 const Small = ({ game }: { game: StoreGame }) => (
   <Art
     title={game.title}
@@ -127,20 +138,24 @@ function Typing(props: { title: string; label: string; secret?: boolean; done: (
 
 // ---- finding
 
+/** As in a store: pictures first, and whether the user's sources have it. */
 function Games({ list, open }: { list: Found[]; open: (game: Found) => void }) {
   return (
-    <List>
+    <Focusable style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "9px" }}>
       {list.map((game) => (
-        <ListRow
-          key={game.objectId}
-          left={<Small game={game} />}
-          title={game.title}
-          text={game.sources?.length ? game.sources.join(", ") : "Nguồn của bạn chưa có"}
-          color={game.sources?.length ? GREEN : SUB}
-          open={() => open(game)}
-        />
+        <Press key={game.objectId} open={() => open(game)} style={{ overflow: "hidden", minWidth: 0 }}>
+          <Art title={game.title} steam={steamOf(game)} shape="tall" style={{ width: "100%", height: "150px", fontSize: "26px" }} />
+          <div style={{ padding: "7px 9px 9px" }}>
+            <Text size={12} bold>
+              {game.title}
+            </Text>
+            <Text size={10} color={game.sources?.length ? GREEN : SUB}>
+              {game.sources?.length ? game.sources.join(", ") : "Chưa có nguồn"}
+            </Text>
+          </div>
+        </Press>
       ))}
-    </List>
+    </Focusable>
   );
 }
 
@@ -234,16 +249,24 @@ function GameOptions({ game, back, started }: { game: Found; back: () => void; s
   const options = answer?.options ?? [];
   return (
     <>
-      <Card style={line}>
-        <Small game={game} />
-        <Text size={15} bold wrap>
+      <Banner title={game.title} steam={steamOf(game)}>
+        <Text size={17} bold>
           {game.title}
         </Text>
-      </Card>
+      </Banner>
       {state && (
-        <Text size={11} color={SUB} wrap>
-          Tải vào {state.folder}, còn trống {size(state.free ?? 0)}.
-        </Text>
+        <Card>
+          <Facts
+            list={[
+              [size(state.free ?? 0), "Còn trống"],
+              [state.realDebrid ? "Real-Debrid" : "Torrent, link thường", "Cách tải"],
+            ]}
+          />
+          <div style={{ height: "7px" }} />
+          <Text size={11} color={SUB} wrap>
+            Tải vào {state.folder}
+          </Text>
+        </Card>
       )}
       {!answer && <Empty>{problem || "Đang xem các nguồn"}</Empty>}
       {answer && !options.length && (
@@ -291,29 +314,51 @@ const left = (ms: number) => {
   return minutes < 60 ? `còn ${minutes} phút` : `còn ${Math.floor(minutes / 60)} giờ ${minutes % 60} phút`;
 };
 
+const NOTES = {
+  reconnecting: "Mất kết nối, đang nối lại",
+  checking: "Đang kiểm tra file đã tải",
+  metadata: "Đang lấy thông tin torrent",
+};
+const percent = (one: Loading) => `${Math.floor((one.part ?? 0) * 100)}%`;
+
 function words(one: Loading): string {
   if (one.error) return explain(one.error);
-  const part = `${Math.floor((one.part ?? 0) * 100)}%`;
   switch (one.step) {
     case "loading":
-      return [part, one.speed ? `${size(one.speed)}/giây` : "Đang nối", one.leftMs ? left(one.leftMs) : ""]
-        .filter(Boolean)
-        .join(", ");
+      return one.note ? NOTES[one.note] : one.speed ? "Đang tải" : "Đang nối";
     case "unpacking":
-      return `Đang giải nén, ${part}`;
+      return "Đang giải nén";
     case "waiting":
       return `${one.way ?? "Dịch vụ"} đang chuẩn bị file, có thể mất vài phút`;
     case "queued":
       return "Đang chờ tới lượt";
     case "paused":
-      return `Đang dừng, ${part}`;
+      return `Đang dừng ở ${percent(one)}`;
     default:
-      return jobOf(one) ? "Trình cài đã mở" : "Tải xong, chưa cài";
+      return jobOf(one) ? "Trình cài đã mở" : "Tải xong, chờ cài";
   }
+}
+
+/** Where a game is on its way into Steam. */
+function Steps({ one }: { one: Loading }) {
+  const at = one.step === "done" ? 2 : one.step === "unpacking" ? 1 : 0;
+  return (
+    <div style={{ display: "flex", gap: "5px" }}>
+      {["Tải", "Giải nén", "Cài", "Vào Steam"].map((name, index) => (
+        <div key={name} style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ height: "4px", borderRadius: "2px", background: index < at ? GREEN : index === at ? VIOLET : "#ffffff1c" }} />
+          <Text size={10} color={index === at ? "#fff" : index < at ? GREEN : SUB}>
+            {name}
+          </Text>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 function Downloads() {
   const [list, problem, load] = useStore<Loading[]>("downloads", {}, 2000);
+  const [state] = useStore<State>("state");
   const [working, setWorking] = useState("");
   const act = async (one: Loading, work: () => Promise<unknown>) => {
     setWorking(one.objectId);
@@ -338,67 +383,131 @@ function Downloads() {
     );
   if (!list) return <Empty>{problem || "Đang xem"}</Empty>;
   if (!list.length) return <Empty>Chưa tải game nào. Tải xong app tự giải nén và mở trình cài.</Empty>;
+
+  const buttons = (one: Loading) => {
+    const job = jobOf(one);
+    const busy = working === one.objectId;
+    return (
+      <Focusable style={{ display: "flex", flexWrap: "wrap", gap: "8px", marginTop: "11px" }}>
+        {(one.step === "loading" || one.step === "waiting") && (
+          <Button disabled={busy} icon={<LuPause />} open={() => act(one, () => get("pause", one))}>
+            Dừng
+          </Button>
+        )}
+        {(one.step === "paused" || one.step === "queued") && (
+          <Button main disabled={busy} icon={<LuPlay />} open={() => act(one, () => get("resume", one))}>
+            {one.step === "queued" ? "Tải trước" : "Tải tiếp"}
+          </Button>
+        )}
+        {one.step === "done" && one.error && (
+          <Button disabled={busy} open={() => act(one, () => get("unpack", one))}>
+            Giải nén lại
+          </Button>
+        )}
+        {one.step === "done" && !one.error && (
+          <Button main disabled={busy} open={() => act(one, () => install(one))}>
+            {job ? "Mở lại trình cài" : "Cài"}
+          </Button>
+        )}
+        {one.step !== "unpacking" && (
+          <Button disabled={busy} icon={<LuTrash2 />} open={() => cancel(one)}>
+            {one.step === "done" ? "Xóa" : "Hủy"}
+          </Button>
+        )}
+        {one.step === "done" && !one.error && (
+          <Button disabled={busy} open={() => act(one, () => chooseFile(one))}>
+            Chọn file khác
+          </Button>
+        )}
+        {one.step === "done" && job && (
+          <Button disabled={busy} open={() => act(one, () => finish(job))}>
+            Đã cài xong
+          </Button>
+        )}
+      </Focusable>
+    );
+  };
+  const active = list.filter((one) => one.step === "loading" || one.step === "unpacking" || one.step === "waiting");
+  const next = list.filter((one) => one.step === "queued" || one.step === "paused");
+  const done = list.filter((one) => one.step === "done");
+  const card = (one: Loading) => (
+    <Card key={one.objectId}>
+      <div style={line}>
+        <Small game={one} />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <Text size={14} bold>
+            {one.title}
+          </Text>
+          <Text size={11} color={one.error ? AMBER : SUB} wrap>
+            {[words(one), one.size ? size(one.size) : "", one.error ? "" : one.way].filter(Boolean).join(", ")}
+          </Text>
+        </div>
+      </div>
+      <div style={{ height: "10px" }} />
+      {one.step === "done" ? <Steps one={one} /> : <Meter part={one.part ?? 0} />}
+      {buttons(one)}
+    </Card>
+  );
   return (
     <>
-      {list.map((one) => {
-        const job = jobOf(one);
-        const busy = working === one.objectId;
-        return (
-          <Card key={one.objectId}>
-            <div style={{ ...line, marginBottom: "8px" }}>
-              <Small game={one} />
+      {active.map((one) => (
+        <Card key={one.objectId} style={{ padding: 0, overflow: "hidden" }}>
+          <Banner title={one.title} steam={steamOf(one)} height={124} style={{ borderRadius: 0 }}>
+            <div style={{ ...line, alignItems: "flex-end" }}>
               <div style={{ flex: 1, minWidth: 0 }}>
-                <Text size={14} bold>
+                <Text size={16} bold>
                   {one.title}
                 </Text>
-                <Text size={11} color={one.error ? AMBER : SUB} wrap>
+                <Text size={12} color={one.error ? AMBER : "#c3c9d6"} wrap>
                   {words(one)}
                 </Text>
               </div>
+              <Text size={24} bold>
+                {percent(one)}
+              </Text>
             </div>
-            {one.step !== "done" && <Meter part={one.part ?? 0} />}
-            <div style={{ display: "flex", gap: "8px", marginTop: "10px" }}>
-              {(one.step === "loading" || one.step === "waiting") && (
-                <Button disabled={busy} icon={<LuPause />} open={() => act(one, () => get("pause", one))}>
-                  Dừng
-                </Button>
-              )}
-              {(one.step === "paused" || one.step === "queued") && (
-                <Button main disabled={busy} icon={<LuPlay />} open={() => act(one, () => get("resume", one))}>
-                  Tải tiếp
-                </Button>
-              )}
-              {one.step === "done" && one.error && (
-                <Button disabled={busy} open={() => act(one, () => get("unpack", one))}>
-                  Giải nén lại
-                </Button>
-              )}
-              {one.step === "done" && !one.error && (
-                <Button main disabled={busy} open={() => act(one, () => install(one))}>
-                  {job ? "Mở lại trình cài" : "Cài"}
-                </Button>
-              )}
-              {one.step !== "unpacking" && (
-                <Button disabled={busy} icon={<LuTrash2 />} open={() => cancel(one)}>
-                  {one.step === "done" ? "Xóa" : "Hủy"}
-                </Button>
-              )}
-            </div>
-            {one.step === "done" && !one.error && (
-              <div style={{ display: "flex", gap: "8px", marginTop: "8px" }}>
-                <Button disabled={busy} open={() => act(one, () => chooseFile(one))}>
-                  Chọn file khác
-                </Button>
-                {job && (
-                  <Button disabled={busy} open={() => act(one, () => finish(job))}>
-                    Đã cài xong
-                  </Button>
+          </Banner>
+          <Meter part={one.part ?? 0} />
+          <div style={{ padding: "11px" }}>
+            {one.step === "loading" && (
+              <>
+                {(one.speeds?.length ?? 0) > 1 && (
+                  <div style={{ marginBottom: "10px" }}>
+                    <Graph list={one.speeds!} />
+                  </div>
                 )}
-              </div>
+                <Facts
+                  list={[
+                    [one.speed ? `${size(one.speed)}/giây` : "0", "Tốc độ"],
+                    [one.peak ? `${size(one.peak)}/giây` : "0", "Cao nhất"],
+                    [
+                      one.size ? `${size(one.size * (one.part ?? 0))} / ${size(one.size)}` : percent(one),
+                      "Đã tải",
+                    ],
+                    [one.leftMs ? left(one.leftMs).replace("còn ", "") : "Đang tính", "Còn lại"],
+                    [one.way ?? "", "Tải bằng"],
+                    one.way === "Torrent"
+                      ? [`${one.seeds ?? 0} / ${one.peers ?? 0}`, "Nguồn chia sẻ / máy nối"]
+                      : [size(state?.free ?? 0), "Ổ còn trống"],
+                  ]}
+                />
+                <div style={{ height: "11px" }} />
+              </>
             )}
-          </Card>
-        );
-      })}
+            <Steps one={one} />
+            {buttons(one)}
+          </div>
+        </Card>
+      ))}
+      {next.length > 0 && <Head right={next.length}>Tiếp theo</Head>}
+      {next.map(card)}
+      {done.length > 0 && <Head right={done.length}>Tải xong</Head>}
+      {done.map(card)}
+      {active.length === 0 && state && (
+        <Text size={11} color={SUB}>
+          Ổ còn trống {size(state.free ?? 0)}
+        </Text>
+      )}
     </>
   );
 }
@@ -415,7 +524,7 @@ function Owned({ open }: { open: (game: Found) => void }) {
     await addGame(game, game.program!).catch((error) => say(game.title, why(error)));
     setAdding("");
   };
-  const waiting = list.filter((game) => game.program && !shortcutOf(game.title));
+  const waiting = list.filter((game) => game.program && !game.inSteam && !shortcutOf(game.title));
   const rest = list.filter((game) => !waiting.includes(game));
   return (
     <>
@@ -444,13 +553,13 @@ function Owned({ open }: { open: (game: Found) => void }) {
             left={<Small game={game} />}
             title={game.title}
             text={
-              shortcutOf(game.title)
+              game.inSteam || shortcutOf(game.title)
                 ? "Có trong Steam"
                 : game.sources?.length
                   ? `Tải được từ ${game.sources.join(", ")}`
                   : "Nguồn của bạn chưa có"
             }
-            color={shortcutOf(game.title) || game.sources?.length ? GREEN : SUB}
+            color={game.inSteam || shortcutOf(game.title) || game.sources?.length ? GREEN : SUB}
             open={() => open(game)}
           />
         ))}
@@ -574,6 +683,7 @@ export function Store() {
           ["find", "Tìm"],
           ["loading", "Đang tải"],
           ["library", "Thư viện"],
+          ["files", "Thư mục"],
           ["setup", "Nguồn"],
         ]}
       />
@@ -585,6 +695,8 @@ export function Store() {
         <Downloads />
       ) : view === "library" ? (
         <Owned open={open} />
+      ) : view === "files" ? (
+        <Folders />
       ) : (
         <Setup />
       )}
