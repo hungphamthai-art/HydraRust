@@ -9,7 +9,7 @@ import { addEventListener, callable, removeEventListener } from "@decky/api";
  * and Steam's own games are left alone.
  */
 
-interface Overview {
+export interface Overview {
   appid: number;
   app_type: number;
   display_name: string;
@@ -38,14 +38,14 @@ const memory: { real: Record<number, number>; shown: Record<number, number> } = 
   window as any
 ).__gamehubSteamTime ??= { real: {}, shown: {} });
 
-const plain = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+export const plain = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 const minutes = (app: Overview) => Number(app.minutes_playtime_forever) || 0;
 
 /** Numbers the program and the pages have seen, for a Steam whose lists are
  * elsewhere than expected. */
 const seen = new Set<number>();
 
-function shortcuts(): Overview[] {
+export function shortcuts(): Overview[] {
   const { appStore, collectionStore } = window as any;
   const lists = [
     () => appStore?.allApps,

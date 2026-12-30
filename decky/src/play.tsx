@@ -1,19 +1,11 @@
 import {
-  ButtonItem,
   ConfirmModal,
-  DialogButton,
   Focusable,
-  ModalRoot,
-  PanelSection,
-  PanelSectionRow,
-  Spinner,
-  ToggleField,
   afterPatch,
   appDetailsClasses,
   createReactTreePatcher,
   findInReactTree,
   showModal,
-  staticClasses,
   useParams,
 } from "@decky/ui";
 import { addEventListener, callable, removeEventListener, routerHook } from "@decky/api";
@@ -24,7 +16,6 @@ import {
   FaCloudUploadAlt,
   FaExclamation,
   FaGamepad,
-  FaHistory,
   FaHandPointer,
   FaLinux,
   FaWindows,
@@ -34,7 +25,6 @@ import { steamTimeOf } from "./steamtime";
 import {
   AMBER,
   BLUE,
-  Cover,
   GREEN,
   GREY,
   RED,
@@ -48,12 +38,12 @@ import {
   size,
 } from "./shared";
 
-interface Part {
+export interface Part {
   name: string;
   playedMs: number;
 }
 
-interface GamePlay {
+export interface GamePlay {
   title: string;
   steam: number | null;
   shortcuts: number[];
@@ -68,7 +58,7 @@ interface GamePlay {
   devices: Part[];
 }
 
-interface Summary {
+export interface Summary {
   totalMs: number;
   todayMs: number;
   weekMs: number;
@@ -80,7 +70,7 @@ interface Summary {
   games: GamePlay[];
 }
 
-interface Entry {
+export interface Entry {
   id: string;
   kind: "played" | "uploaded" | "restored" | "conflict" | "chosen";
   title: string;
@@ -95,14 +85,14 @@ interface Entry {
   system: string;
 }
 
-interface Timeline {
+export interface Timeline {
   summary?: Summary;
   entries?: Entry[];
   error?: string;
 }
 
 /** What is counted, and how a game's page in Steam shows it. */
-interface Settings {
+export interface Settings {
   play: boolean;
   saves: boolean;
   show?: boolean;
@@ -113,12 +103,18 @@ interface Settings {
   save?: boolean;
   /** The sum of all devices where Steam shows its own hours. */
   steam?: boolean;
+  /** Which messages come over a game. */
+  tellSave?: boolean;
+  tellTrophy?: boolean;
+  quiet?: boolean;
+  hidden?: string[];
+  muted?: string[];
 }
 
 const getTimeline = callable<[], Timeline>("timeline");
 const deleteEntries = callable<[ids: string[]], { error?: string }>("delete_entries");
-const getSettings = callable<[], Settings>("play_settings");
-const saveSettings = callable<[wanted: Settings], { error?: string }>("set_play_settings");
+export const getSettings = callable<[], Settings>("play_settings");
+export const saveSettings = callable<[wanted: Settings], { error?: string }>("set_play_settings");
 
 export function long(ms: number): string {
   const minutes = Math.round(ms / 60000);
@@ -130,14 +126,14 @@ export function long(ms: number): string {
 const clock = (ms: number) => new Date(ms).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
 const midnight = (ms: number) => new Date(ms).setHours(0, 0, 0, 0);
 
-function day(ms: number): string {
+export function day(ms: number): string {
   const back = Math.round((midnight(Date.now()) - midnight(ms)) / 86400000);
   if (back === 0) return "Hôm nay";
   if (back === 1) return "Hôm qua";
   return new Date(ms).toLocaleDateString("vi-VN", { weekday: "long", day: "numeric", month: "numeric", year: "numeric" });
 }
 
-function useTimeline() {
+export function useTimeline() {
   const [timeline, setTimeline] = useState<Timeline>();
   const load = useCallback(async () => {
     setTimeline(await getTimeline().catch((error) => ({ error: String(error) })));
@@ -151,7 +147,7 @@ function useTimeline() {
 }
 
 /** The last two weeks, a bar a day. */
-function Days({ days }: { days: Part[] }) {
+export function Days({ days }: { days: Part[] }) {
   const most = Math.max(...days.map((one) => one.playedMs), 1);
   return (
     <div>
@@ -177,65 +173,6 @@ function Days({ days }: { days: Part[] }) {
   );
 }
 
-function Figure({ label, ms }: { label: string; ms: number }) {
-  return (
-    <div style={{ flex: 1, padding: "8px 4px", borderRadius: "10px", background: "#ffffff0d", textAlign: "center" }}>
-      <div style={{ fontSize: "13px", lineHeight: "18px", fontWeight: 700, color: "#fff" }}>{long(ms)}</div>
-      <div style={{ ...minor, fontSize: "10px" }}>{label}</div>
-    </div>
-  );
-}
-
-/** The plugin page's part. */
-export function PlaySection() {
-  const { timeline, load } = useTimeline();
-  const summary = timeline?.summary;
-  const recent = summary?.games.slice(0, 3) ?? [];
-  return (
-    <PanelSection title="Giờ chơi">
-      {!timeline && <Spinner style={{ height: "1.5em" }} />}
-      {timeline?.error && <div style={minor}>{explain(timeline.error)}</div>}
-      {summary && !summary.games.length && (
-        <div style={minor}>Chưa có gì. App tự ghi khi bạn chơi game ngoài Steam; game Steam thì Steam đã ghi sẵn.</div>
-      )}
-      {summary && summary.games.length > 0 && (
-        <>
-          <PanelSectionRow>
-            <div style={{ display: "flex", gap: "6px" }}>
-              <Figure label="Hôm nay" ms={summary.todayMs} />
-              <Figure label="Tuần này" ms={summary.weekMs} />
-              <Figure label="Tất cả" ms={summary.totalMs} />
-            </div>
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <Days days={summary.days} />
-          </PanelSectionRow>
-          {recent.map((game) => (
-            <div key={game.title} style={{ ...row, padding: "5px 0" }}>
-              <Cover game={{ steamId: game.steam }} />
-              <div style={{ minWidth: 0, flex: 1 }}>
-                <div style={{ ...oneLine, fontSize: "13px", lineHeight: "17px", fontWeight: 600, color: "#fff" }}>
-                  {game.title}
-                </div>
-                <div style={{ ...minor, ...oneLine, color: game.running ? GREEN : minor.color }}>
-                  {long(game.totalMs)}, {game.running ? "đang chơi" : day(game.lastMs).toLowerCase()}
-                </div>
-              </div>
-            </div>
-          ))}
-        </>
-      )}
-      <PanelSectionRow>
-        <ButtonItem layout="below" onClick={() => showModal(<TimelineModal done={load} />)}>
-          <span style={{ ...row, justifyContent: "center", gap: "8px" }}>
-            <FaHistory /> Dòng thời gian
-          </span>
-        </ButtonItem>
-      </PanelSectionRow>
-    </PanelSection>
-  );
-}
-
 const LOOKS: Record<Entry["kind"], { icon: ReactNode; color: string; text: string }> = {
   played: { icon: <FaGamepad />, color: GREEN, text: "" },
   uploaded: { icon: <FaCloudUploadAlt />, color: BLUE, text: "Đã đưa save lên Drive" },
@@ -253,7 +190,7 @@ function describe(entry: Entry): string {
   return `Chơi ${long(entry.playedMs)}, đến ${clock(entry.endedMs)}${stopped}`;
 }
 
-function EntryRow({ entry, done }: { entry: Entry; done: () => void }) {
+export function EntryRow({ entry, done }: { entry: Entry; done: () => void }) {
   const [focused, setFocused] = useState(false);
   const { icon, color } = LOOKS[entry.kind];
   const ask = () =>
@@ -299,8 +236,8 @@ function EntryRow({ entry, done }: { entry: Entry; done: () => void }) {
         <div style={{ ...oneLine, fontSize: "14px", lineHeight: "18px", fontWeight: 600, color: "#fff" }}>
           {entry.title}
         </div>
-        <div style={{ ...minor, ...oneLine }}>
-          {entry.system === "windows" ? <FaWindows /> : <FaLinux />} {entry.device}. {describe(entry)}
+        <div style={minor}>
+          {describe(entry)}, {entry.system === "windows" ? <FaWindows /> : <FaLinux />} {entry.device}
         </div>
         {entry.note && <div style={{ ...minor, color: AMBER }}>{entry.note}</div>}
       </div>
@@ -308,7 +245,7 @@ function EntryRow({ entry, done }: { entry: Entry; done: () => void }) {
   );
 }
 
-const FILTERS: [string, string, (entry: Entry) => boolean][] = [
+export const FILTERS: [string, string, (entry: Entry) => boolean][] = [
   ["all", "Tất cả", () => true],
   ["played", "Phiên chơi", (entry) => entry.kind === "played"],
   ["saves", "Save", (entry) => entry.kind !== "played"],
@@ -316,108 +253,13 @@ const FILTERS: [string, string, (entry: Entry) => boolean][] = [
   ["linux", "Bazzite", (entry) => entry.system === "linux"],
 ];
 
-function TimelineModal({ done, closeModal }: { done: () => void; closeModal?: () => void }) {
-  const { timeline, load } = useTimeline();
-  const [filter, setFilter] = useState("all");
-  const [shown, setShown] = useState(40);
-  const wanted = FILTERS.find(([name]) => name === filter)?.[2] ?? (() => true);
-  const entries = (timeline?.entries ?? []).filter(wanted);
-  const groups: { name: string; entries: Entry[] }[] = [];
-  for (const entry of entries.slice(0, shown)) {
-    const name = day(entry.startedMs);
-    if (groups[groups.length - 1]?.name !== name) groups.push({ name, entries: [] });
-    groups[groups.length - 1].entries.push(entry);
-  }
-  return (
-    <ModalRoot closeModal={closeModal}>
-      <div className={staticClasses.Title}>Dòng thời gian</div>
-      <Focusable style={{ display: "flex", gap: "6px", margin: "10px 0" }}>
-        {FILTERS.map(([name, label]) => (
-          <DialogButton
-            key={name}
-            style={{ minWidth: 0, padding: "8px 4px", fontSize: "13px", background: name === filter ? BLUE : undefined }}
-            onClick={() => setFilter(name)}
-          >
-            {label}
-          </DialogButton>
-        ))}
-      </Focusable>
-      {!timeline && <Spinner style={{ height: "2em" }} />}
-      {timeline?.error && <div style={{ color: AMBER }}>{explain(timeline.error)}</div>}
-      {timeline && !entries.length && <div style={{ margin: "16px 0" }}>Chưa có gì ở đây.</div>}
-      {groups.map((group) => (
-        <div key={group.name}>
-          <div style={{ fontWeight: 700, margin: "14px 0 4px" }}>{group.name}</div>
-          <Focusable>
-            {group.entries.map((entry) => (
-              <EntryRow
-                key={entry.id}
-                entry={entry}
-                done={() => {
-                  load();
-                  done();
-                }}
-              />
-            ))}
-          </Focusable>
-        </div>
-      ))}
-      <Focusable style={{ display: "flex", gap: "8px", marginTop: "16px" }}>
-        {entries.length > shown && <DialogButton onClick={() => setShown(shown + 60)}>Xem thêm</DialogButton>}
-        <DialogButton onClick={closeModal}>Đóng</DialogButton>
-      </Focusable>
-    </ModalRoot>
-  );
-}
-
 // ---- on a game's page in Steam
 
 const shows = (settings: Settings | undefined, name: "show" | "today" | "last" | "save") =>
   settings?.[name] ?? true;
 
 /** Changes reach the badge without a restart. */
-const watchers = new Set<(settings: Settings) => void>();
-
-export function PlaySettings() {
-  const [settings, setSettings] = useState<Settings>();
-  useEffect(() => {
-    getSettings().then(setSettings, () => undefined);
-  }, []);
-  if (!settings) return null;
-  const change = async (next: Settings) => {
-    setSettings(next);
-    const answer = await saveSettings(next).catch((error) => ({ error: String(error) }));
-    if (answer?.error) say("Giờ chơi", explain(answer.error));
-    watchers.forEach((tell) => tell(next));
-  };
-  const toggle = (name: keyof Settings, label: string, description?: string, first = true) => (
-    <PanelSectionRow>
-      <ToggleField
-        label={label}
-        description={description}
-        checked={settings[name] ?? first}
-        onChange={(on) => change({ ...settings, [name]: on })}
-      />
-    </PanelSectionRow>
-  );
-  return (
-    <PanelSection title="Cài đặt giờ chơi">
-      {toggle("play", "Ghi giờ chơi", "Game ngoài Steam, trên máy này")}
-      {toggle("saves", "Ghi hoạt động save")}
-      {toggle("steam", "Tổng giờ ở chỗ giờ chơi của Steam", "Cộng mọi máy, chỉ cho game thêm bằng tay")}
-      {toggle("show", "Thẻ giờ chơi trên trang game", "Trong thư viện Steam")}
-      {shows(settings, "show") && (
-        <>
-          {toggle("compact", "Kiểu gọn", "Chỉ một dòng tổng giờ", false)}
-          {!settings.compact && toggle("today", "Hôm nay và tuần này")}
-          {!settings.compact && toggle("last", "Lần chơi gần nhất")}
-          {!settings.compact && toggle("save", "Trạng thái save")}
-          {toggle("right", "Đặt bên phải", undefined, false)}
-        </>
-      )}
-    </PanelSection>
-  );
-}
+export const watchers = new Set<(settings: Settings) => void>();
 
 const plain = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 

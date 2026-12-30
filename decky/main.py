@@ -5,6 +5,8 @@ uses too. This file only starts it, as the user, never as root.
 """
 
 import asyncio
+import base64
+import glob
 import hashlib
 import json
 import os
@@ -15,6 +17,7 @@ import ssl
 import stat
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import decky
@@ -27,6 +30,12 @@ COMMAND_SECONDS = 900
 SYNC_SECONDS = 6 * 60 * 60
 BUSY_RETRIES = 20
 UPDATE_TRIES = 8
+MAX_COVER = 6 * 1024 * 1024
+
+
+def plain(name):
+    """A title without what people write differently."""
+    return "".join(letter for letter in name.lower() if letter.isalnum())
 
 
 class Plugin:
@@ -199,6 +208,96 @@ class Plugin:
     async def steam_times(self, times: list):
         """What Steam counted for the games added to it by hand."""
         return await self._run("timeline", "steam", json.dumps(times), seconds=60)
+
+    async def cover(self, number: int, kind: str):
+        """The user's own picture of a game added by hand, from Steam's
+        folder, as a data address; "" when there is none."""
+        ending = {"tall": "p", "wide": "_hero", "small": ""}.get(kind)
+        if ending is None:
+            return ""
+        root = os.path.join(decky.DECKY_USER_HOME, ".local/share/Steam/userdata")
+        return await asyncio.to_thread(self._cover, root, f"{int(number)}{ending}")
+
+    @staticmethod
+    def _cover(root, name):
+        kinds = {"png": "png", "jpg": "jpeg", "jpeg": "jpeg", "webp": "webp"}
+        for ending, kind in kinds.items():
+            for path in glob.glob(os.path.join(root, "*", "config", "grid", f"{name}.{ending}")):
+                if os.path.getsize(path) <= MAX_COVER:
+                    with open(path, "rb") as file:
+                        return f"data:image/{kind};base64,{base64.b64encode(file.read()).decode()}"
+        return ""
+
+    async def steam_numbers(self, titles: list):
+        """The numbers in Steam's store of these titles, 0 when there is none:
+        for the pictures of games added by hand. Asked once per title."""
+        path = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "steam-numbers.json")
+        known = {}
+        try:
+            with open(path, encoding="utf-8") as file:
+                known = json.load(file)
+        except (OSError, json.JSONDecodeError):
+            pass
+        wanted = [title for title in titles if title and title not in known]
+        if wanted:
+            known.update(await asyncio.to_thread(self._numbers, wanted))
+            os.makedirs(decky.DECKY_PLUGIN_RUNTIME_DIR, exist_ok=True)
+            with open(path + ".new", "w", encoding="utf-8") as file:
+                json.dump(known, file)
+            os.replace(path + ".new", path)
+        return {title: known.get(title, 0) for title in titles}
+
+    def _numbers(self, titles):
+        left = {plain(title): title for title in titles if plain(title)}
+        found = {}
+        # the list of save places knows most games by name
+        name, inside = "", False
+        with open(os.path.join(self.bin, "manifest.yaml"), encoding="utf-8") as file:
+            for line in file:
+                if line[0] not in " \n#":
+                    name, inside = plain(line.strip().rstrip(":")), False
+                elif name in left and line.startswith("  steam:"):
+                    inside = True
+                elif inside and line.startswith("    id: "):
+                    found[left.pop(name)] = int(line[8:])
+                    inside = False
+        for key, title in left.items():
+            try:
+                found[title] = self._search_store(key, title)
+            except (OSError, ValueError) as error:
+                # asked again another time
+                decky.logger.info("no answer from Steam's store: %s", error)
+        return found
+
+    @staticmethod
+    def _search_store(key, title):
+        query = urllib.parse.urlencode({"term": title, "l": "english", "cc": "US"})
+        address = f"https://store.steampowered.com/api/storesearch/?{query}"
+        with urllib.request.urlopen(address, timeout=10, context=Plugin._certificates()) as answer:
+            items = json.load(answer).get("items", [])
+        same = [item for item in items if plain(item["name"]) == key]
+        # "Control" is there as "Control Ultimate Edition"; a short name could
+        # be anything
+        near = [item for item in items if len(key) >= 6 and plain(item["name"]).startswith(key)]
+        return int((same or near or [{"id": 0}])[0]["id"])
+
+    # ---- messages
+
+    def _notices_file(self):
+        return os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "notices.json")
+
+    async def notices(self):
+        try:
+            with open(self._notices_file(), encoding="utf-8") as file:
+                return json.load(file)
+        except (OSError, json.JSONDecodeError):
+            return []
+
+    async def save_notices(self, list_: list):
+        os.makedirs(decky.DECKY_PLUGIN_RUNTIME_DIR, exist_ok=True)
+        with open(self._notices_file() + ".new", "w", encoding="utf-8") as file:
+            json.dump(list_[:100], file)
+        os.replace(self._notices_file() + ".new", self._notices_file())
 
     # ---- achievements
 
