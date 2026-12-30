@@ -14,8 +14,7 @@ use hub_sync::model::{read_json, write_json};
 use hub_sync::session::{Session, default_folder};
 use hydra_db::{Db, keys};
 use hydra_launch::watcher::{self, Lifecycle};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::app::{tr, tr_with};
 use crate::components::toast;
@@ -43,11 +42,6 @@ pub struct View {
     pub work: Option<Work>,
     pub outcome: Option<Arc<Outcome>>,
     pub error: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Settings {
-    auto: bool,
 }
 
 struct Shared {
@@ -125,10 +119,11 @@ pub fn start(db: Arc<Db>) {
         Ok(session) => session,
         Err(error) => return log::error!("[Save sync] {error}"),
     };
-    let auto = read_json::<Settings>(&folder.join("settings.json"))
+    let auto = read_json::<Value>(&folder.join("settings.json"))
         .ok()
         .flatten()
-        .is_none_or(|s| s.auto);
+        .and_then(|s| s.get("auto")?.as_bool())
+        .unwrap_or(true);
     let first = View {
         connected: session.is_connected(),
         auto,
@@ -438,7 +433,10 @@ pub fn set_auto(auto: bool) {
     let Some(shared) = SHARED.get() else {
         return;
     };
-    if let Err(error) = write_json(&shared.folder.join("settings.json"), &Settings { auto }) {
+    if let Err(error) = write_json(
+        &shared.folder.join("settings.json"),
+        &json!({ "auto": auto }),
+    ) {
         log::error!("[Save sync] settings: {error}");
     }
     change(shared, |v| v.auto = auto);
