@@ -1,6 +1,6 @@
-import { ConfirmModal, Focusable, Navigation, ToggleField, showModal } from "@decky/ui";
+import { ConfirmModal, Focusable, Navigation, SliderField, ToggleField, showModal } from "@decky/ui";
 import { callable } from "@decky/api";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { FaCheck, FaExclamation, FaGoogleDrive } from "react-icons/fa";
 import {
@@ -20,6 +20,7 @@ import {
 } from "react-icons/lu";
 
 import { CleanModal } from "./clean";
+import { COLORS as LOOKS, lookOf } from "./theme";
 import { removeGame } from "./remove";
 import { plain } from "./steamtime";
 import {
@@ -48,6 +49,8 @@ import {
   Empty,
   GREEN,
   Head,
+  ACCENT,
+  CARD,
   LINE,
   List,
   ListRow,
@@ -317,8 +320,8 @@ function Person({ go }: { go: Go }) {
               fontWeight: 700,
               padding: "0 7px",
               borderRadius: "9px",
-              background: "#3b1d6e",
-              border: `1px solid ${VIOLET}`,
+              background: "var(--gh-soft)",
+              border: `1px solid ${ACCENT}`,
             }}
           >
             LV.{at}
@@ -850,7 +853,7 @@ export function TimelinePage({ of }: { of?: string }) {
         return (
           <div key={group.name} style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
             <Head right={played ? long(played) : undefined}>{group.name}</Head>
-            <Focusable style={{ background: "#171a21", border: `1px solid ${LINE}`, borderRadius: "14px", padding: "4px" }}>
+            <Focusable style={{ background: CARD, border: `1px solid ${LINE}`, borderRadius: "14px", padding: "4px" }}>
               {group.entries.map((entry) => (
                 <EntryRow key={entry.id} entry={entry} done={loadPlay} />
               ))}
@@ -981,7 +984,7 @@ export function Trophies({ go }: { go: Go }) {
     <>
       <Card>
         <div style={{ ...line, marginBottom: "8px" }}>
-          <Text size={22} bold color="#d8b4fe">
+          <Text size={22} bold color="var(--gh-accent2)">
             LV.{at}
           </Text>
           <div style={grow}>
@@ -1042,7 +1045,7 @@ export function Trophies({ go }: { go: Go }) {
               </Text>
               {game.complete && (
                 <div style={{ marginTop: "5px" }}>
-                  <Meter part={part(game)} color={part(game) === 1 ? AMBER : VIOLET} />
+                  <Meter part={part(game)} color={part(game) === 1 ? AMBER : ACCENT} />
                 </div>
               )}
             </div>
@@ -1212,7 +1215,7 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
         onChange={setFast}
       />
       {list.length > 0 && (
-        <Focusable style={{ background: "#171a21", border: `1px solid ${LINE}`, borderRadius: "14px", padding: "4px" }}>
+        <Focusable style={{ background: CARD, border: `1px solid ${LINE}`, borderRadius: "14px", padding: "4px" }}>
           {list.map((trophy) => (
             <TrophyLine
               key={trophy.name}
@@ -1343,6 +1346,49 @@ export function Notices({ go, unread }: { go: Go; unread: Set<number> }) {
   );
 }
 
+/** Colors, picture and blur. Seen at once, saved when the slider rests. */
+function LookSettings() {
+  const [look, setLook] = useState(lookOf(state.settings.look));
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const tune = (part: Partial<typeof look>) => {
+    const next = { ...look, ...part };
+    setLook(next);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => change({ ...state.settings, look: next }), 350);
+  };
+  return (
+    <>
+      <Head>Giao diện</Head>
+      <Tabs value={look.color} options={LOOKS} change={(color) => tune({ color })} />
+      <Text size={11} color={SUB} wrap>
+        Màu Steam lấy theo nút của Steam trên máy, kể cả khi bạn dùng theme CSS Loader.
+      </Text>
+      <ToggleField
+        label="Ảnh nền theo game"
+        description="Ảnh game đang chơi nằm mờ phía sau"
+        checked={look.picture}
+        onChange={(picture) => tune({ picture })}
+      />
+      {look.picture && (
+        <>
+          <SliderField label="Độ mờ (blur)" value={look.blur} min={0} max={30} step={2} showValue onChange={(blur) => tune({ blur })} />
+          <SliderField
+            label="Độ trong của thẻ"
+            value={look.clear}
+            min={0}
+            max={80}
+            step={5}
+            showValue
+            valueSuffix="%"
+            onChange={(clear) => tune({ clear })}
+          />
+        </>
+      )}
+      <ToggleField label="Hiệu ứng chuyển động" checked={look.motion} onChange={(motion) => tune({ motion })} />
+    </>
+  );
+}
+
 export function SettingsPage({ updates }: { updates: Updating }) {
   const { about, settings } = state;
   const { update } = updates;
@@ -1369,6 +1415,7 @@ export function SettingsPage({ updates }: { updates: Updating }) {
         : "Đang dùng bản mới nhất";
   return (
     <>
+      <LookSettings />
       <Head>Đồng bộ</Head>
       {about?.connected ? (
         <ToggleField

@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { FaArrowLeft, FaCloudUploadAlt } from "react-icons/fa";
 
 import { notify, setNotices, startData, state, useData, useWatch } from "./data";
-import { KIT_CSS, Press, Text, grow, line } from "./kit";
+import { Press, Text, grow, line } from "./kit";
 import {
   Clean,
   GamePage,
@@ -22,11 +22,12 @@ import {
 } from "./pages";
 import type { Page } from "./pages";
 import { patchGamePage } from "./play";
-import { CSS, describePlaying } from "./shared";
+import { describePlaying } from "./shared";
 import type { Finding, Playing, Synced } from "./shared";
 import { startSteamTime } from "./steamtime";
 import { startInstalls } from "./install";
 import { Store } from "./store";
+import { Behind } from "./theme";
 import { useUpdate } from "./update";
 import { Viet, startViet } from "./viet";
 
@@ -95,8 +96,8 @@ function Content() {
   };
   const inside = page.name !== "home";
   return (
-    <>
-      <style>{CSS + KIT_CSS}</style>
+    <div style={{ position: "relative" }}>
+      <Behind game={game} />
       <div ref={top} />
       <Focusable key={at} className="gh" {...(inside ? { onCancelButton: back } : {})}>
         {inside && (
@@ -111,7 +112,7 @@ function Content() {
         )}
         {body()}
       </Focusable>
-    </>
+    </div>
   );
 }
 

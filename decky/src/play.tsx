@@ -92,7 +92,18 @@ export interface Timeline {
 }
 
 /** What is counted, and how a game's page in Steam shows it. */
+/** How Game Hub looks: see theme.tsx. */
+export interface Look {
+  color?: "steam" | "violet" | "red" | "green";
+  /** The game's picture behind the page. */
+  picture?: boolean;
+  blur?: number;
+  clear?: number;
+  motion?: boolean;
+}
+
 export interface Settings {
+  look?: Look;
   play: boolean;
   saves: boolean;
   show?: boolean;

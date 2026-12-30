@@ -8,19 +8,26 @@ import { plain, shortcuts } from "./steamtime";
 
 /** The look of every page: near black, soft cards, one glow behind the game
  * that matters. Flat colors and no blur: this runs beside a game. */
-export const CARD = "#171a21";
-export const LINE = "#2b303b";
+export const CARD = "var(--gh-card)";
+export const LINE = "var(--gh-line)";
 export const SUB = "#9aa1ae";
+/** The color the user chose; see theme.tsx. */
+export const ACCENT = "var(--gh-accent)";
+/** For what is rare. */
 export const VIOLET = "#a855f7";
 
 export const KIT_CSS = `
-.gh { color: #f3f5f8; padding: 0 12px 20px; display: flex; flex-direction: column; gap: 12px; }
-.gh-press { cursor: pointer; border: 1px solid ${LINE}; background: ${CARD}; border-radius: 12px; }
-.gh-press.gh-on, .gh-press.gpfocus { background: #2a2f3b; border-color: #fff; }
-.gh-row.gh-on, .gh-row.gpfocus { background: #2a2f3b; box-shadow: inset 0 0 0 1px #fff; }
-.gh-main { background: #6d28d9; border-color: #6d28d9; }
-.gh-main.gh-on, .gh-main.gpfocus { background: #7c3aed; border-color: #fff; }
-.gh-glow { box-shadow: -10px 0 26px -8px #ef444480, 10px 0 26px -8px #7c3aed99; }
+.gh { position: relative; color: #f3f5f8; padding: 0 12px 20px; display: flex; flex-direction: column; gap: 12px; }
+.gh-press { cursor: pointer; border: 1px solid ${LINE}; background: ${CARD}; border-radius: var(--gh-radius);
+  transition: background-color var(--gh-time), border-color var(--gh-time), transform var(--gh-time); }
+.gh-button { background: var(--gh-button); color: var(--gh-button-text); }
+.gh-press.gh-on, .gh-press.gpfocus { background: #3d4757; border-color: #fff; transform: scale(var(--gh-grow)); }
+.gh-button.gh-on, .gh-button.gpfocus { background: #fff; color: #0e141b; border-color: #fff; }
+.gh-row { transition: background-color var(--gh-time); }
+.gh-row.gh-on, .gh-row.gpfocus { background: #3d4757; box-shadow: inset 0 0 0 1px #fff; }
+.gh-main { background: var(--gh-main); border-color: var(--gh-main); color: #fff; }
+.gh-main.gh-on, .gh-main.gpfocus { background: var(--gh-main-on); border-color: #fff; color: #fff; }
+.gh-glow { box-shadow: 0 0 24px -8px var(--gh-accent); }
 `;
 
 export function Press(props: {
@@ -67,7 +74,7 @@ export function Text(props: { size?: number; bold?: boolean; color?: string; wra
 
 export function Card({ children, style }: { children?: ReactNode; style?: CSSProperties }) {
   return (
-    <div style={{ background: CARD, border: `1px solid ${LINE}`, borderRadius: "14px", padding: "11px", ...style }}>
+    <div style={{ background: CARD, border: `1px solid ${LINE}`, borderRadius: "calc(var(--gh-radius) + 2px)", padding: "11px", ...style }}>
       {children}
     </div>
   );
@@ -87,7 +94,7 @@ export function Button(props: {
     <Press
       open={props.open}
       disabled={props.disabled}
-      className={props.main ? "gh-press gh-main" : "gh-press"}
+      className={props.main ? "gh-press gh-main" : "gh-press gh-button"}
       style={{
         ...line,
         justifyContent: "center",
@@ -120,7 +127,7 @@ export function Tabs<T extends string>(props: { value: T; options: [T, string][]
             fontSize: "12px",
             fontWeight: 600,
             ...oneLine,
-            ...(value === props.value ? { background: "#3b1d6e", borderColor: VIOLET } : { color: SUB }),
+            ...(value === props.value ? { background: "var(--gh-soft)", borderColor: ACCENT } : { color: SUB }),
           }}
         >
           {label}
@@ -133,7 +140,7 @@ export function Tabs<T extends string>(props: { value: T; options: [T, string][]
 /** Rows that belong together, with a line between them. */
 export function List({ children }: { children?: ReactNode }) {
   return (
-    <Focusable style={{ background: CARD, border: `1px solid ${LINE}`, borderRadius: "14px", overflow: "hidden" }}>
+    <Focusable style={{ background: CARD, border: `1px solid ${LINE}`, borderRadius: "calc(var(--gh-radius) + 2px)", overflow: "hidden" }}>
       {children}
     </Focusable>
   );
@@ -219,7 +226,7 @@ export function Badge({ children, color }: { children: ReactNode; color: string 
   );
 }
 
-export function Meter({ part, color = VIOLET }: { part: number; color?: string }) {
+export function Meter({ part, color = ACCENT }: { part: number; color?: string }) {
   return (
     <div style={{ height: "6px", borderRadius: "3px", background: "#ffffff1c", overflow: "hidden" }}>
       <div
@@ -227,7 +234,7 @@ export function Meter({ part, color = VIOLET }: { part: number; color?: string }
           width: `${Math.max(part > 0 ? 3 : 0, Math.min(1, part) * 100)}%`,
           height: "100%",
           borderRadius: "3px",
-          background: color === VIOLET ? "linear-gradient(90deg,#6d4bf0,#c65bf2)" : color,
+          background: color === ACCENT ? "linear-gradient(90deg,var(--gh-accent),var(--gh-accent2))" : color,
         }}
       />
     </div>
@@ -401,8 +408,8 @@ export function Graph({ list, height = 54 }: { list: number[]; height?: number }
   const points = list.map((value, at) => `${(at * step).toFixed(2)},${(height - (value / top) * height).toFixed(2)}`);
   return (
     <svg width="100%" height={height} viewBox={`0 0 100 ${height}`} preserveAspectRatio="none" style={{ display: "block" }}>
-      <polygon points={`0,${height} ${points.join(" ")} 100,${height}`} fill="#7c3aed44" />
-      <polyline points={points.join(" ")} fill="none" stroke="#b07cff" strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
+      <polygon points={`0,${height} ${points.join(" ")} 100,${height}`} fill={ACCENT} fillOpacity="0.25" />
+      <polyline points={points.join(" ")} fill="none" stroke="var(--gh-accent2)" strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
     </svg>
   );
 }

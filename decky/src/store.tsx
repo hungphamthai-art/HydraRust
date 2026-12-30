@@ -6,7 +6,8 @@ import { LuDownload, LuPause, LuPlay, LuPlus, LuRefreshCw, LuSearch, LuTrash2, L
 import { addGame, ask, chooseFile, finish, install, jobOf } from "./install";
 import type { StoreGame } from "./install";
 import { Folders } from "./folders";
-import { Art, Banner, Button, Card, Empty, Facts, GREEN, Graph, Head, List, ListRow, Meter, Press, SUB, Tabs, Text, VIOLET, line, shortcutOf } from "./kit";
+import { ACCENT, Art, Banner, Button, Card, Empty, Facts, GREEN, Graph, Head, List, ListRow, Meter, Press, SUB, Tabs, Text, line, shortcutOf } from "./kit";
+import { Styles } from "./theme";
 import { AMBER, explain, say, size } from "./shared";
 
 /**
@@ -119,6 +120,7 @@ function Typing(props: { title: string; label: string; secret?: boolean; done: (
   };
   return (
     <ModalRoot closeModal={props.closeModal}>
+      <Styles />
       <div className={staticClasses.Title}>{props.title}</div>
       <TextField
         label={props.label}
@@ -211,6 +213,7 @@ function Find({ open }: { open: (game: Found) => void }) {
 function Ways(props: { game: Found; option: Option; start: (way: Way) => void; closeModal?: () => void }) {
   return (
     <ModalRoot closeModal={props.closeModal}>
+      <Styles />
       <div className={staticClasses.Title}>Tải bằng gì?</div>
       <div style={{ fontSize: "13px", margin: "4px 0 10px" }}>{props.option.title}</div>
       <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
@@ -346,7 +349,7 @@ function Steps({ one }: { one: Loading }) {
     <div style={{ display: "flex", gap: "5px" }}>
       {["Tải", "Giải nén", "Cài", "Vào Steam"].map((name, index) => (
         <div key={name} style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ height: "4px", borderRadius: "2px", background: index < at ? GREEN : index === at ? VIOLET : "#ffffff1c" }} />
+          <div style={{ height: "4px", borderRadius: "2px", background: index < at ? GREEN : index === at ? ACCENT : "#ffffff1c" }} />
           <Text size={10} color={index === at ? "#fff" : index < at ? GREEN : SUB}>
             {name}
           </Text>
