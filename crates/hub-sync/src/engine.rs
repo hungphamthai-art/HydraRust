@@ -447,7 +447,14 @@ impl<'a> Engine<'a> {
             {
                 (Status::CloudNewer, None)
             }
-            Some(base) if base.id == head.id => (Status::LocalNewer, None),
+            // also when the other device chose the save this one went on from
+            Some(base)
+                if base.id == head.id
+                    || (same_files(&head.files, &base.files)
+                        && history.descends(&head.id, &base.id)) =>
+            {
+                (Status::LocalNewer, None)
+            }
             // no base: never synced here, and the two differ
             _ => (Status::Conflict, None),
         }

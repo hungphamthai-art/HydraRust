@@ -1041,6 +1041,7 @@ pub fn route(route: crate::nav::RouteName) -> &'static str {
         RouteName::Catalogue => "catalogue",
         RouteName::Library => "library",
         RouteName::Downloads => "downloads",
+        RouteName::Saves => OTHER,
         RouteName::Game => "game",
         RouteName::Recompilation => "recompilation",
         RouteName::Settings => "settings.general",

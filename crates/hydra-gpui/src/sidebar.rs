@@ -1332,6 +1332,15 @@ impl Sidebar {
                 flash,
                 cx,
             ))
+            .child(entry(
+                "saves",
+                glyph_el("cloud", RouteName::Saves),
+                tr("hub_saves.title"),
+                "/saves",
+                RouteName::Saves,
+                0.0,
+                cx,
+            ))
             .when(self.leaderboards, |d| {
                 d.child(
                     entry(

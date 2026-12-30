@@ -7,6 +7,7 @@ use std::time::Duration;
 use hub_discovery::machine::{LibraryGame, Machine};
 use hub_discovery::manifest::Manifest;
 use hub_discovery::process;
+use hub_discovery::scan::game_uuid;
 
 use crate::engine::{Engine, Outcome};
 use crate::model::{Result, read_json, write_json};
@@ -152,6 +153,18 @@ impl Session {
             machine.add_library(&games, manifest);
         }
         Ok(machine)
+    }
+
+    /// The sync's id of a library game.
+    pub fn game_id(&mut self, shop: &str, object_id: &str, title: &str) -> Result<String> {
+        self.machine()?;
+        let manifest = self.manifest.as_ref().ok_or("no game list")?;
+        let steam = object_id.parse().ok().filter(|_| shop == "steam");
+        steam
+            .and_then(|id| manifest.by_steam(id))
+            .or_else(|| manifest.by_name(title))
+            .map(|at| game_uuid(&manifest.games[at]))
+            .ok_or_else(|| "unknown game".into())
     }
 
     pub fn with_engine<T>(&mut self, work: impl FnOnce(&mut Engine) -> Result<T>) -> Result<T> {

@@ -23,6 +23,8 @@ gpui_elements.workspace = true
 hydra-db = { path = "../hydra-db" }
 # custom themes (hydrathemes.shop): the CSS engine and the themes sublevel
 hydra-theme = { path = "../hydra-theme" }
+hub-discovery = { path = "../hub-discovery" }
+hub-sync = { path = "../hub-sync" }
 hydra-core = { path = "../hydra-core" }
 # usage and error events
 hydra-analytics = { path = "../hydra-analytics" }

@@ -306,6 +306,13 @@ DESKTOP
 ICON="$REPO/crates/hydra-gpui/resources/hydra.png"
 results=()
 
+# What the save sync uses, beside the executable
+bash "$HERE/fetch-sync-tools.sh" "$WORK/sync-tools"
+install -m 755 "$WORK/sync-tools/rclone" "$PAYLOAD/rclone"
+install -m 644 "$WORK/sync-tools/manifest.yaml" "$PAYLOAD/manifest.yaml"
+mkdir -p "$PAYLOAD/licenses"
+install -m 644 "$REPO/decky/RCLONE-LICENSE" "$PAYLOAD/licenses/rclone-LICENSE.txt"
+
 # ---- AppImage --------------------------------------------------------------
 if want appimage; then
   APPDIR="$WORK/AppDir"

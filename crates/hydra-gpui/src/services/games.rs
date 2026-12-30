@@ -336,6 +336,10 @@ pub fn play_member(
                 launched
             };
             if std::path::Path::new(&executable).exists() {
+                // Game Hub's own save sync: the newest save comes down first
+                if !super::hub_sync::before_launch(&shop, &object_id) {
+                    return None;
+                }
                 let mut outcome = None;
                 super::cloud_saves::gate_launch(&shop, &object_id, &executable, || {
                     // common redistributables (Windows; the launch goes on either way)

@@ -61,6 +61,7 @@ pub struct Shell {
     pending_catalogue_title: Option<String>,
     /// The speed history lives in the download slice for the session.
     downloads: Option<Entity<crate::pages::downloads::DownloadsPage>>,
+    saves: Option<Entity<crate::pages::saves::SavesPage>>,
     settings: Option<Entity<crate::pages::settings::SettingsPage>>,
     notifications: Option<Entity<crate::pages::notifications::NotificationsPage>>,
     shop: Option<Entity<crate::pages::shop::ShopPage>>,
@@ -553,6 +554,7 @@ impl Shell {
             catalogue: None,
             pending_catalogue_title: None,
             downloads: None,
+            saves: None,
             settings: None,
             notifications: None,
             shop: None,
@@ -854,6 +856,25 @@ impl Shell {
             )
             .detach();
             self.downloads = Some(page);
+        }
+        if route == RouteName::Saves {
+            let page = match &self.saves {
+                Some(page) => page.clone(),
+                None => {
+                    let page = cx.new(crate::pages::saves::SavesPage::new);
+                    cx.subscribe_in(
+                        &page,
+                        window,
+                        |this: &mut Shell, _, ev: &NavEvent, window, cx| {
+                            this.on_nav(ev.clone(), window, cx)
+                        },
+                    )
+                    .detach();
+                    self.saves = Some(page.clone());
+                    page
+                }
+            };
+            page.update(cx, |p, _| p.on_enter());
         }
         if route != RouteName::Downloads
             && let Some(page) = &self.downloads
@@ -1337,6 +1358,9 @@ impl Render for Shell {
             (RouteName::Library, _) => self.page.clone().into_any_element(),
             (RouteName::Downloads, _) if self.downloads.is_some() => {
                 self.downloads.clone().unwrap().into_any_element()
+            }
+            (RouteName::Saves, _) if self.saves.is_some() => {
+                self.saves.clone().unwrap().into_any_element()
             }
             (RouteName::Catalogue, _) if self.catalogue.is_some() => {
                 self.catalogue.clone().unwrap().into_any_element()

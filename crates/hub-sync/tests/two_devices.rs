@@ -241,6 +241,26 @@ fn both_changed_nothing_is_lost() {
 }
 
 #[test]
+fn the_chosen_device_plays_on_without_a_conflict() {
+    let w = world();
+    w.pc.write("ER0000.sl2", "start");
+    w.pc.sync(&w.store);
+    w.deck.sync(&w.store);
+    w.pc.write("ER0000.sl2", "pc");
+    w.pc.sync(&w.store);
+    w.deck.write("ER0000.sl2", "deck");
+    let conflict = w.deck.sync(&w.store);
+    let theirs = elden(&conflict).versions.iter().find(|v| v.newest).unwrap();
+    w.deck.choose(&w.store, elden(&conflict), Some(&theirs.id));
+
+    // the PC never saw the choice, which was its own save
+    w.pc.write("ER0000.sl2", "pc, later");
+    assert_eq!(w.pc.sync(&w.store).uploaded, ["ELDEN RING"]);
+    assert_eq!(w.deck.sync(&w.store).restored, ["ELDEN RING"]);
+    assert_eq!(w.deck.read("ER0000.sl2").as_deref(), Some("pc, later"));
+}
+
+#[test]
 fn uploads_that_cross_are_a_conflict() {
     let w = world();
     // both upload a first version without seeing the other's

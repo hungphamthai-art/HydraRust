@@ -1,0 +1,925 @@
+//! pages/saves: every game's save on this computer, what Google Drive has of
+//! it, and the choices only the user can make.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use ::hub_sync::engine::{GameStatus, Missing, Outcome, Status, VersionInfo};
+use ::hub_sync::session::Session;
+use gpui::{
+    AnyElement, App, Context, EventEmitter, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, RenderImage, Rgba, SharedString, StatefulInteractiveElement, Styled,
+    WeakEntity, Window, div, img, prelude::*, px, relative, svg,
+};
+use serde_json::Value;
+
+use crate::app::{self, tr, tr_with};
+use crate::assets::icon;
+use crate::components::modal::{self, Confirm, ModalAnim, ModalSpec, modal_frame};
+use crate::components::segmented::segmented;
+use crate::components::switch::switch;
+use crate::components::{ButtonTheme, ScrollArea, button};
+use crate::nav::NavEvent;
+use crate::services::file_dialog::FileDialog;
+use crate::services::hub_sync::{self, View, Work};
+use crate::theme::{self, hex, white};
+use crate::ui_thread;
+
+const GUIDE: &str = "https://rclone.org/drive/#making-your-own-client-id";
+const CONSOLE: &str = "https://console.cloud.google.com/auth/clients";
+const ICON: f32 = 44.0;
+/// Versions listed in a game's window.
+const VERSIONS: usize = 30;
+
+thread_local! {
+    static PAGE: RefCell<Option<WeakEntity<SavesPage>>> = const { RefCell::new(None) };
+}
+
+/// The sync has something new to show.
+pub fn changed(cx: &mut App) {
+    if let Some(page) = PAGE.with(|p| p.borrow().clone()) {
+        let _ = page.update(cx, |_, cx| cx.notify());
+    }
+}
+
+struct Details {
+    game: String,
+    system: String,
+    anim: ModalAnim,
+}
+
+pub struct SavesPage {
+    scroll: ScrollArea,
+    filter: SharedString,
+    icons: HashMap<String, Option<Arc<RenderImage>>>,
+    details: Option<Details>,
+}
+
+impl EventEmitter<NavEvent> for SavesPage {}
+
+fn t(key: &str) -> SharedString {
+    tr(&format!("hub_saves.{key}"))
+}
+
+fn ago(ms: u64) -> SharedString {
+    if ms == 0 {
+        return t("never");
+    }
+    let minutes = (app::now_ms() as u64).saturating_sub(ms) / 60_000;
+    let (key, count) = match minutes {
+        0 => return t("just_now"),
+        1..60 => ("minutes_ago", minutes),
+        60..1_440 => ("hours_ago", minutes / 60),
+        _ => ("days_ago", minutes / 1_440),
+    };
+    tr_with(
+        &format!("hub_saves.{key}"),
+        &[("count", count.to_string().into())],
+    )
+}
+
+fn status_text(status: Status) -> (SharedString, Rgba) {
+    let (key, color) = match status {
+        Status::Synced => ("synced", theme::SUCCESS),
+        Status::LocalNewer => ("local_newer", theme::BRAND_TEAL),
+        Status::CloudNewer => ("cloud_newer", theme::BRAND_TEAL),
+        Status::Conflict => ("conflict", theme::ERROR),
+        Status::LocalMissing => ("local_missing", theme::WARNING),
+        Status::NotInstalled => ("not_installed", theme::SUBTLE),
+        Status::NeedsConfirmation => ("needs_confirmation", theme::WARNING),
+        Status::Ignored => ("ignored", theme::SUBTLE),
+        Status::Busy => ("busy", theme::SUBTLE),
+        Status::Blocked => ("blocked", theme::WARNING),
+    };
+    (t(&format!("status_{key}")), hex(color))
+}
+
+fn needs_user(status: Status) -> bool {
+    matches!(
+        status,
+        Status::Conflict | Status::NeedsConfirmation | Status::LocalMissing | Status::Blocked
+    )
+}
+
+fn order(status: Status) -> u8 {
+    match status {
+        Status::Conflict => 0,
+        Status::NeedsConfirmation => 1,
+        Status::Blocked | Status::LocalMissing => 2,
+        Status::Busy | Status::CloudNewer | Status::LocalNewer => 3,
+        Status::Synced => 4,
+        Status::NotInstalled => 5,
+        Status::Ignored => 6,
+    }
+}
+
+/// The library's own icon, else Steam's small capsule.
+fn icon_url(title: &str, steam: Option<u64>) -> Option<String> {
+    let library = app::library();
+    let own = library.iter().flat_map(|g| &g.members).find_map(|m| {
+        let text = |key: &str| m.0.get(key).and_then(Value::as_str).unwrap_or_default();
+        let same = match steam {
+            Some(id) => text("shop") == "steam" && text("objectId") == id.to_string(),
+            None => text("title") == title,
+        };
+        (same && !text("iconUrl").is_empty()).then(|| text("iconUrl").to_string())
+    });
+    own.or_else(|| {
+        steam.map(|id| {
+            format!("https://shared.steamstatic.com/store_item_assets/steam/apps/{id}/library_600x900.jpg")
+        })
+    })
+}
+
+fn small(text: impl Into<SharedString>) -> gpui::Div {
+    div()
+        .text_size(px(theme::SMALL_SIZE))
+        .text_color(hex(theme::SUBTLE))
+        .child(text.into())
+}
+
+fn card() -> gpui::Div {
+    div()
+        .p(px(16.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(theme::border())
+        .bg(hex(theme::DARK_BACKGROUND))
+}
+
+/// Picks a folder, then uses it as the game's save folder.
+fn pick_folder(game: String) {
+    ui_thread::spawn(
+        "save-folder",
+        || {
+            FileDialog::new()
+                .set_title(app::tr_string("hub_saves.choose_folder"))
+                .pick_folder()
+        },
+        move |folder, _| {
+            if folder.is_some() {
+                hub_sync::set_folder(game, folder);
+            }
+        },
+    );
+}
+
+/// The client file from Downloads, or the one the user picks.
+fn sign_in() {
+    ui_thread::spawn(
+        "google-client",
+        || {
+            Session::find_client().or_else(|| {
+                FileDialog::new()
+                    .set_title(app::tr_string("hub_saves.choose_client"))
+                    .add_filter("JSON", &["json"])
+                    .pick_file()
+            })
+        },
+        |file, _| {
+            if let Some(file) = file {
+                hub_sync::connect(file);
+            }
+        },
+    );
+}
+
+impl SavesPage {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let weak = cx.entity().downgrade();
+        PAGE.with(|p| *p.borrow_mut() = Some(weak));
+        SavesPage {
+            scroll: ScrollArea::new(),
+            filter: "all".into(),
+            icons: HashMap::new(),
+            details: None,
+        }
+    }
+
+    /// The page is shown.
+    pub fn on_enter(&mut self) {
+        self.filter = "all".into();
+        hub_sync::refresh();
+    }
+
+    fn icon(&mut self, title: &str, steam: Option<u64>, cx: &mut Context<Self>) -> AnyElement {
+        let key = steam.map_or_else(|| title.to_string(), |id| id.to_string());
+        if !self.icons.contains_key(&key) {
+            self.icons.insert(key.clone(), None);
+            if let Some(url) = icon_url(title, steam) {
+                let (weak, key) = (cx.entity().downgrade(), key.clone());
+                crate::images::load_square(url, ICON as u32, cx, move |image, cx| {
+                    let _ = weak.update(cx, |page, cx| {
+                        page.icons.insert(key, Some(image));
+                        cx.notify();
+                    });
+                });
+            }
+        }
+        let frame = div()
+            .size(px(ICON))
+            .flex_none()
+            .rounded(px(6.))
+            .overflow_hidden()
+            .bg(white(0.06))
+            .flex()
+            .items_center()
+            .justify_center();
+        match self.icons.get(&key).cloned().flatten() {
+            Some(image) => frame.child(img(image).size_full()).into_any_element(),
+            None => frame
+                .child(
+                    svg()
+                        .path(icon("device-desktop-20"))
+                        .size(px(20.))
+                        .text_color(hex(theme::SUBTLE)),
+                )
+                .into_any_element(),
+        }
+    }
+
+    fn open_details(&mut self, game: &GameStatus, cx: &mut Context<Self>) {
+        self.details = Some(Details {
+            game: game.game.clone(),
+            system: game.system.clone(),
+            anim: ModalAnim::opening(),
+        });
+        cx.notify();
+    }
+
+    fn close_details(&mut self, cx: &mut Context<Self>) {
+        if let Some(details) = self.details.as_mut() {
+            details.anim.close();
+        }
+        cx.notify();
+    }
+
+    fn header(&self, view: &View, cx: &mut Context<Self>) -> AnyElement {
+        let working = view.work.is_some();
+        let actions = view.connected.then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().text_color(hex(theme::BODY)).child(t("auto")))
+                        .child(
+                            switch("saves-auto", view.auto, false)
+                                .on_click(|_, _, _| hub_sync::set_auto(!hub_sync::view().auto)),
+                        ),
+                )
+                .child(
+                    button("saves-sync", ButtonTheme::Primary)
+                        .disabled(working)
+                        .glyph("sync", 16.)
+                        .label(t(match view.work {
+                            Some(Work::Scanning) => "scanning",
+                            Some(Work::Syncing) => "syncing",
+                            None => "sync_now",
+                        }))
+                        .on_click(cx.listener(|_, _, _, _| hub_sync::sync_now())),
+                )
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(21.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(t("title")),
+                    )
+                    .child(div().text_color(hex(theme::BODY)).child(t("description"))),
+            )
+            .children(actions)
+            .into_any_element()
+    }
+
+    fn sign_in_card(&self, view: &View, cx: &mut Context<Self>) -> AnyElement {
+        let step = |number: &'static str, key: &str| {
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .w(px(16.))
+                        .flex_none()
+                        .text_color(hex(theme::SUBTLE))
+                        .child(number),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(hex(theme::BODY))
+                        .child(t(key)),
+                )
+        };
+        card()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(t("sign_in_title")),
+            )
+            .child(
+                div()
+                    .text_color(hex(theme::BODY))
+                    .child(t("sign_in_description")),
+            )
+            .child(step("1.", "step_api"))
+            .child(step("2.", "step_publish"))
+            .child(step("3.", "step_client"))
+            .child(step("4.", "step_sign_in"))
+            .child(
+                div()
+                    .pt(px(8.))
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        button("saves-connect", ButtonTheme::Primary)
+                            .disabled(view.signing_in)
+                            .glyph("cloud", 16.)
+                            .label(t(if view.signing_in {
+                                "signing_in"
+                            } else {
+                                "sign_in"
+                            }))
+                            .on_click(cx.listener(|_, _, _, _| sign_in())),
+                    )
+                    .child(
+                        button("saves-console", ButtonTheme::Outline)
+                            .glyph("link-external", 16.)
+                            .label(t("open_console"))
+                            .on_click(cx.listener(|_, _, _, _| {
+                                crate::services::checkout::open_external(CONSOLE)
+                            })),
+                    )
+                    .child(
+                        button("saves-guide", ButtonTheme::Outline)
+                            .glyph("question", 16.)
+                            .label(t("guide"))
+                            .on_click(cx.listener(|_, _, _, _| {
+                                crate::services::checkout::open_external(GUIDE)
+                            })),
+                    ),
+            )
+            .children(view.error.as_deref().map(|e| {
+                div()
+                    .text_color(hex(theme::ERROR))
+                    .child(hub_sync::explain(e))
+            }))
+            .into_any_element()
+    }
+
+    fn summary(&self, view: &View, cx: &mut Context<Self>) -> AnyElement {
+        let empty = Outcome::default();
+        let outcome = view.outcome.as_deref().unwrap_or(&empty);
+        let number = |label: SharedString, value: SharedString, color: Rgba| {
+            card()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(small(label))
+                .child(
+                    div()
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(color)
+                        .child(value),
+                )
+        };
+        let count =
+            |f: &dyn Fn(Status) -> bool| outcome.games.iter().filter(|g| f(g.status)).count();
+        let waiting = count(&needs_user);
+        let plain = hex(theme::MUTED);
+        div()
+            .flex()
+            .gap(px(8.))
+            .child(number(
+                t("with_saves"),
+                outcome.games.len().to_string().into(),
+                plain,
+            ))
+            .child(number(
+                t("up_to_date"),
+                count(&|s| s == Status::Synced).to_string().into(),
+                plain,
+            ))
+            .child(number(
+                t("need_you"),
+                waiting.to_string().into(),
+                if waiting > 0 {
+                    hex(theme::WARNING)
+                } else {
+                    plain
+                },
+            ))
+            .child(number(t("last_sync"), ago(outcome.last_sync_ms), plain))
+            .child(
+                card()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(small("Google Drive"))
+                    .child(
+                        div()
+                            .id("saves-disconnect")
+                            .cursor_pointer()
+                            .text_color(hex(theme::BODY))
+                            .hover(|s| s.text_color(hex(theme::MUTED)))
+                            .child(t("sign_out"))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                modal::confirm(
+                                    Confirm::new(
+                                        t("sign_out"),
+                                        t("sign_out_description"),
+                                        t("sign_out"),
+                                        t("cancel"),
+                                        true,
+                                        |_, _| hub_sync::disconnect(),
+                                    ),
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn row(&mut self, index: usize, game: &GameStatus, cx: &mut Context<Self>) -> AnyElement {
+        let (status, color) = status_text(game.status);
+        let art = self.icon(&game.title, game.steam_id, cx);
+        let message = game.message.as_deref().map(hub_sync::explain);
+        let detail: SharedString = if game.local_files > 0 {
+            format!(
+                "{} · {}",
+                ago(game.local_modified_ms),
+                crate::data::format_bytes(game.local_size as f64)
+            )
+            .into()
+        } else {
+            game.versions
+                .first()
+                .map(|v| format!("{} · {}", v.device, ago(v.created_ms)).into())
+                .unwrap_or_default()
+        };
+        let label = match game.status {
+            Status::Conflict => t("resolve"),
+            Status::NeedsConfirmation => t("check"),
+            Status::LocalMissing => t("bring_back"),
+            _ => t("details"),
+        };
+        let theme_of = if needs_user(game.status) {
+            ButtonTheme::Primary
+        } else {
+            ButtonTheme::Outline
+        };
+        let path = game
+            .places
+            .first()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let opened = game.clone();
+        card()
+            .p(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(art)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::BOLD)
+                            .child(game.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().size(px(8.)).flex_none().rounded_full().bg(color))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(theme::HINT_SIZE))
+                                    .text_color(hex(theme::BODY))
+                                    .child(match message {
+                                        Some(message) => format!("{status}: {message}").into(),
+                                        None => status,
+                                    }),
+                            ),
+                    )
+                    .when(!path.is_empty(), |d| d.child(small(path).truncate())),
+            )
+            .child(small(detail).flex_none())
+            .child(
+                button(("saves-open", index), theme_of)
+                    .label(label)
+                    .on_click(cx.listener(move |page: &mut SavesPage, _, _, cx| {
+                        page.open_details(&opened, cx)
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn missing_row(&mut self, index: usize, game: &Missing, cx: &mut Context<Self>) -> AnyElement {
+        let art = self.icon(&game.title, game.steam_id, cx);
+        let id = game.game.clone();
+        card()
+            .p(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(art)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::BOLD)
+                            .child(game.title.clone()),
+                    )
+                    .child(small(t(if game.in_registry {
+                        "in_registry"
+                    } else {
+                        "no_save_found"
+                    }))),
+            )
+            .child(
+                button(("saves-pick", index), ButtonTheme::Outline)
+                    .glyph("file-directory", 16.)
+                    .label(t("choose_folder"))
+                    .on_click(cx.listener(move |_, _, _, _| pick_folder(id.clone()))),
+            )
+            .into_any_element()
+    }
+
+    fn version_row(
+        &self,
+        index: usize,
+        game: &GameStatus,
+        version: Option<&VersionInfo>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (device, time, files, size, newest) = match version {
+            Some(v) => (
+                v.device.clone().into(),
+                v.created_ms,
+                v.files,
+                v.size,
+                v.newest,
+            ),
+            None => (
+                t("this_device"),
+                game.local_modified_ms,
+                game.local_files,
+                game.local_size,
+                false,
+            ),
+        };
+        let (id, system, title) = (game.game.clone(), game.system.clone(), game.title.clone());
+        let chosen = version.map(|v| v.id.clone());
+        // the save here is the newest already: nothing to choose
+        let same = game.status == Status::Synced && newest;
+        div()
+            .py(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .border_b_1()
+            .border_color(theme::border())
+            .child(
+                svg()
+                    .path(icon(if version.is_some() {
+                        "cloud"
+                    } else {
+                        "device-desktop"
+                    }))
+                    .size(px(16.))
+                    .flex_none()
+                    .text_color(hex(theme::SUBTLE)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(div().truncate().child(device))
+                            .when(newest, |d| {
+                                d.child(small(t("newest")).text_color(hex(theme::BRAND_TEAL)))
+                            }),
+                    )
+                    .child(small(format!(
+                        "{} · {} · {}",
+                        ago(time),
+                        tr_with(
+                            "hub_saves.file_count",
+                            &[("count", files.to_string().into())]
+                        ),
+                        crate::data::format_bytes(size as f64)
+                    ))),
+            )
+            .when(!same, |d| {
+                d.child(
+                    button(("saves-use", index), ButtonTheme::Outline)
+                        .label(t("use_this"))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let (id, system, chosen) = (id.clone(), system.clone(), chosen.clone());
+                            let description = t(if chosen.is_some() {
+                                "use_version_description"
+                            } else {
+                                "use_local_description"
+                            });
+                            let weak = cx.entity().downgrade();
+                            modal::confirm(
+                                Confirm::new(
+                                    title.clone().into(),
+                                    description,
+                                    t("use_this"),
+                                    t("cancel"),
+                                    false,
+                                    move |_, cx| {
+                                        hub_sync::choose(id, system, chosen);
+                                        let _ = weak.update(cx, |p, cx| p.close_details(cx));
+                                    },
+                                ),
+                                cx,
+                            );
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_details(
+        &mut self,
+        view: &View,
+        now: Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.details.as_ref().is_some_and(|d| d.anim.done(now)) {
+            self.details = None;
+        }
+        let details = self.details.as_ref()?;
+        if details.anim.running(now) {
+            window.request_animation_frame();
+        }
+        let outcome = view.outcome.clone()?;
+        let game = outcome
+            .games
+            .iter()
+            .find(|g| g.game == details.game && g.system == details.system)?;
+        let (status, color) = status_text(game.status);
+        let unlinked = matches!(game.status, Status::NeedsConfirmation | Status::Ignored);
+        let mut rows = Vec::new();
+        if !unlinked {
+            if game.local_files > 0 && game.status != Status::Synced {
+                rows.push(self.version_row(0, game, None, cx));
+            }
+            for (i, version) in game.versions.iter().take(VERSIONS).enumerate() {
+                rows.push(self.version_row(i + 1, game, Some(version), cx));
+            }
+        }
+        let (confirm_id, ignore_id) = (game.game.clone(), game.game.clone());
+        let (folder_id, reset_id) = (game.game.clone(), game.game.clone());
+        let folder = game.places.first().cloned();
+        let actions = div()
+            .pt(px(16.))
+            .flex()
+            .flex_wrap()
+            .gap(px(8.))
+            .when(unlinked, |d| {
+                d.child(
+                    button("saves-confirm", ButtonTheme::Primary)
+                        .glyph("check", 16.)
+                        .label(t("confirm_game"))
+                        .on_click(cx.listener(move |page: &mut SavesPage, _, _, cx| {
+                            hub_sync::link(confirm_id.clone(), true);
+                            page.close_details(cx);
+                        })),
+                )
+            })
+            .children(folder.map(|folder| {
+                button("saves-folder", ButtonTheme::Outline)
+                    .glyph("folder-open", 16.)
+                    .label(t("open_folder"))
+                    .on_click(cx.listener(move |_, _, _, _| {
+                        hydra_launch::open_folder(&folder.to_string_lossy());
+                    }))
+            }))
+            .child(
+                button("saves-change", ButtonTheme::Outline)
+                    .glyph("file-directory", 16.)
+                    .label(t("change_folder"))
+                    .on_click(cx.listener(move |_, _, _, _| pick_folder(folder_id.clone()))),
+            )
+            .child(
+                button("saves-reset", ButtonTheme::Outline)
+                    .glyph("search", 16.)
+                    .label(t("find_again"))
+                    .on_click(
+                        cx.listener(move |_, _, _, _| hub_sync::set_folder(reset_id.clone(), None)),
+                    ),
+            )
+            .when(game.status != Status::Ignored, |d| {
+                d.child(
+                    button("saves-ignore", ButtonTheme::Outline)
+                        .glyph("cloud", 16.)
+                        .label(t("ignore"))
+                        .on_click(cx.listener(move |page: &mut SavesPage, _, _, cx| {
+                            hub_sync::link(ignore_id.clone(), false);
+                            page.close_details(cx);
+                        })),
+                )
+            });
+        let places = game
+            .places
+            .iter()
+            .map(|p| small(p.display().to_string()).into_any_element());
+        let alternatives = (game.status == Status::Conflict).then(|| {
+            div()
+                .text_color(hex(theme::BODY))
+                .child(t("conflict_description"))
+        });
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().size(px(8.)).flex_none().rounded_full().bg(color))
+                    .child(match game.message.as_deref() {
+                        Some(m) => format!("{status}: {}", hub_sync::explain(m)).into(),
+                        None => status,
+                    }),
+            )
+            .children(alternatives)
+            .children(places)
+            .children(rows)
+            .child(actions)
+            .into_any_element();
+        let weak = cx.entity().downgrade();
+        Some(crate::overlay::window_layer(
+            window,
+            crate::overlay::priority::MODAL,
+            modal_frame(
+                "save-details",
+                ModalSpec {
+                    title: game.title.clone().into(),
+                    description: None,
+                    large: false,
+                    no_padding: false,
+                    count: None,
+                },
+                &details.anim,
+                now,
+                body,
+                move |_, cx| {
+                    let _ = weak.update(cx, |page, cx| page.close_details(cx));
+                },
+            ),
+        ))
+    }
+}
+
+impl Render for SavesPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let view = hub_sync::view();
+        let mut content = div()
+            .p(px(24.))
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(self.header(&view, cx));
+        if !view.connected {
+            content = content.child(self.sign_in_card(&view, cx));
+        } else {
+            content = content.child(self.summary(&view, cx));
+            if let Some(error) = &view.error {
+                content = content.child(
+                    div()
+                        .text_color(hex(theme::WARNING))
+                        .child(hub_sync::explain(error)),
+                );
+            }
+            let option = |key: &'static str| {
+                let label = t(&format!("filter_{key}"));
+                (SharedString::from(key), label.into_any_element())
+            };
+            content = content.child(div().flex().child(segmented(
+                "saves-filter",
+                vec![option("all"), option("waiting"), option("missing")],
+                &self.filter,
+                |page: &mut SavesPage, value, cx| {
+                    page.filter = value.to_string().into();
+                    cx.notify();
+                },
+                cx,
+            )));
+            let outcome = view.outcome.clone();
+            let mut rows = Vec::new();
+            if let Some(outcome) = &outcome {
+                let mut games: Vec<&GameStatus> = outcome
+                    .games
+                    .iter()
+                    .filter(|g| match self.filter.as_ref() {
+                        "all" => true,
+                        "waiting" => needs_user(g.status),
+                        _ => false,
+                    })
+                    .collect();
+                games.sort_by(|a, b| {
+                    (order(a.status), a.title.to_lowercase())
+                        .cmp(&(order(b.status), b.title.to_lowercase()))
+                });
+                for (i, game) in games.into_iter().enumerate() {
+                    rows.push(self.row(i, game, cx));
+                }
+                if self.filter.as_ref() == "missing" {
+                    for (i, game) in outcome.without_saves.iter().enumerate() {
+                        rows.push(self.missing_row(i, game, cx));
+                    }
+                }
+            }
+            if rows.is_empty() {
+                let key = match (&outcome, self.filter.as_ref()) {
+                    (None, _) => "scanning",
+                    (_, "waiting") => "empty_waiting",
+                    (_, "missing") => "empty_missing",
+                    _ => "empty_all",
+                };
+                rows.push(
+                    card()
+                        .text_color(hex(theme::BODY))
+                        .child(t(key))
+                        .into_any_element(),
+                );
+            }
+            content = content.child(div().flex().flex_col().gap(px(8.)).children(rows));
+        }
+        let modal = self.render_details(&view, now, window, cx);
+        let body = self.scroll.render(now, window, content);
+        div()
+            .id("saves")
+            .size_full()
+            .relative()
+            .bg(hex(theme::BACKGROUND))
+            .map(crate::custom_theme::apply::page_root)
+            .text_size(px(theme::BODY_SIZE))
+            .line_height(relative(1.362))
+            .text_color(hex(theme::MUTED))
+            .on_scroll_wheel(cx.listener(|page: &mut SavesPage, ev, _, cx| {
+                if page.scroll.wheel(ev) {
+                    cx.notify();
+                }
+            }))
+            .child(body)
+            .children(modal)
+    }
+}

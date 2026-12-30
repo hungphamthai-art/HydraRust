@@ -118,16 +118,10 @@ jobs:
       - run: cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.31 -p hub-sync
       - run: npm ci && npm run typecheck && npm run build
         working-directory: decky
-      - name: Fetch rclone and the game list
-        run: |
-          curl -fsSLO https://github.com/rclone/rclone/releases/download/v1.76.1/rclone-v1.76.1-linux-amd64.zip
-          echo "76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31  rclone-v1.76.1-linux-amd64.zip" | sha256sum -c -
-          unzip -q rclone-v1.76.1-linux-amd64.zip
-          curl -fsSL -o manifest.yaml https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/d880842fa49590e496ee78e2139c9cc87dc55e64/data/manifest.yaml
-          echo "2acf2e49bf8a98bafec20c92e6a2010a748bf58b78e3168e5b59548a17341c97  manifest.yaml" | sha256sum -c -
+      - run: bash tools/package/fetch-sync-tools.sh sync-tools
       - run: >-
           python3 decky/package.py --sync target/x86_64-unknown-linux-gnu/release/gamehub-sync
-          --rclone rclone-v1.76.1-linux-amd64/rclone --manifest manifest.yaml --out dist/GameHub-Decky.zip
+          --rclone sync-tools/rclone --manifest sync-tools/manifest.yaml --out dist/GameHub-Decky.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gamehub-decky

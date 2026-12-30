@@ -105,7 +105,7 @@ if (-not $SkipBuild) {
   # argument '-'")
   $profileArgs = @()
   if (-not $DebugBuild) { $profileArgs += "--release" }
-  & cargo build --locked -p hydra-gpui -p hub-sync -p hydra-overlay-hook -p hydra-overlay-vulkan -p hydra-achievement-hook @profileArgs
+  & cargo build --locked -p hydra-gpui -p hydra-overlay-hook -p hydra-overlay-vulkan -p hydra-achievement-hook @profileArgs
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
   if (-not $Skip32BitLibraries) {
     $installedTargets = @(& rustup target list --installed)
@@ -175,11 +175,8 @@ if (-not $crt) { throw "no Visual C++ runtime in $vs\VC\Redist\MSVC\$redistVersi
 foreach ($dll in "msvcp140", "vcruntime140", "vcruntime140_1") { Copy-Item (Join-Path $crt.FullName "$dll.dll") $app }
 "Visual C++ runtime {0} from {1}" -f $redistVersion, $crt.FullName
 Copy-Item (Join-Path $repo "binaries\7z.exe"), (Join-Path $repo "binaries\7z.dll") $app
-# Game Hub's save sync, with the rclone and the game list it uses, each a
-# pinned download checked against its hash
-$sync = Join-Path $TargetDir "$profileDir\gamehub-sync.exe"
-if (-not (Test-Path $sync)) { throw "no save sync at $sync" }
-Copy-Item $sync $app
+# What the save sync in the app uses: rclone and the game list, each a pinned
+# download checked against its hash
 $downloads = Join-Path $OutDir "hub-downloads"
 New-Item -ItemType Directory -Force $downloads | Out-Null
 $rcloneName = "rclone-v1.76.1-windows-amd64"

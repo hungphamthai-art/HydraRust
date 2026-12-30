@@ -13,7 +13,7 @@ Xem https://rclone.org/drive/#making-your-own-client-id
 5. Ở **Clients**, bấm **Create client**, chọn loại **Desktop app**, rồi tải file
    JSON (`client_secret_….json`) về thư mục Downloads.
 
-Windows: mở `gamehub-sync.exe` cạnh `Game Hub.exe`, chọn 5.
+Windows: trong Game Hub, mở **Save game** ở thanh bên, bấm **Đăng nhập Google**.
 Bazzite: chép cùng file JSON đó vào Downloads, mở plugin Game Hub, bấm Đăng nhập.
 Dùng **cùng một file** trên hai máy: app chỉ thấy file do chính mã này tạo ra.
 
