@@ -96,7 +96,7 @@ export function Button(props: {
         padding: "0 12px",
         fontSize: "14px",
         fontWeight: 600,
-        flex: 1,
+        flex: "1 1 auto",
       }}
     >
       {props.icon}
