@@ -269,7 +269,7 @@ export function explain(error: string): string {
   if (error.startsWith("offline")) return "Không vào được mạng hoặc máy chủ. Thử lại sau.";
   if (error.startsWith("unpack-format")) return "Không giải nén được loại file này.";
   if (error === "unpack-missing") return "Không thấy file vừa tải.";
-  if (error === "unpack-failed") return "Giải nén bị lỗi, có thể file hỏng.";
+  if (error.startsWith("unpack-failed")) return "Giải nén bị lỗi, có thể file hỏng.";
   if (error === "not-unpacked") return "File tải về chưa được giải nén.";
   if (error.startsWith("the store stopped")) return "Phần tải game vừa bị dừng. Thử lại.";
   if (error.startsWith("download_error")) return "Link này không tải được. Thử cách tải khác hoặc bản khác.";

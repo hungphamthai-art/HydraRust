@@ -27,6 +27,8 @@ type Answer = Result<Value, String>;
 /// game's.
 const IDLE_MS: u64 = 3 * 60_000;
 const SOURCES_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// As often as the saves.
+const LISTS_EVERY: Duration = Duration::from_secs(10 * 60);
 /// There while something loads, so that a restart goes on with it.
 const BUSY_MARK: &str = "store-busy";
 /// The downloads that were started here. The library may come from a Hydra on
@@ -263,10 +265,14 @@ impl Service {
         });
         let service = self.clone();
         std::thread::spawn(move || {
+            let mut refreshed: Option<std::time::Instant> = None;
             loop {
-                service.take_setup();
-                service.refresh_sources();
-                std::thread::sleep(SOURCES_EVERY);
+                let new = service.take_setup() | service.share_lists();
+                if new || refreshed.is_none_or(|t| t.elapsed() > SOURCES_EVERY) {
+                    service.refresh_sources();
+                    refreshed = Some(std::time::Instant::now());
+                }
+                std::thread::sleep(LISTS_EVERY);
             }
         });
         std::thread::spawn(move || {
@@ -325,23 +331,51 @@ impl Service {
         Some(PathBuf::from(text(&game, "executablePath"))).filter(|p| p.is_file())
     }
 
-    /// What the app on another device sent: see [`crate::setup`].
-    fn take_setup(&self) {
-        let taken = default_folder().and_then(|folder| {
-            let session = Session::new(folder.clone())?;
-            if !session.is_connected() {
-                return Ok(None);
+    /// Works with the user's Drive; `None` before the sign-in.
+    fn with_drive<T>(
+        &self,
+        work: impl FnOnce(&Path, &dyn hub_sync::store::Store) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        let folder = default_folder()?;
+        let session = Session::new(folder.clone())?;
+        if !session.is_connected() {
+            return Ok(None);
+        }
+        let store = session.open_store()?;
+        work(&folder, store.as_ref()).map(Some)
+    }
+
+    /// What the app on another device sent: see [`crate::setup`]. Whether
+    /// there was something.
+    fn take_setup(&self) -> bool {
+        let taken = self.with_drive(|folder, store| crate::setup::take(&self.db, folder, store));
+        match taken.map(Option::flatten) {
+            Ok(Some(taken)) => {
+                say(&json!({
+                    "event": "setup", "device": taken.device,
+                    "sources": taken.sources, "games": taken.games,
+                }));
+                true
             }
-            let store = session.open_store()?;
-            crate::setup::take(&self.db, &folder, store.as_ref())
-        });
-        match taken {
-            Ok(Some(taken)) => say(&json!({
-                "event": "setup", "device": taken.device,
-                "sources": taken.sources, "games": taken.games,
-            })),
-            Ok(None) => {}
-            Err(error) => eprintln!("setup: {error}"),
+            Ok(None) => false,
+            Err(error) => {
+                eprintln!("setup: {error}");
+                false
+            }
+        }
+    }
+
+    /// The lists of every device: see [`crate::shared`]. Whether something
+    /// changed here.
+    fn share_lists(&self) -> bool {
+        let done = self.with_drive(|folder, store| crate::shared::sync(&self.db, folder, store));
+        match done {
+            Ok(Some(changed)) => changed.any(),
+            Ok(None) => false,
+            Err(error) => {
+                eprintln!("lists: {error}");
+                false
+            }
         }
     }
 
@@ -392,7 +426,7 @@ impl Service {
             }
             "make-folder" => {
                 let name = text(with, "name").trim();
-                if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
+                if !files::is_name(name) {
                     return Err("file-name".into());
                 }
                 let places = Places::here();
@@ -401,7 +435,15 @@ impl Service {
                     .map_err(|e| e.to_string())?;
                 files::list(&places, &path_of(with, "path")?)
             }
-            "move" => self.move_folder(with),
+            "move" | "copy" | "unpack-file" => self.long_work(what, with),
+            "rename" => {
+                let path = path_of(with, "path")?;
+                self.keep_folder(&path)?;
+                let name = text(with, "name").trim();
+                let (from, now, shortcuts) = files::rename(&Places::here(), &path, name)?;
+                self.moved(&from, Some(&now));
+                Ok(json!({ "path": now, "shortcuts": shortcuts }))
+            }
             "trash" => {
                 self.keep_folder(&path_of(with, "path")?)?;
                 let (from, shortcuts) =
@@ -431,6 +473,7 @@ impl Service {
             }
             "sync" => {
                 self.take_setup();
+                self.share_lists();
                 self.refresh_sources();
                 Ok(self.state())
             }
@@ -997,9 +1040,13 @@ impl Service {
         Ok(())
     }
 
-    fn move_folder(&self, with: &Value) -> Answer {
-        let (path, to) = (path_of(with, "path")?, path_of(with, "to")?);
-        self.keep_folder(&path)?;
+    /// Moving, copying or unpacking, one at a time; [`Self::folders`] says
+    /// how far it is.
+    fn long_work(&self, what: &str, with: &Value) -> Answer {
+        let path = path_of(with, "path")?;
+        if what == "move" {
+            self.keep_folder(&path)?;
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1011,13 +1058,22 @@ impl Service {
             }
             *moving = Some((name.clone(), 0, 0));
         }
-        let done = files::move_to(&Places::here(), &path, &to, &|done, total| {
-            *lock(&self.moving) = Some((name.clone(), done, total));
-        });
+        let tell = |done, total| *lock(&self.moving) = Some((name.clone(), done, total));
+        let places = Places::here();
+        let done = match what {
+            "move" => path_of(with, "to")
+                .and_then(|to| files::move_to(&places, &path, &to, &tell))
+                .map(|(from, now, shortcuts)| {
+                    self.moved(&from, Some(&now));
+                    json!({ "path": now, "shortcuts": shortcuts })
+                }),
+            "copy" => path_of(with, "to")
+                .and_then(|to| files::copy_to(&places, &path, &to, &tell))
+                .map(|now| json!({ "path": now })),
+            _ => files::unpack(&places, &path, &tell).map(|now| json!({ "path": now })),
+        };
         *lock(&self.moving) = None;
-        let (from, now, shortcuts) = done?;
-        self.moved(&from, Some(&now));
-        Ok(json!({ "path": now, "shortcuts": shortcuts }))
+        done
     }
 
     /// The library follows a folder that went elsewhere, or away.

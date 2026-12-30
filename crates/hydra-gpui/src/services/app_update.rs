@@ -330,6 +330,14 @@ fn periodic_check(cx: &mut App) {
         }
     } else if staged {
         recheck_pending();
+        if !matches!(
+            entity(cx).map(|e| e.read(cx).phase.clone()),
+            Some(Phase::Downloading { .. })
+        ) && automatic()
+        {
+            // releases come often: the restart should install the newest
+            check(cx);
+        }
     }
 }
 
@@ -410,7 +418,7 @@ pub fn check(cx: &mut App) {
     set_checked(true, None, cx);
     let early_access = app::preference(EARLY_ACCESS_PREF);
     let dir = updater_dir();
-    let current = hydra_core::config::hub_version().to_string();
+    let current = waiting().unwrap_or_else(|| hydra_core::config::hub_version().to_string());
     std::thread::Builder::new()
         .name("update: check".into())
         .spawn(move || {
@@ -418,6 +426,12 @@ pub fn check(cx: &mut App) {
             BUSY.store(false, Ordering::SeqCst);
         })
         .ok();
+}
+
+/// The version that is downloaded and waits for the restart.
+fn waiting() -> Option<String> {
+    let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    pending.as_ref().map(|p| p.staged.version.clone())
 }
 
 fn set_checked(checking: bool, checked: Option<Result<(), String>>, cx: &mut App) {
@@ -602,7 +616,12 @@ fn run(config: Config, early_access: bool, dir: PathBuf, current: String) {
         }
         Err(e) => {
             log::error!("Error downloading the update {version}: {e}");
-            ui_thread::invoke(move |cx| set_phase(Phase::Failed { version }, cx));
+            // the one from before still waits
+            let phase = match waiting() {
+                Some(version) => Phase::Ready { version },
+                None => Phase::Failed { version },
+            };
+            ui_thread::invoke(move |cx| set_phase(phase, cx));
         }
     }
 }

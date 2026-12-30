@@ -297,15 +297,38 @@ fn take_setup(shared: &'static Shared) {
             ),
             cx,
         );
-        let (db, api) = (crate::app::db(), crate::app::api());
-        std::thread::spawn(move || {
-            // what they offer is fetched now
-            if let Err(error) = hydra_core::download_sources::refresh(&db, &api) {
-                log::warn!("[Setup] sources: {error}");
-            }
-            ui_thread::invoke(crate::shell::reload_library);
-        });
+        fetch_sources();
     });
+}
+
+/// Reads the new sources, off the UI thread.
+fn fetch_sources() {
+    let (db, api) = (crate::app::db(), crate::app::api());
+    std::thread::spawn(move || {
+        if let Err(error) = hydra_core::download_sources::refresh(&db, &api) {
+            log::warn!("[Setup] sources: {error}");
+        }
+        ui_thread::invoke(crate::shell::reload_library);
+    });
+}
+
+/// The sources and the library of every device: see [`hub_store::shared`].
+fn share_lists(shared: &'static Shared) {
+    match with_drive(|folder, store| hub_store::shared::sync(&shared.db, folder, store)) {
+        Ok(changed) if changed.any() => {
+            log::info!(
+                "[Lists] {} sources and {} games from the other devices",
+                changed.sources,
+                changed.games
+            );
+            ui_thread::invoke(crate::shell::reload_library);
+            if changed.sources > 0 {
+                fetch_sources();
+            }
+        }
+        Ok(_) => {}
+        Err(error) => log::warn!("[Lists] {error}"),
+    }
 }
 
 /// Works with Drive beside a running sync: a translation takes long.
@@ -376,6 +399,7 @@ fn keep_watch() {
                 if now.auto {
                     // what was played on the other devices meanwhile
                     sync_history();
+                    share_lists(shared);
                     match in_session(shared, |s| s.news()) {
                         Ok(news) => due.extend(news),
                         Err(error) => log::warn!("[Save sync] {error}"),

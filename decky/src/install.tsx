@@ -1,7 +1,7 @@
 import { DialogButton, Focusable, ModalRoot, Navigation, showModal, staticClasses } from "@decky/ui";
 import { addEventListener, callable, removeEventListener } from "@decky/api";
 
-import { notify } from "./data";
+import { RUNNER_NAME, notify } from "./data";
 import { shortcutOf } from "./kit";
 import { explain, say } from "./shared";
 
@@ -155,6 +155,13 @@ export async function runInstaller(game: StoreGame, installer: string): Promise<
   setJobs([...jobs().filter((one) => one.objectId !== game.objectId), { ...game, app, since: Date.now() }]);
   Navigation.CloseSideMenus();
   steam().Apps.RunGame(gameId(app), "", -1, 100);
+}
+
+/** Runs any program, in a prefix that all of them share. */
+export async function runProgram(program: string): Promise<void> {
+  const id = await shortcut(RUNNER_NAME, program);
+  Navigation.CloseSideMenus();
+  steam().Apps.RunGame(gameId(id), "", -1, 100);
 }
 
 interface File {

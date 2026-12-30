@@ -1,15 +1,15 @@
 import { ConfirmModal, DialogButton, Focusable, ModalRoot, TextField, showModal, staticClasses } from "@decky/ui";
 import { callable } from "@decky/api";
 import { useEffect, useState } from "react";
-import { LuArchive, LuCornerLeftUp, LuFile, LuFolder, LuFolderPlus, LuGamepad2, LuHardDrive, LuTrash2 } from "react-icons/lu";
+import { LuArchive, LuCornerLeftUp, LuFile, LuFolder, LuFolderPlus, LuGamepad2, LuHardDrive, LuPlay, LuTrash2 } from "react-icons/lu";
 
-import { addGame, ask, runInstaller } from "./install";
+import { addGame, ask, runInstaller, runProgram } from "./install";
 import type { StoreGame } from "./install";
 import { Art, Button, Card, Empty, GREEN, Head, List, ListRow, Meter, SUB, Text, line } from "./kit";
 import { explain, say, size } from "./shared";
 
-/** The user's folders: moving a game to another drive, running a setup,
- * deleting. What is deleted waits in a bin until the user empties it. */
+/** The user's files, as in a file manager: copy, move, rename, unpack, run,
+ * delete. What is deleted waits in a bin until the user empties it. */
 
 interface Entry {
   name: string;
@@ -42,7 +42,11 @@ const steam = () => (window as any).SteamClient;
 
 /** Where the user was, and what they picked up to move. */
 let here: string | undefined;
-let held: { path: string; name: string } | undefined;
+let held: { path: string; name: string; copy: boolean } | undefined;
+
+const runs = (name: string) => /\.(exe|msi|bat|appimage|sh|x86_64)$/i.test(name);
+const windows = (name: string) => /\.(exe|msi|bat)$/i.test(name);
+const packed = (name: string) => /\.(zip|rar|7z|7z\.001|zip\.001|tar|gz|xz|iso)$/i.test(name);
 
 async function get<T>(what: string, details: object = {}): Promise<T> {
   const answer = await ask(what, details);
@@ -144,6 +148,10 @@ function Actions(props: { entry: Entry; open?: () => void; changed: () => void; 
     props.closeModal?.();
     then();
   };
+  const pick = (copy: boolean) => {
+    held = { path: entry.path, name: entry.name, copy };
+    changed();
+  };
   const trash = () =>
     showModal(
       <ConfirmModal
@@ -172,19 +180,64 @@ function Actions(props: { entry: Entry; open?: () => void; changed: () => void; 
       </div>
       <Focusable style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
         {props.open && <DialogButton onClick={close(props.open)}>Mở thư mục</DialogButton>}
-        {!entry.dir && /\.exe$/i.test(entry.name) && (
-          <DialogButton onClick={close(() => showModal(<RunFile entry={entry} />))}>Cài hoặc chơi bằng file này</DialogButton>
+        {!entry.dir && runs(entry.name) && (
+          <DialogButton onClick={close(() => work(entry.name, () => runProgram(entry.path)))}>Chạy luôn</DialogButton>
         )}
-        <DialogButton
-          onClick={close(() => {
-            held = { path: entry.path, name: entry.name };
-            changed();
-          })}
-        >
-          Di chuyển sang chỗ khác
-        </DialogButton>
+        {!entry.dir && /\.exe$/i.test(entry.name) && (
+          <DialogButton onClick={close(() => showModal(<RunFile entry={entry} />))}>
+            Cài hoặc chơi, có tên và ảnh game
+          </DialogButton>
+        )}
+        {!entry.dir && packed(entry.name) && (
+          <DialogButton
+            onClick={close(() =>
+              work(
+                entry.name,
+                async () => {
+                  setTimeout(changed, 800);
+                  await get("unpack-file", { path: entry.path });
+                  say(entry.name, "Đã giải nén ra thư mục cùng tên.");
+                },
+                changed,
+              ),
+            )}
+          >
+            Giải nén ra đây
+          </DialogButton>
+        )}
+        <Focusable style={{ display: "flex", gap: "8px" }}>
+          <DialogButton onClick={close(() => pick(true))}>Sao chép</DialogButton>
+          <DialogButton onClick={close(() => pick(false))}>Di chuyển</DialogButton>
+        </Focusable>
+        <DialogButton onClick={close(() => showModal(<Rename entry={entry} done={changed} />))}>Đổi tên</DialogButton>
         <DialogButton onClick={close(trash)}>Xóa</DialogButton>
       </Focusable>
+    </ModalRoot>
+  );
+}
+
+async function work(name: string, run: () => Promise<unknown>, then?: () => void): Promise<void> {
+  try {
+    await run();
+  } catch (error) {
+    say(name, why(error));
+  }
+  then?.();
+}
+
+function Rename({ entry, done, closeModal }: { entry: Entry; done: () => void; closeModal?: () => void }) {
+  const [name, setName] = useState(entry.name);
+  const save = () => {
+    closeModal?.();
+    work(entry.name, async () => repoint((await get<{ shortcuts: Shortcuts }>("rename", { path: entry.path, name })).shortcuts), done);
+  };
+  return (
+    <ModalRoot closeModal={closeModal}>
+      <div className={staticClasses.Title}>Đổi tên</div>
+      <TextField label="Tên mới" value={name} focusOnMount onChange={(event) => setName(event.target.value)} />
+      <DialogButton style={{ marginTop: "10px" }} onClick={save}>
+        Đổi
+      </DialogButton>
     </ModalRoot>
   );
 }
@@ -247,9 +300,9 @@ export function Folders() {
     // the answer comes when it is there: meanwhile the page shows how far it is
     setTimeout(changed, 800);
     try {
-      const answer = await get<{ shortcuts: Shortcuts }>("move", { path: what.path, to: path });
-      repoint(answer.shortcuts);
-      say(what.name, "Đã chuyển xong.");
+      const answer = await get<{ shortcuts?: Shortcuts }>(what.copy ? "copy" : "move", { path: what.path, to: path });
+      repoint(answer.shortcuts ?? []);
+      say(what.name, what.copy ? "Đã chép xong." : "Đã chuyển xong.");
     } catch (error) {
       say(what.name, why(error));
     }
@@ -290,9 +343,13 @@ export function Folders() {
     <>
       {moving && (
         <Card>
-          <Text bold>Đang chuyển {moving.name}</Text>
+          <Text bold>Đang xử lý {moving.name}</Text>
           <Text size={11} color={SUB}>
-            {moving.total ? `${size(moving.done)} trên ${size(moving.total)}` : "Đang chuẩn bị"}
+            {moving.total === 100
+              ? `Giải nén, ${moving.done}%`
+              : moving.total
+                ? `${size(moving.done)} trên ${size(moving.total)}`
+                : "Đang chuẩn bị"}
           </Text>
           <div style={{ height: "7px" }} />
           <Meter part={moving.total ? moving.done / moving.total : 0} />
@@ -301,15 +358,15 @@ export function Folders() {
       {held && (
         <Card>
           <Text size={13} bold wrap>
-            Đang cầm: {held.name}
+            {held.copy ? "Sao chép" : "Di chuyển"}: {held.name}
           </Text>
           <Text size={12} color={SUB} wrap>
-            Mở tới thư mục muốn để vào rồi bấm Để vào đây.
+            Mở tới thư mục muốn để vào rồi bấm Dán vào đây.
           </Text>
           <div style={{ display: "flex", gap: "8px", marginTop: "9px" }}>
             {path && (
               <Button main open={put}>
-                Để vào đây
+                Dán vào đây
               </Button>
             )}
             <Button
@@ -405,8 +462,10 @@ export function Folders() {
                   left={
                     entry.dir ? (
                       <LuFolder color={GREEN} style={{ flex: "none" }} />
-                    ) : /\.exe$/i.test(entry.name) ? (
-                      <LuArchive color="#fff" style={{ flex: "none" }} />
+                    ) : windows(entry.name) ? (
+                      <LuPlay color="#67c1f5" style={{ flex: "none" }} />
+                    ) : packed(entry.name) ? (
+                      <LuArchive color="#ffb84d" style={{ flex: "none" }} />
                     ) : (
                       <LuFile color={SUB} style={{ flex: "none" }} />
                     )

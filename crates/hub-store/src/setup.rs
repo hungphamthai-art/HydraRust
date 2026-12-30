@@ -46,7 +46,7 @@ fn urls(db: &Db) -> Vec<String> {
         .collect()
 }
 
-fn is(game: &Value, name: &str) -> bool {
+pub(crate) fn is(game: &Value, name: &str) -> bool {
     game.get(name).and_then(Value::as_bool) == Some(true)
 }
 
@@ -74,18 +74,62 @@ fn collect_games(db: &Db) -> Result<Vec<Value>> {
         .map_err(|e| e.to_string())?;
     Ok(all
         .into_iter()
-        .filter_map(|(key, mut game)| {
-            // a custom game is a file of this computer
-            if is(&game, "isDeleted") || game.get("shop")?.as_str()? == "custom" {
-                return None;
-            }
-            for name in OF_THIS_DEVICE {
-                game.as_object_mut()?.remove(*name);
-            }
-            let assets: Option<Value> = db.get_in(keys::GAME_SHOP_ASSETS, &key);
-            Some(json!({ "key": key, "game": game, "assets": assets }))
+        .filter_map(|(key, game)| {
+            let mut one = game_to_send(db, &key, game)?;
+            one["key"] = json!(key);
+            Some(one)
         })
         .collect())
+}
+
+/// A game of the library without what is about this device; `None` when it is
+/// of no use elsewhere.
+pub(crate) fn game_to_send(db: &Db, key: &str, mut game: Value) -> Option<Value> {
+    // a custom game is a file of this computer
+    if is(&game, "isDeleted") || game.get("shop")?.as_str()? == "custom" {
+        return None;
+    }
+    for name in OF_THIS_DEVICE {
+        game.as_object_mut()?.remove(*name);
+    }
+    let assets: Option<Value> = db.get_in(keys::GAME_SHOP_ASSETS, key);
+    Some(json!({ "game": game, "assets": assets }))
+}
+
+/// Whether it is new here.
+pub(crate) fn add_source(db: &Db, url: &str) -> Result<bool> {
+    if !url.starts_with("http") || urls(db).iter().any(|k| k == url) {
+        return Ok(false);
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let source = json!({
+        "id": id,
+        "name": url,
+        "url": url,
+        "status": "PENDING_MATCHING",
+        "downloadCount": 0,
+        "createdAt": chrono::Utc::now().to_rfc3339(),
+    });
+    db.put_in(keys::DOWNLOAD_SOURCES, &id, &source)
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Puts a game from another device into the library, unless it is there.
+pub(crate) fn keep_game(db: &Db, key: &str, one: &Value) -> Result<bool> {
+    let Some(game) = one.get("game").filter(|g| g.is_object()) else {
+        return Ok(false);
+    };
+    let here: Option<Value> = db.get_in(keys::GAMES, key);
+    if here.is_some_and(|g| !is(&g, "isDeleted")) {
+        return Ok(false);
+    }
+    db.put_in(keys::GAMES, key, game)
+        .map_err(|e| e.to_string())?;
+    if let Some(assets) = one.get("assets").filter(|a| !a.is_null()) {
+        let _ = db.put_in(keys::GAME_SHOP_ASSETS, key, assets);
+    }
+    Ok(true)
 }
 
 /// Adds what another device sent, if anything. Nothing that is here is
@@ -120,38 +164,13 @@ fn add(db: &Db, what: &Value) -> Result<(usize, usize)> {
     };
     let failed = |e: hydra_db::Error| e.to_string();
     let (mut sources, mut games) = (0, 0);
-    let known = urls(db);
     for url in list("sources").filter_map(Value::as_str) {
-        if !url.starts_with("http") || known.iter().any(|k| k == url) {
-            continue;
-        }
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        let source = json!({
-            "id": id,
-            "name": url,
-            "url": url,
-            "status": "PENDING_MATCHING",
-            "downloadCount": 0,
-            "createdAt": chrono::Utc::now().to_rfc3339(),
-        });
-        db.put_in(keys::DOWNLOAD_SOURCES, &id, &source)
-            .map_err(failed)?;
-        sources += 1;
+        sources += usize::from(add_source(db, url)?);
     }
     for one in list("games") {
-        let (Some(key), Some(game)) = (one.get("key").and_then(Value::as_str), one.get("game"))
-        else {
-            continue;
-        };
-        let here: Option<Value> = db.get_in(keys::GAMES, key);
-        if here.is_some_and(|g| !is(&g, "isDeleted")) {
-            continue;
+        if let Some(key) = one.get("key").and_then(Value::as_str) {
+            games += usize::from(keep_game(db, key, one)?);
         }
-        db.put_in(keys::GAMES, key, game).map_err(failed)?;
-        if let Some(assets) = one.get("assets").filter(|a| !a.is_null()) {
-            let _ = db.put_in(keys::GAME_SHOP_ASSETS, key, assets);
-        }
-        games += 1;
     }
     let mut prefs: Value = db
         .get(keys::USER_PREFERENCES)

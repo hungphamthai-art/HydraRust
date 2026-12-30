@@ -191,8 +191,9 @@ impl Session {
             machine.add_library(&games, manifest);
             let mut names: Vec<String> = games.iter().map(|g| g.title.clone()).collect();
             if cfg!(target_os = "linux")
-                && let Some(list) = shortcuts::all(&machine.steam_roots)
+                && let Some(mut list) = shortcuts::all(&machine.steam_roots)
             {
+                list.retain(|s| !shortcuts::NOT_GAMES.contains(&s.title.as_str()));
                 names.extend(list.iter().map(|s| s.title.clone()));
                 machine.add_shortcuts(&list, manifest);
             }

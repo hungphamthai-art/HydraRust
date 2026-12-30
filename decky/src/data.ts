@@ -42,7 +42,9 @@ interface State {
 }
 
 /** What the app that downloads games is called in Steam. */
-export const STORE_NAME = "Game Hub";
+/** Not games: the app, and the place any program from the file page runs in. */
+export const RUNNER_NAME = "Game Hub: chạy file";
+export const NOT_GAMES = ["Game Hub", RUNNER_NAME];
 
 const getTimeline = callable<[], Timeline>("timeline");
 const getTrophies = callable<[], { games?: GameTrophies[] }>("trophies");
@@ -237,7 +239,7 @@ export function games(): Whole[] {
   };
   for (const app of shortcuts()) {
     // Game Hub's own app is no game
-    if (app.display_name === STORE_NAME) continue;
+    if (NOT_GAMES.includes(app.display_name)) continue;
     const game = of(app.display_name);
     game.shortcut = app.appid;
     game.installed = true;

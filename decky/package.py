@@ -19,6 +19,9 @@ FOLDER = "GameHub"
 NOTICE = """bin/rclone: rclone (https://rclone.org), MIT License, see RCLONE-LICENSE.
 bin/manifest.yaml: ludusavi-manifest (https://github.com/mtkennerly/ludusavi-manifest),
 MIT License, Copyright (c) 2020 Matthew T. Kennerly.
+bin/7zzs: the official 7-Zip 24.09 build, unmodified (https://www.7-zip.org, source:
+https://github.com/ip7z/7zip/tree/24.09), GNU LGPL 2.1 or later with the unRAR restriction,
+see 7ZIP-LICENSE and LGPL-2.1.
 """
 
 
@@ -45,6 +48,9 @@ def main():
         "bin/gamehub-sync": (args.sync, 0o755),
         "bin/gamehub-store": (args.store, 0o755),
         "bin/libhydra_torrent_bridge.so": (args.torrent, 0o755),
+        "bin/7zzs": (HERE.parent / "binaries/7zzs", 0o755),
+        "7ZIP-LICENSE": (HERE.parent / "binaries/7-Zip-License-24.09.txt", 0o644),
+        "LGPL-2.1": (HERE.parent / "binaries/LGPL-2.1.txt", 0o644),
         "bin/rclone": (args.rclone, 0o755),
         "bin/manifest.yaml": (args.manifest, 0o644),
     }

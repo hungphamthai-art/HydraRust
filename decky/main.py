@@ -32,6 +32,7 @@ PROGRAMS = (
     "gamehub-sync",
     "rclone",
     "gamehub-store",
+    "7zzs",
     "libhydra_torrent_bridge.so",
     "manifest.yaml",
 )
@@ -125,7 +126,7 @@ class Plugin:
         """The bin folder; a copy when the installer dropped the execute bit
         and the plugin folder can't be changed."""
         packed = os.path.join(decky.DECKY_PLUGIN_DIR, "bin")
-        runnable = [os.path.join(packed, name) for name in PROGRAMS[:3]]
+        runnable = [os.path.join(packed, name) for name in PROGRAMS[:4]]
         if all(os.access(path, os.X_OK) for path in runnable):
             return packed
         own = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "bin")

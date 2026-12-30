@@ -84,6 +84,22 @@ impl Places {
         }
         Ok(path)
     }
+
+    /// The real folder, when new things may be put into it.
+    fn open_to(&self, folder: &Path) -> Result<PathBuf> {
+        let folder = self.visible(folder)?;
+        let root = self.root_of(&folder).ok_or("file-kept")?;
+        let below = folder.strip_prefix(root).map_err(|e| e.to_string())?;
+        let has = |name: &str| below.components().any(|c| c.as_os_str() == name);
+        let hidden = below
+            .components()
+            .next()
+            .is_some_and(|c| c.as_os_str().to_string_lossy().starts_with('.'));
+        if !folder.is_dir() || !has("drive_c") && (hidden || has("steamapps")) {
+            return Err("file-kept: not a place for the user's things".into());
+        }
+        Ok(folder)
+    }
 }
 
 /// `<media>/<drive>` or `<media>/<user>/<drive>`: what is mounted.
@@ -186,8 +202,8 @@ pub fn move_to(
     tell: &dyn Fn(u64, u64),
 ) -> Result<(PathBuf, PathBuf, Vec<Value>)> {
     let from = places.own(path)?;
-    let to = places.visible(to)?;
-    if !to.is_dir() || to.starts_with(&from) {
+    let to = places.open_to(to)?;
+    if to.starts_with(&from) {
         return Err("file-into-itself".into());
     }
     let name = from.file_name().ok_or("no name")?;
@@ -200,23 +216,102 @@ pub fn move_to(
         return Ok((from, target, shortcuts));
     }
     // another drive: a whole copy first, and only then is the old one gone
-    let total = size(&from);
-    if fs2::available_space(&to).is_ok_and(|free| free < total + total / 50) {
+    copy_whole(&from, &target, tell)?;
+    remove(&from)?;
+    Ok((from, target, shortcuts))
+}
+
+/// Copies `from` to the new place `target`: all of it, or nothing is there.
+fn copy_whole(from: &Path, target: &Path, tell: &dyn Fn(u64, u64)) -> Result<()> {
+    let to = target.parent().ok_or("no folder")?;
+    let name = target.file_name().ok_or("no name")?;
+    let total = size(from);
+    if fs2::available_space(to).is_ok_and(|free| free < total + total / 50) {
         return Err("disk-full".into());
     }
     let part = to.join(format!("{}{PART}", name.to_string_lossy()));
-    let copied = copy(&from, &part, total, tell).and_then(|()| {
+    let copied = copy(from, &part, total, tell).and_then(|()| {
         if size(&part) != total {
             return Err("file-copy: not everything arrived".into());
         }
-        std::fs::rename(&part, &target).map_err(|e| format!("file-copy: {e}"))
+        std::fs::rename(&part, target).map_err(|e| format!("file-copy: {e}"))
     });
-    if let Err(error) = copied {
+    if copied.is_err() {
         let _ = remove(&part);
-        return Err(error);
     }
-    remove(&from)?;
+    copied
+}
+
+/// `name` in `folder`, with a number when that is taken.
+fn unused(folder: &Path, name: &str) -> PathBuf {
+    let (stem, ending) = match name.rsplit_once('.') {
+        Some((stem, ending)) if !stem.is_empty() && ending.len() <= 8 => {
+            (stem, format!(".{ending}"))
+        }
+        _ => (name, String::new()),
+    };
+    std::iter::once(folder.join(name))
+        .chain((2..).map(|n| folder.join(format!("{stem} ({n}){ending}"))))
+        .find(|p| p.symlink_metadata().is_err())
+        .unwrap_or_else(|| folder.join(name))
+}
+
+/// Copies a folder or file into the folder `to`.
+pub fn copy_to(
+    places: &Places,
+    path: &Path,
+    to: &Path,
+    tell: &dyn Fn(u64, u64),
+) -> Result<PathBuf> {
+    let from = places.visible(path)?;
+    let to = places.open_to(to)?;
+    if to.starts_with(&from) {
+        return Err("file-into-itself".into());
+    }
+    let name = from.file_name().ok_or("no name")?.to_string_lossy();
+    let target = unused(&to, &name);
+    copy_whole(&from, &target, tell)?;
+    Ok(target)
+}
+
+pub fn is_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\'])
+}
+
+/// Another name in the same folder; as [`move_to`].
+pub fn rename(places: &Places, path: &Path, name: &str) -> Result<(PathBuf, PathBuf, Vec<Value>)> {
+    let from = places.own(path)?;
+    if !is_name(name) {
+        return Err("file-name".into());
+    }
+    let target = from.parent().ok_or("no folder")?.join(name);
+    if target.symlink_metadata().is_ok() {
+        return Err("file-there".into());
+    }
+    let shortcuts = shortcuts_in(&from, Some(&target));
+    std::fs::rename(&from, &target).map_err(|e| format!("file-copy: {e}"))?;
     Ok((from, target, shortcuts))
+}
+
+/// Unpacks an archive into a new folder beside it. The archive stays.
+pub fn unpack(places: &Places, path: &Path, tell: &dyn Fn(u64, u64)) -> Result<PathBuf> {
+    let archive = places.visible(path)?;
+    let folder = places.open_to(archive.parent().ok_or("no folder")?)?;
+    let name = archive.file_stem().ok_or("no name")?.to_string_lossy();
+    // game.part1.rar, game.7z.001
+    let name = name
+        .trim_end_matches(".part1")
+        .trim_end_matches(".part01")
+        .trim_end_matches(".7z");
+    let target = unused(&folder, name);
+    let done = hydra_archive::seven_zip::extract(&archive, &target, &|percent| {
+        tell(percent as u64, 100);
+    });
+    if let Err(error) = done {
+        let _ = remove(&target);
+        return Err(format!("unpack-failed: {error}"));
+    }
+    Ok(target)
 }
 
 fn copy(from: &Path, to: &Path, total: u64, tell: &dyn Fn(u64, u64)) -> Result<()> {
@@ -396,6 +491,10 @@ mod tests {
         ] {
             assert!(!may(kept), "{kept}");
         }
+        let into = |path: &str| places.open_to(&root.join(path)).is_ok();
+        assert!(into("home") && into("home/Games") && into("sd/Big"));
+        assert!(into(&format!("{prefix}/Games")));
+        assert!(!into("home/.config") && !into("sd/steamapps") && !into("other"));
         assert!(!may(prefix) && !may(&format!("{prefix}/windows/system32")));
         assert!(!may(&format!("{prefix}/Games")));
     }
@@ -424,6 +523,15 @@ mod tests {
         // the way to another drive
         copy(&now, &root.join("sd/copy"), 3, &tell).unwrap();
         assert_eq!(size(&root.join("sd/copy")), 3);
+
+        let second = copy_to(&places, &now, &root.join("sd"), &tell).unwrap();
+        assert_eq!(second, root.join("sd/Celeste (2)"));
+        assert_eq!(size(&second), 3);
+        assert!(copy_to(&places, &now, &now.join("data"), &tell).is_err());
+        let (_, third, _) = rename(&places, &second, "Other").unwrap();
+        assert!(third.join("data/c.exe").is_file() && !second.exists());
+        assert!(rename(&places, &third, "Celeste").is_err());
+        assert!(rename(&places, &third, "../x").is_err());
 
         trash(&places, &now, 1).unwrap();
         assert!(!now.exists());

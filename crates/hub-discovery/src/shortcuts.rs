@@ -68,6 +68,10 @@ pub fn parse(bytes: &[u8]) -> Option<Vec<Shortcut>> {
     }
 }
 
+/// What Game Hub itself puts into Steam: the app, and the place any program
+/// from the file page runs in. Not games.
+pub const NOT_GAMES: [&str; 2] = ["Game Hub", "Game Hub: chạy file"];
+
 /// Every Steam user's shortcuts. `None` when one file can't be read.
 pub fn all(steam_roots: &[PathBuf]) -> Option<Vec<Shortcut>> {
     let mut out = Vec::new();

@@ -26,6 +26,7 @@ import { describePlaying } from "./shared";
 import type { Finding, Playing, Synced } from "./shared";
 import { startSteamTime } from "./steamtime";
 import { startInstalls } from "./install";
+import { Folders } from "./folders";
 import { Store } from "./store";
 import { Behind } from "./theme";
 import { useUpdate } from "./update";
@@ -76,6 +77,8 @@ function Content() {
         return <Saves go={go} />;
       case "viet":
         return <Viet />;
+      case "files":
+        return <Folders />;
       case "store":
         return <Store />;
       case "timeline":

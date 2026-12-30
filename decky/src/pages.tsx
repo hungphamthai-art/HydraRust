@@ -9,6 +9,7 @@ import {
   LuBrush,
   LuCloud,
   LuDownload,
+  LuFolder,
   LuGamepad2,
   LuHistory,
   LuLanguages,
@@ -91,7 +92,7 @@ import type { GameTrophies, Trophy } from "./trophies";
 import type { Updating } from "./update";
 
 export type Page =
-  | { name: "home" | "library" | "saves" | "viet" | "store" | "timeline" | "trophies" | "stats" | "clean" | "notices" | "settings" }
+  | { name: "home" | "library" | "saves" | "viet" | "store" | "files" | "timeline" | "trophies" | "stats" | "clean" | "notices" | "settings" }
   | { name: "game" | "game-trophies" | "game-timeline"; key: string };
 export type Go = (page: Page) => void;
 
@@ -430,6 +431,7 @@ export function Home({ go, updates }: { go: Go; updates: Updating }) {
       </Focusable>
       <List>
         <ListRow left={<LuDownload color={SUB} size={18} />} title="Tải game" open={() => go({ name: "store" })} />
+        <ListRow left={<LuFolder color={SUB} size={18} />} title="Quản lý file" open={() => go({ name: "files" })} />
         <ListRow left={<LuHistory color={SUB} size={18} />} title="Timeline" open={() => go({ name: "timeline" })} />
         <ListRow left={<LuTrophy color={SUB} size={18} />} title="Thành tựu" open={() => go({ name: "trophies" })} />
         <ListRow left={<LuBarChart3 color={SUB} size={18} />} title="Thống kê" open={() => go({ name: "stats" })} />
@@ -1468,6 +1470,7 @@ export const TITLES: Record<Exclude<Page["name"], "home" | "game">, string> = {
   saves: "Save game",
   viet: "Việt hoá",
   store: "Tải game",
+  files: "Quản lý file",
   timeline: "Timeline",
   trophies: "Thành tựu",
   stats: "Thống kê",

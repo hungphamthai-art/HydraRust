@@ -176,7 +176,7 @@ fn system() -> &'static str {
 }
 
 /// This device, by the same id as in its saves' versions.
-pub(crate) fn device(folder: &Path) -> Result<Device> {
+pub fn device(folder: &Path) -> Result<Device> {
     let state: State = read_json(&folder.join("state.json"))?.unwrap_or_default();
     let own = folder.join(FOLDER).join("device");
     let id = if is_safe_id(&state.device_id) {
@@ -684,6 +684,7 @@ impl Games {
                 })
             });
             if let Some(game) = game
+                && !shortcuts::NOT_GAMES.contains(&game.title.as_str())
                 && !out.iter().any(|o| same_game(o, &game.title, game.steam))
             {
                 out.push(game);

@@ -4,4 +4,5 @@
 pub mod files;
 pub mod service;
 pub mod setup;
+pub mod shared;
 pub mod torrent;
