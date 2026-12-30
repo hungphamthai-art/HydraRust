@@ -7720,6 +7720,11 @@
     "later": "Maybe later"
   },
   "hub_saves": {
+    "setup_send": "Move Hydra to another device",
+    "setup_description": "Sends your download sources, the games in your library and your Real-Debrid account to the other device, through your own Drive. It takes them when the app opens there, and the copy in Drive is then deleted for good.",
+    "setup_confirm": "Send",
+    "setup_sent": "Sent {{sources}} sources and {{games}} games. Open the app on the other device.",
+    "setup_taken": "Received from {{device}}: {{sources}} sources, {{games}} games.",
     "live_checking": "Looking in Drive…",
     "live_scanning": "Looking for saves here…",
     "live_uploading": "Sending {{done}}/{{total}}: {{game}} ({{files}} files, {{size}})",

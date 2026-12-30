@@ -23,7 +23,7 @@ use crate::assets::icon;
 use crate::components::modal::{self, Confirm, ModalAnim, ModalSpec, modal_frame};
 use crate::components::segmented::segmented;
 use crate::components::switch::switch;
-use crate::components::{ButtonTheme, ScrollArea, button};
+use crate::components::{ButtonTheme, ScrollArea, button, toast};
 use crate::nav::NavEvent;
 use crate::services::file_dialog::FileDialog;
 use crate::services::hub_sync::{self, View, Work};
@@ -206,6 +206,39 @@ fn sign_in() {
     );
 }
 
+/// The sources, the library and the debrid accounts go to the other device.
+fn ask_setup(cx: &mut App) {
+    modal::confirm(
+        Confirm::new(
+            t("setup_send"),
+            t("setup_description"),
+            t("setup_confirm"),
+            t("cancel"),
+            false,
+            |_, _| {
+                crate::ui_thread::spawn(
+                    "send-setup",
+                    hub_sync::send_setup,
+                    |done, cx| match done {
+                        Ok((sources, games)) => toast::success(
+                            tr_with(
+                                "hub_saves.setup_sent",
+                                &[
+                                    ("sources", sources.to_string().into()),
+                                    ("games", games.to_string().into()),
+                                ],
+                            ),
+                            cx,
+                        ),
+                        Err(error) => toast::error(hub_sync::explain(&error), cx),
+                    },
+                );
+            },
+        ),
+        cx,
+    );
+}
+
 impl SavesPage {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let weak = cx.entity().downgrade();
@@ -297,6 +330,11 @@ impl SavesPage {
                             switch("saves-auto", view.auto, false)
                                 .on_click(|_, _, _| hub_sync::set_auto(!hub_sync::view().auto)),
                         ),
+                )
+                .child(
+                    button("saves-setup", ButtonTheme::Outline)
+                        .label(t("setup_send"))
+                        .on_click(|_, _, cx| ask_setup(cx)),
                 )
                 .child(
                     button("saves-sync", ButtonTheme::Primary)

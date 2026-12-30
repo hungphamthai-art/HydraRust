@@ -252,6 +252,7 @@ export function explain(error: string): string {
   if (error.includes("it was stopped")) return "Đã dừng. Bấm Cài lại thì tải tiếp từ chỗ cũ.";
   if (error.includes("leads out of the game")) return "Thư mục game có liên kết ra ngoài nên app không dám ghi.";
   if (error === "new-install") return "Bản cài mới có save riêng, khác save cũ. Chọn bản bạn muốn chơi tiếp.";
+  if (error.includes("isn't one game's own")) return "Thư mục này có thể chứa thứ khác nên app không dám xóa.";
   if (error.includes("two saves")) return "Có hai chỗ save giống nhau, hãy chọn một.";
   if (error.startsWith("rclone:")) return "Không vào được Google Drive.";
   if (error.startsWith("busy:")) return "Đang đồng bộ, thử lại sau.";

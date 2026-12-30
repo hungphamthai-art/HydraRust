@@ -103,7 +103,10 @@ export function Store() {
     setPart({ done: 0, total: 0 });
     const answer = await download().catch((error) => ({ error: String(error) }));
     setPart(undefined);
-    if (answer.error) say("Tải game", "Chưa tải xong. Bấm lại để tải tiếp.");
+    if (answer.error) {
+      const why = answer.error.replace(/^offline: /, "");
+      say("Tải game", why === "damaged" ? "File tải về bị hỏng, bấm lại để tải lại." : `Chưa tải xong: ${why}. Bấm lại để tải tiếp.`);
+    }
     await load();
   };
   const add = async (game: Installed) => {
@@ -154,8 +157,8 @@ export function Store() {
           </Button>
           <Button open={() => start(state.path, true)}>Mở app đầy đủ như PC</Button>
           <Text size={11} color={SUB} wrap>
-            Lần đầu: mở app đầy đủ, vào Cài đặt để thêm nguồn tải của bạn, hoặc thêm game có sẵn trong Thư viện. Bản này dùng
-            cảm ứng hay chuột của tay cầm. Tải xong app tự giải nén rồi mở trình cài; cài xong thì file cài tự xóa.
+            Lần đầu: trên PC mở Game Hub, trang Save game, bấm Chuyển Hydra sang máy khác. Mở app ở đây là có sẵn nguồn tải, thư
+            viện và Real-Debrid. Tải xong app tự giải nén rồi mở trình cài; cài xong thì file cài tự xóa.
           </Text>
           {state.newer && !loading && <Button open={get}>Cập nhật app lên {state.newer}</Button>}
         </>

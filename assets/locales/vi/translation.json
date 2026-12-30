@@ -1969,6 +1969,11 @@
     "try_again": "Thử lại"
   },
   "hub_saves": {
+    "setup_send": "Chuyển Hydra sang máy khác",
+    "setup_description": "Gửi nguồn tải, danh sách game trong thư viện và tài khoản Real-Debrid của bạn sang máy kia, qua Drive của bạn. Máy kia mở app là tự nhận, nhận xong thì bản trên Drive bị xóa hẳn.",
+    "setup_confirm": "Gửi",
+    "setup_sent": "Đã gửi {{sources}} nguồn tải và {{games}} game. Mở app trên máy kia để nhận.",
+    "setup_taken": "Đã nhận từ {{device}}: {{sources}} nguồn tải, {{games}} game.",
     "live_checking": "Đang xem trên Drive…",
     "live_scanning": "Đang tìm save trên máy…",
     "live_uploading": "Đang tải lên {{done}}/{{total}}: {{game}} ({{files}} file, {{size}})",

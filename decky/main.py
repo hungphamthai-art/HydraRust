@@ -24,6 +24,7 @@ import urllib.request
 import decky
 
 RELEASES = "https://github.com/hungphamthai-art/HydraRust/releases/latest/download"
+ALL_RELEASES = "https://api.github.com/repos/hungphamthai-art/HydraRust/releases?per_page=10"
 PROGRAMS = ("gamehub-sync", "rclone", "manifest.yaml")
 SIGN_IN_SECONDS = 600
 COMMAND_SECONDS = 900
@@ -509,12 +510,31 @@ class Plugin:
         return os.path.join(decky.DECKY_USER_HOME, ".local/share/gamehub/GameHub-x86_64.AppImage")
 
     @staticmethod
+    def _release_file(name):
+        """A small file of the newest release that has it: one part of a
+        release may have failed to build."""
+
+        def read(address, limit):
+            with urllib.request.urlopen(
+                address, timeout=20, context=Plugin._certificates()
+            ) as answer:
+                return json.loads(answer.read(limit))
+
+        try:
+            return read(f"{RELEASES}/{name}", 65536)
+        except urllib.error.HTTPError as problem:
+            if problem.code != 404:
+                raise
+        for release in read(ALL_RELEASES, 4 * 1024 * 1024):
+            for asset in release.get("assets", []):
+                if asset["name"] == name and not release.get("draft"):
+                    return read(asset["browser_download_url"], 65536)
+        raise OSError(f"no release has {name}")
+
+    @staticmethod
     def _store_feed():
-        with urllib.request.urlopen(
-            f"{RELEASES}/latest-linux.yml", timeout=20, context=Plugin._certificates()
-        ) as answer:
-            # JSON is YAML
-            feed = json.loads(answer.read(65536))
+        # JSON is YAML
+        feed = Plugin._release_file("latest-linux.yml")
         return {"version": feed["version"], **feed["files"][0]}
 
     async def store(self):
@@ -930,10 +950,7 @@ class Plugin:
 
     @staticmethod
     def _feed():
-        with urllib.request.urlopen(
-            f"{RELEASES}/latest-decky.json", timeout=20, context=Plugin._certificates()
-        ) as answer:
-            return json.loads(answer.read(65536))
+        return Plugin._release_file("latest-decky.json")
 
     @staticmethod
     def _certificates():
