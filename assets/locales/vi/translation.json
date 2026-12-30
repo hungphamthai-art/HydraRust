@@ -1969,6 +1969,12 @@
     "try_again": "Thử lại"
   },
   "hub_saves": {
+    "import": "Nhập save cũ",
+    "import_text": "Lấy save từ bản backup Ludusavi (.zip) cho game chưa có save. Game đã có save thì giữ nguyên.",
+    "import_choose": "Chọn file backup",
+    "import_working": "Đang đọc bản backup…",
+    "import_done": "Đã lấy save cho {{added}} game. {{kept}} game đã có sẵn nên giữ nguyên.",
+    "error_no_backup": "File này không có backup của Ludusavi.",
     "setup_send": "Chuyển Hydra sang máy khác",
     "setup_description": "Gửi nguồn tải, danh sách game trong thư viện và tài khoản Real-Debrid của bạn sang máy kia, qua Drive của bạn. Máy kia mở app là tự nhận, nhận xong thì bản trên Drive bị xóa hẳn.",
     "setup_confirm": "Gửi",

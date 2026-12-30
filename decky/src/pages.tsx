@@ -1,5 +1,5 @@
 import { ConfirmModal, Focusable, Navigation, SliderField, ToggleField, showModal } from "@decky/ui";
-import { callable } from "@decky/api";
+import { FileSelectionType, callable, openFilePicker } from "@decky/api";
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { FaCheck, FaExclamation, FaGoogleDrive } from "react-icons/fa";
@@ -26,6 +26,7 @@ import { removeGame } from "./remove";
 import { plain } from "./steamtime";
 import {
   change,
+  notify,
   entriesOf,
   games,
   level,
@@ -417,6 +418,7 @@ export function Home({ go, updates }: { go: Go; updates: Updating }) {
       </Focusable>
       <NewVersion {...updates} />
       <FindCard done={loadSaves} />
+      <ImportCard />
       <Front go={go} />
       <Person go={go} />
       <Focusable style={{ display: "flex", gap: "8px" }}>
@@ -673,6 +675,61 @@ function Shares({ list }: { list: { name: string; playedMs: number }[] }) {
 }
 
 // ---- saves
+
+interface Imported {
+  added?: string[];
+  kept?: string[];
+  error?: string;
+}
+const importSaves = callable<[path: string], Imported>("import_saves");
+
+/** The saves of a Ludusavi backup, for the games that have none. */
+function ImportCard() {
+  const [working, setWorking] = useState(false);
+  const [done, setDone] = useState<Imported>();
+  const take = async () => {
+    const file = await openFilePicker(FileSelectionType.FILE, "/home", true, true, undefined, ["zip"]).catch(
+      () => null,
+    );
+    if (!file) return;
+    setWorking(true);
+    const answer: Imported = await importSaves(file.realpath || file.path).catch((error) => ({ error: String(error) }));
+    setDone(answer);
+    setWorking(false);
+    if (answer.added?.length) {
+      notify("save", "Đã nhập save cũ", `${answer.added.length} game. Game nào cài trên máy là có save.`);
+    }
+    await loadSaves();
+  };
+  return (
+    <>
+      <Button disabled={working} open={take}>
+        {working ? "Đang đọc bản backup" : "Nhập save cũ (Ludusavi)"}
+      </Button>
+      {done && !working && (
+        <Card>
+          <Text size={13} bold wrap>
+            {done.error
+              ? explain(done.error)
+              : done.added?.length
+                ? `Đã lấy save cho ${done.added.length} game`
+                : "Không có game nào cần lấy save"}
+          </Text>
+          {!done.error && (
+            <Text size={12} color={SUB} wrap>
+              {[
+                done.added?.join(", "),
+                done.kept?.length ? `Giữ nguyên ${done.kept.length} game đã có save.` : "",
+              ]
+                .filter(Boolean)
+                .join(". ")}
+            </Text>
+          )}
+        </Card>
+      )}
+    </>
+  );
+}
 
 export function Saves({ go }: { go: Go }) {
   const [filter, setFilter] = useState<"all" | "look" | "none">("all");

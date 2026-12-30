@@ -170,6 +170,18 @@ fn a_save_is_found_while_playing_whatever_its_name() {
     assert!(!finder.note(std::slice::from_ref(&before), true));
     assert!(finder.look().is_empty());
 
+    // its installer runs under its name first, and isn't it
+    let setup = Path::new("/mnt/games/repack/setup.exe");
+    let helper = Path::new("/mnt/games/repack/language.exe");
+    let installing = [
+        before.clone(),
+        process(5, setup, Some(deck.prefix())),
+        process(6, helper, Some(deck.prefix())),
+        process(7, Path::new("C:/users/x/Temp/is-1AB2C.tmp"), None),
+    ];
+    assert!(!finder.note(&installing, true));
+    assert!(finder.look().is_empty());
+
     let game = [before, process(2, &deck.exe(), Some(deck.prefix()))];
     assert!(finder.note(&game, false));
     let odd = deck.user().join("AppData/Roaming/xk12_q");

@@ -27,7 +27,32 @@ env:
   ABOUT_VERSION: "0.9.3"
 
 jobs:
+  # a change to the Decky plugin's pages alone needs no new apps: they keep
+  # the version they have
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      app: ${{ steps.look.outputs.app }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - id: look
+        run: |
+          app=true
+          last="$(git tag --list 'v1.0.*' --merged HEAD --sort=-v:refname | head -1)"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$last" ] &&
+            ! git diff --name-only "$last" HEAD | grep -qvE '^(decky|docs)/|\.md$'; then
+            app=false
+          fi
+          echo "since $last: app=$app"
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+
   windows:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
     runs-on: windows-2025
     timeout-minutes: 240
     defaults:
@@ -39,6 +64,16 @@ jobs:
       - uses: ./.github/actions/windows-deps
       - name: Service addresses
         run: Copy-Item .env.gamehub .env
+      # hydra-gpui is most of the build: see the file
+      - name: Cargo settings
+        shell: bash
+        run: printf '\n' >> .cargo/config.toml && cat .github/cargo/per-commit.toml >> .cargo/config.toml
+      - name: Cache the dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: hub-windows-${{ hashFiles('Cargo.toml') }}
+          cache-bin: false
+          cache-on-failure: true
       - name: Install cargo-about
         env:
           CARGO_ABOUT_SHA256: 9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02
@@ -59,6 +94,8 @@ jobs:
           path: dist/*.zip
 
   linux:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
     runs-on: ubuntu-24.04
     container: ubuntu:24.04
     timeout-minutes: 240
@@ -79,6 +116,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Service addresses
         run: cp .env.gamehub .env
+      # hydra-gpui is most of the build: see the file
+      - name: Cargo settings
+        shell: bash
+        run: printf '\n' >> .cargo/config.toml && cat .github/cargo/per-commit.toml >> .cargo/config.toml
+      - name: Cache the dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: hub-linux-${{ hashFiles('Cargo.toml') }}
+          cache-bin: false
+          cache-on-failure: true
       - name: Install packaging tools
         env:
           LINUXDEPLOY_SHA256: c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
@@ -117,6 +164,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: pip install --break-system-packages "ziglang==0.14.1" "cargo-zigbuild==0.20.1"
+      - name: Cache the dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: hub-decky-${{ hashFiles('Cargo.toml') }}
+          cache-bin: false
       - run: cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.31 -p hub-sync
       - name: The store (built on this Ubuntu, Bazzite's libraries are newer)
         run: |
@@ -139,9 +191,11 @@ jobs:
           path: dist/*.zip
 
   release:
-    needs: [windows, linux, decky]
+    needs: [changes, windows, linux, decky]
     # Windows alone is worth a release: a failed Linux build doesn't hold it
-    if: always() && needs.windows.result == 'success' && github.ref == 'refs/heads/gamehub/main'
+    if: >-
+      always() && github.ref == 'refs/heads/gamehub/main' && (needs.windows.result == 'success' ||
+      needs.changes.outputs.app == 'false' && needs.decky.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -155,7 +209,7 @@ jobs:
         run: |
           gh run download "$GITHUB_RUN_ID" --dir artifacts
           mkdir release
-          mv artifacts/gamehub-windows-x64/*.zip release/GameHub-windows-x64.zip
+          mv artifacts/gamehub-windows-x64/*.zip release/GameHub-windows-x64.zip || true
           mv artifacts/gamehub-linux-x86_64/*.AppImage release/GameHub-x86_64.AppImage || true
           mv artifacts/gamehub-decky/*.zip release/GameHub-Decky.zip || true
       - name: Release
@@ -165,6 +219,12 @@ jobs:
           tag="v$GAMEHUB_VERSION"
           python3 tools/release/hub_feed.py release --version "$GAMEHUB_VERSION" \
             --base-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag"
+          # what wasn't built stays at the version it has: its feed names the
+          # release it is in
+          for feed in latest.yml latest-linux.yml latest-decky.json; do
+            [ -f "release/$feed" ] || gh release download --pattern "$feed" --dir release || true
+          done
+          test -f release/latest.yml
           git log -1 --format=%B > notes.md
           # a release half uploaded once kept its place as the newest
           for try in 1 2 3 4 5; do

@@ -706,3 +706,62 @@ fn a_games_own_folders_are_looked_through() {
         assert!(!report.without_saves.contains(&"ELDEN RING".to_string()));
     }
 }
+
+/// What Spotify's own browser writes while a game runs is not its save.
+#[test]
+fn another_programs_browser_is_not_the_games_save() {
+    use hub_discovery::learn::{Root, is_everyday};
+    use hub_discovery::manifest::Os;
+    use hub_discovery::process::{Role, role};
+    let home = tempfile::tempdir().unwrap();
+    let local = home.path().join("AppData/Local");
+    let saved = home.path().join("Saved Games");
+    let spotify = local.join("Packages/SpotifyAB.SpotifyMusic_zpdnekdrzrea0/LocalState");
+    let game = saved.join("CD Projekt Red/Cyberpunk 2077");
+    for folder in [&spotify, &game] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let root = |path: &std::path::Path, portable: &str| Root {
+        path: path.into(),
+        portable: portable.into(),
+        os: Os::Windows,
+        own: false,
+    };
+    let roots = [
+        root(&local, "<winLocalAppData>"),
+        root(&saved, "<winSavedGames>"),
+    ];
+    let before = Snapshot::take(&roots);
+    let put = |path: std::path::PathBuf| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "x").unwrap();
+    };
+    put(spotify.join("WebView2/EBWebView/Local State"));
+    put(spotify.join("WebView2/EBWebView/Default/EdgeSessions/SessionRestoreLog"));
+    put(local.join("Other/WebView2/EBWebView/Default/History"));
+    put(local.join("Edge Things/History"));
+    put(game.join("EnabledMods.json"));
+    let names = ["Cyberpunk 2077".to_string(), "msedgewebview2".to_string()];
+    let look = || {
+        let found = changes(&before, &Snapshot::take(&roots));
+        analyze(&found, &roots, &names, &Default::default()).candidates
+    };
+    assert!(look().is_empty(), "{:#?}", look());
+    put(game.join("ManualSave-0/sav.dat"));
+    let found = look();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].path.starts_with(&game));
+
+    assert_eq!(role("msedgewebview2.exe"), Role::Helper);
+    assert_eq!(role("Cyberpunk2077.exe"), Role::Other);
+    let path = std::path::Path::new;
+    assert!(is_everyday(path(
+        r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\msedgewebview2.exe"
+    )));
+    assert!(!is_everyday(path(
+        r"D:\Games\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe"
+    )));
+    assert!(!is_everyday(path(
+        r"D:\Steam\steamapps\common\Hades\Hades.exe"
+    )));
+}

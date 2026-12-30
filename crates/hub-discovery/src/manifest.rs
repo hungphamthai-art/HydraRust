@@ -38,7 +38,7 @@ pub struct Game {
     pub has_registry: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Manifest {
     pub games: Vec<Game>,
     steam: HashMap<u64, usize>,

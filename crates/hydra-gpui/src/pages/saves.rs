@@ -206,6 +206,53 @@ fn sign_in() {
     );
 }
 
+/// The saves of a Ludusavi backup, for the games that have none.
+fn ask_import(cx: &mut App) {
+    modal::confirm(
+        Confirm::new(
+            t("import"),
+            t("import_text"),
+            t("import_choose"),
+            t("cancel"),
+            false,
+            |_, _| {
+                let title = app::tr_string("hub_saves.import_choose");
+                ui_thread::spawn(
+                    "import-saves",
+                    move || {
+                        FileDialog::new()
+                            .set_title(title)
+                            .add_filter("Zip", &["zip"])
+                            .pick_file()
+                    },
+                    |file, cx| {
+                        let Some(file) = file else { return };
+                        toast::success(t("import_working"), cx);
+                        ui_thread::spawn(
+                            "import-saves",
+                            move || hub_sync::import(&file),
+                            |done, cx| match done {
+                                Ok(done) => toast::success(
+                                    tr_with(
+                                        "hub_saves.import_done",
+                                        &[
+                                            ("added", done.added.len().to_string().into()),
+                                            ("kept", done.kept.len().to_string().into()),
+                                        ],
+                                    ),
+                                    cx,
+                                ),
+                                Err(error) => toast::error(hub_sync::explain(&error), cx),
+                            },
+                        );
+                    },
+                );
+            },
+        ),
+        cx,
+    );
+}
+
 /// The sources, the library and the debrid accounts go to the other device.
 fn ask_setup(cx: &mut App) {
     modal::confirm(
@@ -330,6 +377,11 @@ impl SavesPage {
                             switch("saves-auto", view.auto, false)
                                 .on_click(|_, _, _| hub_sync::set_auto(!hub_sync::view().auto)),
                         ),
+                )
+                .child(
+                    button("saves-import", ButtonTheme::Outline)
+                        .label(t("import"))
+                        .on_click(|_, _, cx| ask_import(cx)),
                 )
                 .child(
                     button("saves-setup", ButtonTheme::Outline)

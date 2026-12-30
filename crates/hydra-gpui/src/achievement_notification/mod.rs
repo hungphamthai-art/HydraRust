@@ -488,6 +488,46 @@ fn screenshot_card(toast: &crate::screenshots::ToastContent) -> CardData {
     }
 }
 
+/// What Game Hub has to say while a game may be on the screen: over the game,
+/// in the app's own window. Windows holds its notifications back while one
+/// plays full screen. `fallback` says it where that window isn't used.
+pub fn notice(
+    title: String,
+    text: String,
+    warn: bool,
+    fallback: impl FnOnce() + 'static,
+    cx: &mut App,
+) {
+    if !windowed() || !custom_enabled() {
+        return fallback();
+    }
+    let card = CardData {
+        title: title.into(),
+        description: text.into(),
+        icon: None,
+        hidden: false,
+        rare: false,
+        platinum: false,
+        points: None,
+        variant: Some(if warn { "notice-warn" } else { "notice" }),
+    };
+    // where notifications are on Windows and in Steam, unless the user
+    // chose a place
+    let place = crate::services::prefs::get()
+        .get("achievementCustomNotificationPosition")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("bottom-right")
+        .to_string();
+    push_batch(
+        &place,
+        vec![(card, String::new())],
+        Box::new(move |_, _, _| fallback()),
+        Delivery::WindowOrGame,
+        cx,
+    );
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Delivery {
     Any,
@@ -531,7 +571,10 @@ fn push_batch(
     let size = (64.0 * app::scale()).ceil() as u32;
     entity.update(cx, |o, cx| {
         o.host = Some(host);
-        o.position = position.to_string();
+        // the window stands where the first card opened it
+        if starts_run {
+            o.position = position.to_string();
+        }
         o.next_batch += 1;
         let batch = o.next_batch;
         o.batches.insert(
@@ -782,6 +825,7 @@ impl Overlay {
                 break;
             }
             let t = now.duration_since(started).as_secs_f32() * 1000.0;
+            let t = self.queue.front().map_or(t, |item| item.data.clock(t));
             // the closing done: the next one starts at once
             if self.pinned.is_none() && t >= SHOWN + CLOSING {
                 self.finish_current();
@@ -802,9 +846,10 @@ impl Overlay {
             return None;
         };
         self.painted = true;
-        let t = self
-            .pinned
-            .unwrap_or_else(|| now.duration_since(started).as_secs_f32() * 1000.0);
+        let t = self.pinned.unwrap_or_else(|| {
+            item.data
+                .clock(now.duration_since(started).as_secs_f32() * 1000.0)
+        });
         let measured = *item
             .measured
             .get_or_insert_with(|| card::measure(&item.data, window));

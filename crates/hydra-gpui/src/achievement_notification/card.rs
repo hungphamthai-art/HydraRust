@@ -26,6 +26,8 @@ pub const EXPANDED: f32 = 320.0;
 pub(super) const OPENING: f32 = 1_800.0;
 /// How long a card shows before it closes (ms).
 pub const SHOWN: f32 = 4_000.0;
+/// How much longer a notice stays.
+const NOTICE_LONGER: f32 = 3_000.0;
 /// How long the closing lasts (ms).
 pub const CLOSING: f32 = 450.0;
 pub const WIDTH: f32 = 360.0;
@@ -206,7 +208,8 @@ pub struct CardData {
     /// "+2440"; None: no chip
     pub points: Option<SharedString>,
     /// A screenshot toast: "screenshot" | "screenshot-error" (the camera or
-    /// alert glyph in a tinted box, no trophy overlay, no sound).
+    /// alert glyph in a tinted box, no trophy overlay, no sound), or what
+    /// Game Hub has to say: "notice" | "notice-warn".
     pub variant: Option<&'static str>,
 }
 
@@ -217,7 +220,25 @@ impl CardData {
 
     /// --screenshot-error: the description clamps at 3 lines, else 2.
     fn description_max_lines(&self) -> usize {
-        if self.is_screenshot_error() { 3 } else { 2 }
+        if self.is_screenshot_error() || self.is_notice() {
+            3
+        } else {
+            2
+        }
+    }
+
+    pub(super) fn is_notice(&self) -> bool {
+        self.variant.is_some_and(|v| v.starts_with("notice"))
+    }
+
+    /// Where the animation is after `ms`: a notice is a sentence to read,
+    /// so it stands still longer.
+    pub(super) fn clock(&self, ms: f32) -> f32 {
+        if self.is_notice() && ms > OPENING {
+            (ms - NOTICE_LONGER).max(OPENING)
+        } else {
+            ms
+        }
     }
 }
 
@@ -686,7 +707,13 @@ pub fn render(
         // its 0.16 tint
         _ if data.variant.is_some() => {
             let error = data.is_screenshot_error();
-            let color = if error { theme::ERROR } else { theme::MUTED };
+            let warn = data.variant == Some("notice-warn");
+            let color = match () {
+                () if error => theme::ERROR,
+                () if warn => theme::WARNING,
+                () if data.is_notice() => theme::SUCCESS,
+                () => theme::MUTED,
+            };
             div()
                 .size_full()
                 .flex()
@@ -699,8 +726,10 @@ pub fn render(
                 })
                 .child(
                     svg()
-                        .path(icon(if error {
+                        .path(icon(if error || warn {
                             "alert-24"
+                        } else if data.is_notice() {
+                            "bp-cloud-check"
                         } else {
                             "device-camera-24"
                         }))

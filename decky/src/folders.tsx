@@ -3,7 +3,7 @@ import { callable } from "@decky/api";
 import { useEffect, useState } from "react";
 import { LuArchive, LuCornerLeftUp, LuFile, LuFolder, LuFolderPlus, LuGamepad2, LuHardDrive, LuPlay, LuTrash2 } from "react-icons/lu";
 
-import { addGame, ask, runInstaller, runProgram } from "./install";
+import { addGame, ask, openInstaller, runProgram } from "./install";
 import type { StoreGame } from "./install";
 import { Art, Button, Card, Empty, GREEN, Head, List, ListRow, Meter, SUB, Text, line } from "./kit";
 import { explain, say, size } from "./shared";
@@ -97,7 +97,7 @@ function RunFile({ entry, closeModal }: { entry: Entry; closeModal?: () => void 
       {game ? (
         <Focusable style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "10px" }}>
           <div>{game.title}</div>
-          <DialogButton onClick={() => run((one) => runInstaller(one, entry.path))}>Đây là file cài: mở trình cài</DialogButton>
+          <DialogButton onClick={() => run(async (one) => void openInstaller(one, entry.path))}>Đây là file cài: mở trình cài</DialogButton>
           <DialogButton
             onClick={() =>
               run(async (one) => {

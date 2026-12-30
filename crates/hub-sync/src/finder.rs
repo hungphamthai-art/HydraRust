@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use hub_discovery::classify::{Tags, classify, looks_like_save};
 use hub_discovery::learn::{
-    Candidate, Reason, Root, Snapshot, analyze, changes, is_noise, location, roots,
+    Candidate, Reason, Root, Snapshot, analyze, changes, is_everyday, is_noise, location, roots,
 };
 use hub_discovery::machine::{Machine, install_root, is_shared, prefix_environments};
 use hub_discovery::manifest::{Os, normalize};
@@ -261,7 +261,13 @@ impl Finder {
             && if cfg!(windows) {
                 process.executable.as_deref().is_some_and(|e| {
                     let path = e.to_string_lossy().to_lowercase();
-                    !path.contains("\\windows\\") && !path.contains("\\program files\\")
+                    !path.contains("\\windows\\")
+                        && !path.contains("\\program files\\")
+                        && !is_everyday(e)
+                        // where it is installed is known: a copy elsewhere
+                        // has its name
+                        && (self.folders.is_empty()
+                            || normalize(&path).contains(&normalize(&self.title)))
                 })
             } else {
                 process.prefix.is_some()
@@ -275,11 +281,8 @@ impl Finder {
     /// Whether the game runs; remembers what it writes. Cheap: no folder is
     /// read. `guess`: a new program is the game.
     pub fn note(&mut self, processes: &[Process], guess: bool) -> bool {
-        let game: Vec<Process> = processes
-            .iter()
-            .filter(|p| self.is_the_game(p, guess))
-            .cloned()
-            .collect();
+        let mut game = process::without_installs(processes);
+        game.retain(|p| self.is_the_game(p, guess));
         for process in &game {
             if let Some(prefix) = &process.prefix
                 && self.prefix.as_ref() != Some(prefix)
@@ -375,7 +378,7 @@ impl Finder {
                 }),
             }
         }
-        out.sort_by_key(|f| !f.likely);
+        only_the_best(&mut out);
         out
     }
 
@@ -412,6 +415,15 @@ impl Finder {
         }
         out
     }
+}
+
+/// The likely ones first; with one of them, what nothing speaks for but the
+/// time it changed is only in the way.
+fn only_the_best(found: &mut Vec<Found>) {
+    if found.iter().any(|f| f.likely) {
+        found.retain(|f| f.likely || f.looks);
+    }
+    found.sort_by_key(|f| !f.likely);
 }
 
 fn likely(found: &Candidate) -> bool {

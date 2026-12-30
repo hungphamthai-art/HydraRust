@@ -22,6 +22,7 @@ pub mod companion;
 pub mod engine;
 pub mod finder;
 pub mod handover;
+pub mod import;
 pub mod model;
 pub mod patches;
 pub mod place;

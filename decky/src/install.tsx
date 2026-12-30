@@ -1,9 +1,10 @@
+import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { DialogButton, Focusable, ModalRoot, Navigation, showModal, staticClasses } from "@decky/ui";
-import { addEventListener, callable, removeEventListener } from "@decky/api";
+import { FileSelectionType, addEventListener, callable, openFilePicker, removeEventListener } from "@decky/api";
 
 import { RUNNER_NAME, notify } from "./data";
 import { shortcutOf } from "./kit";
-import { explain, say } from "./shared";
+import { explain, say, size } from "./shared";
 
 /**
  * From a finished download to a game in Steam. Steam runs the installer, with
@@ -26,6 +27,8 @@ interface Plan {
 interface Job extends StoreGame {
   app: number;
   since: number;
+  /** The folder it was told to install into, without questions. */
+  to?: string;
 }
 type Pictures = Partial<Record<"tall" | "hero" | "logo" | "wide", [data: string, kind: "jpg" | "png"]>>;
 
@@ -73,8 +76,10 @@ async function useProton(id: number): Promise<void> {
   }
 }
 
+const QUIET = "/SUPPRESSMSGBOXES";
+
 /** The game's place in Steam, made when there is none; it runs `program`. */
-async function shortcut(name: string, program: string, known?: number): Promise<number> {
+async function shortcut(name: string, program: string, known?: number, options?: string): Promise<number> {
   const { Apps } = steam();
   let id = known ?? shortcutOf(name);
   if (!id) {
@@ -86,6 +91,13 @@ async function shortcut(name: string, program: string, known?: number): Promise<
   }
   Apps.SetShortcutExe(id, quoted(program));
   Apps.SetShortcutStartDir(id, quoted(folder(program)));
+  // a game never starts with what its installer was told
+  const before: string = (window as any).appDetailsStore?.GetAppDetails?.(id)?.strLaunchOptions ?? "";
+  const stale = before.includes(QUIET) || jobs().some((one) => one.app === id && one.to);
+  if (options !== undefined || stale) {
+    Apps.SetAppLaunchOptions(id, options ?? "");
+    Apps.SetShortcutLaunchOptions?.(id, options ?? "");
+  }
   await wait(500);
   return id;
 }
@@ -127,7 +139,7 @@ function Programs(props: { game: StoreGame; list: string[]; closeModal?: () => v
     <ModalRoot closeModal={props.closeModal}>
       <div className={staticClasses.Title}>File nào mở {props.game.title}?</div>
       <div style={{ fontSize: "13px", margin: "4px 0 10px" }}>File lớn nhất ở trên cùng, thường là đúng.</div>
-      <Focusable style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+      <Rows>
         {props.list.map((path) => (
           <DialogButton
             key={path}
@@ -143,19 +155,115 @@ function Programs(props: { game: StoreGame; list: string[]; closeModal?: () => v
             <div style={{ fontSize: "11px", opacity: 0.7, overflowWrap: "anywhere" }}>{folder(path)}</div>
           </DialogButton>
         ))}
-      </Focusable>
+      </Rows>
     </ModalRoot>
+  );
+}
+
+/** A long list goes along with what the stick or the D-pad is on. */
+function Rows({ children, style }: { children: ReactNode; style?: CSSProperties }) {
+  return (
+    <Focusable
+      style={{ display: "flex", flexDirection: "column", gap: "6px", maxHeight: "52vh", overflowY: "auto", ...style }}
+      onFocusCapture={(event: any) => event.target?.scrollIntoView?.({ block: "nearest", behavior: "smooth" })}
+    >
+      {children}
+    </Focusable>
   );
 }
 
 const pick = (game: StoreGame, list: string[]) => showModal(<Programs game={game} list={list} />);
 
-export async function runInstaller(game: StoreGame, installer: string): Promise<void> {
-  const app = await shortcut(game.title, installer);
-  setJobs([...jobs().filter((one) => one.objectId !== game.objectId), { ...game, app, since: Date.now() }]);
+async function runInstaller(game: StoreGame, installer: string, alone?: { to: string; args: string }): Promise<void> {
+  const app = await shortcut(game.title, installer, undefined, alone?.args ?? "");
+  const job: Job = { ...game, app, since: Date.now(), to: alone?.to };
+  setJobs([...jobs().filter((one) => one.objectId !== game.objectId), job]);
   Navigation.CloseSideMenus();
   steam().Apps.RunGame(gameId(app), "", -1, 100);
+  say(
+    game.title,
+    alone
+      ? "Đang tự cài. Bạn không cần bấm gì, xong app sẽ báo."
+      : "Giữ nút Steam (hoặc PS, Xbox): cần phải là chuột, R2 là bấm, thêm X hoặc ô vuông là bàn phím.",
+  );
 }
+
+interface Place {
+  path: string;
+  free?: number;
+}
+
+/** Where to install, picked with the controller; the installer then asks
+ * nothing. */
+function Setup(props: { game: StoreGame; installer: string; closeModal?: () => void }) {
+  const [places, setPlaces] = useState<Place[]>([]);
+  const [can, setCan] = useState<boolean>();
+  useEffect(() => {
+    ask("unattended", { installer: props.installer, title: props.game.title })
+      .then((answer) => setCan(!!answer?.can))
+      .catch(() => setCan(false));
+    ask("state", {})
+      .then((state) => setPlaces(state?.places ?? []))
+      .catch(() => undefined);
+  }, []);
+  const alone = async (to: string) => {
+    props.closeModal?.();
+    try {
+      const answer = await ask("unattended", { installer: props.installer, title: props.game.title, to });
+      if (answer?.args) await runInstaller(props.game, props.installer, answer);
+      else say(props.game.title, explain(answer?.error ?? "Trình cài này không tự chạy được."));
+    } catch (error) {
+      say(props.game.title, `Không mở được trình cài: ${error}`);
+    }
+  };
+  const other = async () => {
+    const start = places[0]?.path.split("/").slice(0, -2).join("/") || "/home";
+    const chosen = await openFilePicker(FileSelectionType.FOLDER, start, false, true).catch(() => null);
+    if (chosen) await alone(chosen.realpath || chosen.path);
+  };
+  const small = { fontSize: "11px", opacity: 0.7, overflowWrap: "anywhere" } as const;
+  return (
+    <ModalRoot closeModal={props.closeModal}>
+      <div className={staticClasses.Title}>Cài {props.game.title}</div>
+      <div style={{ fontSize: "13px", margin: "4px 0 10px" }}>
+        {can === undefined
+          ? "Đang xem trình cài…"
+          : can
+            ? "Chọn chỗ cài. Trình cài sẽ tự chạy hết, không cần chuột."
+            : "Trình cài này không tự chạy được. Mở nó rồi giữ nút Steam (hoặc PS, Xbox): cần phải là chuột, R2 là bấm."}
+      </div>
+      <Rows>
+        {can &&
+          places.map((place) => (
+            <DialogButton key={place.path} style={{ textAlign: "left" }} onClick={() => alone(place.path)}>
+              <div>{place.path.startsWith("/home/") || place.path.startsWith("/var/home/") ? "Ổ trong máy" : "Ổ gắn ngoài"}{place.free ? `, còn ${size(place.free)}` : ""}</div>
+              <div style={small}>{place.path}</div>
+            </DialogButton>
+          ))}
+        {can && (
+          <DialogButton style={{ textAlign: "left" }} onClick={other}>
+            Thư mục khác
+          </DialogButton>
+        )}
+        <DialogButton
+          style={{ textAlign: "left" }}
+          onClick={() => {
+            props.closeModal?.();
+            runInstaller(props.game, props.installer).catch((error) =>
+              say(props.game.title, `Không mở được trình cài: ${error}`),
+            );
+          }}
+        >
+          <div>Mở trình cài</div>
+          <div style={small}>Tự bấm từng bước trong cửa sổ của nó</div>
+        </DialogButton>
+      </Rows>
+    </ModalRoot>
+  );
+}
+
+export const openInstaller = (game: StoreGame, installer: string) =>
+  showModal(<Setup game={game} installer={installer} />);
 
 /** Runs any program, in a prefix that all of them share. */
 export async function runProgram(program: string): Promise<void> {
@@ -173,7 +281,7 @@ function Files(props: { game: StoreGame; list: File[]; closeModal?: () => void }
     props.closeModal?.();
     try {
       if (installer) {
-        await runInstaller(props.game, path);
+        openInstaller(props.game, path);
         return;
       }
       const answer: Plan = await ask("choose", { ...props.game, program: path });
@@ -186,7 +294,7 @@ function Files(props: { game: StoreGame; list: File[]; closeModal?: () => void }
   return (
     <ModalRoot closeModal={props.closeModal}>
       <div className={staticClasses.Title}>Chọn file của {props.game.title}</div>
-      <Focusable style={{ display: "flex", flexDirection: "column", gap: "6px", marginTop: "8px" }}>
+      <Rows style={{ marginTop: "8px" }}>
         {props.list.map((file) => (
           <DialogButton key={file.path} style={{ textAlign: "left" }} onClick={() => run(file)}>
             <div>
@@ -196,7 +304,7 @@ function Files(props: { game: StoreGame; list: File[]; closeModal?: () => void }
             <div style={{ fontSize: "11px", opacity: 0.7, overflowWrap: "anywhere" }}>{folder(file.path)}</div>
           </DialogButton>
         ))}
-      </Focusable>
+      </Rows>
     </ModalRoot>
   );
 }
@@ -226,7 +334,7 @@ export async function install(game: StoreGame): Promise<void> {
       else say(game.title, "Không thấy file cài hay file chạy nào trong bản tải này.");
       return;
     }
-    await runInstaller(game, plan.installer);
+    openInstaller(game, plan.installer);
   } catch (error) {
     say(game.title, `Không mở được trình cài: ${error}`);
   }
@@ -242,7 +350,13 @@ export async function finish(job: Job): Promise<void> {
   } else if (answer.programs?.length) {
     pick(job, answer.programs);
   } else {
-    notify("warn", job.title, "Chưa thấy game được cài. Nếu lỡ thoát trình cài, mở Tải game rồi bấm Cài.");
+    notify(
+      "warn",
+      job.title,
+      job.to
+        ? "Trình cài không tự cài được. Mở Tải game, bấm Cài rồi chọn Mở trình cài."
+        : "Chưa thấy game được cài. Nếu lỡ thoát trình cài, mở Tải game rồi bấm Cài.",
+    );
   }
 }
 

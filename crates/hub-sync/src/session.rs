@@ -331,6 +331,45 @@ impl Session {
         Ok(outcome)
     }
 
+    /// Sends the save of a game that runs: the computer may be switched off
+    /// or put to sleep without the game being closed. `since`: when it was
+    /// started. True when there was something new.
+    pub fn send_playing(&mut self, game: &str, since: u64) -> Result<bool> {
+        let outcome = self.with_engine(|engine| {
+            let time = format!("{since}-{}", engine.state.device_id);
+            engine.state.playing.insert(game.into(), time);
+            engine.while_playing = true;
+            engine.sync(Some(game), true)
+        })?;
+        self.remember(&outcome, Some(game))?;
+        match outcome.offline {
+            Some(error) => Err(error),
+            None => Ok(!outcome.uploaded.is_empty()),
+        }
+    }
+
+    /// Takes the saves of a Ludusavi backup, unpacked in `backup`, for the
+    /// games that have none here or in the cloud.
+    pub fn import(&mut self, backup: &Path) -> Result<crate::import::Imported> {
+        let store = self.open_store()?;
+        // what is here now, also what isn't synced
+        let here = self.sync(None, false)?;
+        if let Some(error) = here.offline {
+            return Err(format!("offline: {error}"));
+        }
+        let has = |game: &str| {
+            here.games
+                .iter()
+                .any(|g| g.game == game && (g.local_files > 0 || !g.versions.is_empty()))
+        };
+        let work = self.folder.join("import");
+        let _ = std::fs::remove_dir_all(&work);
+        let manifest = self.manifest.as_ref().ok_or("no game list")?;
+        let done = crate::import::import(backup, &work, store.as_ref(), manifest, &has);
+        let _ = std::fs::remove_dir_all(&work);
+        done
+    }
+
     /// Only what was played: right after a game.
     pub fn sync_history(&self) -> Result<bool> {
         play::sync(&self.folder, self.open_store()?.as_ref())
@@ -377,6 +416,12 @@ impl Session {
     /// Which prefix's save is this game's, when several have one.
     pub fn use_copy(&mut self, game: &str, prefix: &Path) -> Result<()> {
         self.with_engine(|engine| {
+            if let Some(name) = prefix.file_name().map(|n| n.to_string_lossy())
+                && hub_discovery::expand::is_account_id(&name)
+                && !prefix.join("drive_c").is_dir()
+            {
+                return engine.use_account(game, &name);
+            }
             engine.state.copies.insert(game.into(), prefix.into());
             engine.state.chosen_now.insert(game.into());
             engine.state.confirmed.insert(game.into());

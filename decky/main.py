@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 import decky
 
@@ -88,6 +89,28 @@ def forms(title):
         if form and form not in out:
             out.append(form)
     return out
+
+
+def _unzip(path, folder):
+    """Unpacks a .zip with the files' own times. extract() keeps every name
+    inside the folder."""
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    with zipfile.ZipFile(path) as archive:
+        entries = [one for one in archive.infolist() if not one.is_dir()]
+        if len(entries) > 100_000 or sum(one.file_size for one in entries) > 20 << 30:
+            raise ValueError("too big")
+        for one in entries:
+            target = archive.extract(one, folder)
+            with contextlib.suppress(ValueError, OverflowError, OSError):
+                when = time.mktime((*one.date_time, 0, 0, -1))
+                os.utime(target, (when, when))
+    # the program that reads it runs as the user
+    with contextlib.suppress(OSError, AttributeError):
+        home = os.stat(decky.DECKY_USER_HOME)
+        for root, _, files in os.walk(folder):
+            for name in (root, *(os.path.join(root, file) for file in files)):
+                os.chown(name, home.st_uid, home.st_gid)
 
 
 class Plugin:
@@ -844,6 +867,24 @@ class Plugin:
     async def folders(self, game: str, paths: list):
         """The folders and files that are the game's save; [] finds them."""
         return await self._then_look(await self._run("folders", game, *paths), game)
+
+    async def import_saves(self, path: str):
+        """Takes the saves of a Ludusavi backup (a .zip or its folder) for the
+        games that have none; {"added": [...], "kept": [...], ...}."""
+        if os.path.isdir(path):
+            return await self._run("import", path, seconds=SYNC_SECONDS)
+        folder = os.path.join(decky.DECKY_USER_HOME, ".config/gamehub/import-backup")
+        try:
+            await asyncio.to_thread(_unzip, path, folder)
+            answer = await self._run("import", folder, seconds=SYNC_SECONDS)
+        except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
+            answer = {"error": f"zip: {error}"}
+        finally:
+            await asyncio.to_thread(shutil.rmtree, folder, True)
+        if not answer.get("error") and answer.get("added"):
+            # they go to the games that are installed here
+            asyncio.create_task(self._run("sync", seconds=SYNC_SECONDS))
+        return answer
 
     async def use_copy(self, game: str, prefix: str):
         return await self._then_look(await self._run("copy", game, prefix), game)

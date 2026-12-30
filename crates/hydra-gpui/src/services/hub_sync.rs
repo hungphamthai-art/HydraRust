@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use hub_discovery::machine::{LibraryGame, Machine};
 use hub_discovery::process;
-use hub_sync::companion::{Companion, Note, Step, sync_games};
+use hub_sync::companion::{Arrivals, Companion, Note, Step, sync_games};
 use hub_sync::engine::{Live, Outcome, Phase, Status};
 use hub_sync::finder::{self, Finding, Step as FindStep};
 use hub_sync::model::{read_json, write_json};
@@ -28,7 +28,10 @@ use crate::ui_thread;
 
 const SYNC_EVERY: Duration = Duration::from_secs(10 * 60);
 /// The game's own last writes come first.
-const AFTER_GAME: Duration = Duration::from_secs(8);
+const AFTER_GAME: Duration = Duration::from_secs(3);
+/// What the other devices sent is looked for this often: it should be here
+/// before the user is.
+const NEWS_EVERY: Duration = Duration::from_secs(60);
 const GAMES_AGE: Duration = Duration::from_secs(60);
 /// The Decky plugin may be syncing on this device.
 const BUSY_RETRIES: usize = 20;
@@ -63,6 +66,7 @@ struct Shared {
     view: Mutex<View>,
     /// The conflicts already told, so that each is said once.
     told: Mutex<Vec<String>>,
+    arrivals: Mutex<Arrivals>,
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
@@ -149,6 +153,7 @@ pub fn start(db: Arc<Db>) {
         session: Mutex::new(session),
         view: Mutex::new(first),
         told: Mutex::default(),
+        arrivals: Mutex::default(),
     };
     if SHARED.set(shared).is_err() {
         return;
@@ -209,9 +214,10 @@ fn count_play_time() {
                 } else {
                     "hub_timeline.reached"
                 };
-                super::notify::show_silent(
+                super::notify::over_games(
                     crate::app::tr_with_string(title, &[("game", news.game.clone().into())]),
                     names.join(", "),
+                    false,
                 );
             });
         },
@@ -362,6 +368,7 @@ fn keep_watch() {
     let mut games = Games::default();
     let mut read: Option<Instant> = None;
     let mut next = Instant::now();
+    let mut news_next = Instant::now();
     loop {
         std::thread::sleep(play::LOOK_EVERY);
         let now = view();
@@ -382,6 +389,14 @@ fn keep_watch() {
             continue;
         };
         let closed = companion.look(&mut lock(&shared.session), &processes, &games, &tell_game);
+        if now.auto {
+            for sent in companion.send(&mut lock(&shared.session)) {
+                match sent {
+                    Ok(title) => log::info!("[Save sync] sent while playing: {title}"),
+                    Err(error) => log::warn!("[Save sync] while playing: {error}"),
+                }
+            }
+        }
         let mut due: Vec<String> = closed.into_iter().filter_map(|c| c.game).collect();
         if !due.is_empty() {
             std::thread::sleep(AFTER_GAME);
@@ -400,6 +415,11 @@ fn keep_watch() {
                     // what was played on the other devices meanwhile
                     sync_history();
                     share_lists(shared);
+                }
+            }
+            if !everything && now.auto && Instant::now() >= news_next {
+                news_next = Instant::now() + NEWS_EVERY;
+                {
                     match in_session(shared, |s| s.news()) {
                         Ok(news) => due.extend(news),
                         Err(error) => log::warn!("[Save sync] {error}"),
@@ -433,8 +453,10 @@ fn tell_game(note: &Note) {
     };
     log::info!("[Save sync] {}: {key}", note.title);
     let title = note.title.clone();
+    let warn = matches!(note.step, Step::NeedsYou | Step::Missing);
     ui_thread::invoke(move |_| {
-        super::notify::show_silent(title, crate::app::tr_string(&format!("hub_saves.{key}")));
+        let text = crate::app::tr_string(&format!("hub_saves.{key}"));
+        super::notify::over_games(title, text, warn);
     });
 }
 
@@ -477,13 +499,21 @@ fn tell_step(now: &Finding) {
         _ => return,
     };
     ui_thread::invoke(move |cx| {
-        let text = tr_with(key, &[("game", game.into())]);
-        if good {
-            toast::success(text, cx);
-        } else {
-            toast::warning(text, cx);
-        }
+        say(tr_with(key, &[("game", game.into())]), !good, cx);
     });
+}
+
+/// In the app's window when the user looks at it, else over whatever is on
+/// the screen: mostly the game.
+fn say(text: gpui::SharedString, warn: bool, cx: &mut gpui::App) {
+    if !crate::shell::main_window_active(cx) {
+        super::notify::over_games("Game Hub".into(), text.to_string(), warn);
+    }
+    if warn {
+        toast::warning(text, cx);
+    } else {
+        toast::success(text, cx);
+    }
 }
 
 /// Ends the search, or closes what it found.
@@ -619,24 +649,28 @@ fn tell(shared: &Shared, outcome: &Outcome) {
         *told = conflicts;
         new
     };
-    let (restored, uploaded) = (outcome.restored.join(", "), outcome.uploaded.join(", "));
+    let arrived = lock(&shared.arrivals).new_ones(&outcome.restored);
+    let (restored, uploaded) = (arrived.join(", "), outcome.uploaded.join(", "));
     ui_thread::invoke(move |cx| {
         if !new.is_empty() {
-            toast::warning(
+            say(
                 tr_with(
                     "hub_saves.toast_conflict",
                     &[("games", new.join(", ").into())],
                 ),
+                true,
                 cx,
             );
         } else if !restored.is_empty() {
-            toast::success(
+            say(
                 tr_with("hub_saves.toast_restored", &[("games", restored.into())]),
+                false,
                 cx,
             );
         } else if !uploaded.is_empty() {
-            toast::success(
+            say(
                 tr_with("hub_saves.toast_uploaded", &[("games", uploaded.into())]),
+                false,
                 cx,
             );
         }
@@ -747,8 +781,9 @@ fn tell_launch(outcome: &Outcome) {
     }
     if let Some(title) = outcome.restored.first().cloned() {
         ui_thread::invoke(move |cx| {
-            toast::success(
+            say(
                 tr_with("hub_saves.toast_restored", &[("games", title.into())]),
+                false,
                 cx,
             )
         });
@@ -830,6 +865,27 @@ pub fn set_auto(auto: bool) {
     }
 }
 
+/// Takes the saves of a Ludusavi backup, a .zip, for the games that have
+/// none, and syncs them. Blocking.
+pub fn import(file: &std::path::Path) -> Result<hub_sync::import::Imported, String> {
+    let shared = SHARED.get().ok_or("no folder")?;
+    let folder = shared.folder.join("import-backup");
+    let _ = std::fs::remove_dir_all(&folder);
+    let unpacked = std::fs::create_dir_all(&folder)
+        .and_then(|()| std::fs::File::open(file))
+        .map_err(|e| e.to_string())
+        .and_then(|f| zip::ZipArchive::new(f).map_err(|e| e.to_string()))
+        // names that lead out of the folder are refused
+        .and_then(|mut zip| zip.extract(&folder).map_err(|e| e.to_string()));
+    let done = unpacked.and_then(|()| in_session(shared, |s| s.import(&folder)));
+    let _ = std::fs::remove_dir_all(&folder);
+    let done = done?;
+    if !done.added.is_empty() {
+        std::thread::spawn(|| run(view().auto, None));
+    }
+    Ok(done)
+}
+
 /// Opens Google's sign-in page in the browser, with the client file given.
 pub fn connect(client: PathBuf) {
     let Some(shared) = SHARED.get().filter(|_| !view().signing_in) else {
@@ -879,6 +935,8 @@ pub fn disconnect() {
 pub fn explain(error: &str) -> gpui::SharedString {
     let key = if error.starts_with("not-connected") {
         "error_not_connected"
+    } else if error.starts_with("no-backup") {
+        "error_no_backup"
     } else if error.contains("choose-folder") {
         "error_choose_folder"
     } else if error.starts_with("busy:") {

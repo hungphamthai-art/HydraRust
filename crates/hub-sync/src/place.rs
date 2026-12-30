@@ -167,3 +167,20 @@ pub fn recover(backups: &Path) -> Result<usize> {
     }
     Ok(undone)
 }
+
+/// Leaves only the last `count` finished backups of a game. Their names begin
+/// with the time.
+pub fn keep_last(folder: &Path, count: usize) {
+    let mut all: Vec<PathBuf> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && !p.join(JOURNAL).exists())
+        .collect();
+    all.sort();
+    let old = all.len().saturating_sub(count);
+    for backup in &all[..old] {
+        let _ = std::fs::remove_dir_all(backup);
+    }
+}

@@ -46,6 +46,9 @@ pub trait Store {
     ) -> Result<()>;
     /// Deletes a file or a folder for good. What isn't there is fine.
     fn remove(&self, path: &str) -> Result<()>;
+    /// Puts `names` below `from` in Drive's bin, which empties itself after a
+    /// month. What isn't there is fine.
+    fn bin(&self, from: &str, names: &[String]) -> Result<()>;
     /// Bytes left; `None`: nobody knows.
     fn free(&self) -> Result<Option<u64>>;
     /// The same of a folder on this device.
@@ -158,6 +161,12 @@ impl Store for Folder {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
             _ => Ok(()),
         }
+    }
+
+    fn bin(&self, from: &str, names: &[String]) -> Result<()> {
+        names
+            .iter()
+            .try_for_each(|name| self.remove(&format!("{from}/{name}")))
     }
 
     fn free(&self) -> Result<Option<u64>> {
@@ -533,6 +542,26 @@ impl Store for Rclone {
             {
                 Ok(())
             }
+            other => other.map(|_| ()),
+        }
+    }
+
+    fn bin(&self, from: &str, names: &[String]) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let list = std::env::temp_dir().join(format!("gamehub-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&list, names.join("\n")).map_err(|e| e.to_string())?;
+        let target = format!("{}/{from}", self.root);
+        let done = self.run(&[
+            "delete",
+            "--files-from-raw",
+            &list.to_string_lossy(),
+            &target,
+        ]);
+        let _ = std::fs::remove_file(&list);
+        match done {
+            Err(error) if error.starts_with("not-found") => Ok(()),
             other => other.map(|_| ()),
         }
     }

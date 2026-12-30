@@ -173,13 +173,17 @@ function Copies({
   const copies = game.copies ?? [];
   if (copies.length < 2) return null;
   const newest = Math.max(...copies.map((copy) => copy.modifiedMs));
+  // one folder with a folder for each account, not several prefixes
+  const accounts = copies.every((copy) => !/compatdata|[\\/]pfx$/.test(copy.prefix) && /[\\/][\da-f_-]*\d[\da-f_-]*$/i.test(copy.prefix));
   const label = (copy: Copy) =>
     `${ago(copy.modifiedMs)}, ${copy.files} file, ${size(copy.size)}${copy.modifiedMs === newest ? ", chơi gần nhất" : ""}`;
   return (
     <>
       <Title>Có {copies.length} bản save trên máy này</Title>
       <div style={{ ...minor, marginBottom: "8px" }}>
-        Mỗi lần thêm lại game vào Steam là một bản mới. App chỉ đồng bộ một bản, các bản kia vẫn nằm yên.
+        {accounts
+          ? "Mỗi thư mục số là một ID mà game từng chạy. App tự dùng ID chơi gần nhất và chép save từ máy kia vào đó. Nếu sai thì chọn lại ở đây."
+          : "Mỗi lần thêm lại game vào Steam là một bản mới. App chỉ đồng bộ một bản, các bản kia vẫn nằm yên."}
       </div>
       <Focusable style={column}>
         {copies.map((copy) => (
@@ -191,7 +195,7 @@ function Copies({
           >
             <div style={{ color: copy.used ? GREEN : undefined }}>
               {copy.used ? "Đang dùng: " : "Dùng bản này: "}
-              {prefixId(copy.prefix) ?? copy.prefix}
+              {accounts ? `ID ${copy.prefix.split(/[\\/]/).pop()}` : (prefixId(copy.prefix) ?? copy.prefix)}
             </div>
             <div style={minor}>{label(copy)}</div>
           </DialogButton>

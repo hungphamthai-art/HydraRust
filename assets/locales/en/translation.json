@@ -7720,6 +7720,12 @@
     "later": "Maybe later"
   },
   "hub_saves": {
+    "import": "Import old saves",
+    "import_text": "Takes the saves of a Ludusavi backup (.zip) for the games that have none. A game with a save keeps it.",
+    "import_choose": "Choose the backup",
+    "import_working": "Reading the backup…",
+    "import_done": "Took the saves of {{added}} games. {{kept}} already had one.",
+    "error_no_backup": "There is no Ludusavi backup in this file.",
     "setup_send": "Move Hydra to another device",
     "setup_description": "Sends your download sources, the games in your library and your Real-Debrid account to the other device, through your own Drive. It takes them when the app opens there, and the copy in Drive is then deleted for good.",
     "setup_confirm": "Send",

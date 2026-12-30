@@ -107,9 +107,39 @@ const HELPERS: &[&str] = &[
     "sh",
     "python3",
     "cefsharpbrowsersubprocess",
+    // other programs' windows and what runs beside a game
+    "msedgewebview2",
+    "msedge",
+    "chrome",
+    "firefox",
+    "brave",
+    "opera",
+    "spotify",
+    "discord",
+    "slack",
+    "telegram",
+    "zalo",
+    "zalocall",
+    "claude",
+    "obs64",
+    "nvidiaoverlay",
+    "nvidiaapp",
+    "nvcontainer",
+    "wemod",
+    "msiafterburner",
+    "rtss",
+    "lghub",
+    "razersynapse",
     "dxsetup",
     "vcredistx64",
     "vcredistx86",
+    "gamehubstore",
+    "gamehubsync",
+    "rclone",
+    "7z",
+    "7zz",
+    "7zzs",
+    "msiexec",
 ];
 
 pub fn role(name: &str) -> Role {
@@ -117,11 +147,44 @@ pub fn role(name: &str) -> Role {
     let key = normalize(lower.strip_suffix(".exe").unwrap_or(&lower));
     if LAUNCHERS.contains(&key.as_str()) {
         Role::Launcher
-    } else if HELPERS.contains(&key.as_str()) {
+    } else if HELPERS.contains(&key.as_str()) || is_installer(name) {
         Role::Helper
     } else {
         Role::Other
     }
+}
+
+/// A program that puts a game on the disk, or takes it off.
+pub fn is_installer(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    // Inno Setup goes on as "setup.tmp", or "is-1ab2c.tmp"
+    if lower.ends_with(".tmp") {
+        return true;
+    }
+    let key = normalize(lower.strip_suffix(".exe").unwrap_or(&lower));
+    [
+        "setup", "install", "unins", "vcredist", "dotnetfx", "quicksfv", "unarc",
+    ]
+    .iter()
+    .any(|start| key.starts_with(start))
+        || ["setup", "installer", "setupx64", "setupx86"]
+            .iter()
+            .any(|end| key.ends_with(end))
+}
+
+/// Without what belongs to an installation: the installer runs under the
+/// game's name, in its prefix, and starts programs of its own.
+pub fn without_installs(processes: &[Process]) -> Vec<Process> {
+    let installers: Vec<&Process> = processes.iter().filter(|p| is_installer(&p.name)).collect();
+    let is_part = |process: &Process| {
+        installers.iter().any(|i| {
+            i.pid == process.pid
+                || process.parent == Some(i.pid)
+                || i.shortcut.is_some() && i.shortcut == process.shortcut
+                || i.prefix.is_some() && i.prefix == process.prefix
+        })
+    };
+    processes.iter().filter(|p| !is_part(p)).cloned().collect()
 }
 
 /// The Linux path of a Windows path Wine shows: `Z:` is the whole disk, the

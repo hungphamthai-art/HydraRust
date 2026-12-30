@@ -243,6 +243,24 @@ pub fn show_silent(title: String, body: String) {
     });
 }
 
+/// Over a game that plays too, else a silent notification of the system. Any
+/// thread.
+pub fn over_games(title: String, body: String, warn: bool) {
+    crate::ui_thread::invoke(move |cx| {
+        if cfg!(windows) && blocked_in_test(&title, &body) {
+            return;
+        }
+        let (named, said) = (title.clone(), body.clone());
+        crate::achievement_notification::notice(
+            title,
+            body,
+            warn,
+            move || show_silent(named, said),
+            cx,
+        );
+    });
+}
+
 /// A notification that runs `on_click` when activated (chat messages).
 /// `silent`: no system sound (chat plays its own). The callback runs on a
 /// notification thread; hand work to the UI thread from it.
@@ -492,7 +510,11 @@ pub fn download_complete(game_id: &str) {
     );
     let icon = Some(text(&game, "iconUrl")).filter(|u| !u.is_empty());
     if crate::app::preference("downloadNotificationsEnabled") {
-        show_async(title.clone(), body.clone(), icon.clone(), false);
+        if cfg!(windows) {
+            over_games(title.clone(), body.clone(), false);
+        } else {
+            show_async(title.clone(), body.clone(), icon.clone(), false);
+        }
     }
     let url = format!("/game/{}/{}", text(&game, "shop"), text(&game, "objectId"));
     create_local(
@@ -515,6 +537,9 @@ pub fn download_halted(game_id: &str) {
         "notifications.download_halted_no_disk_space",
         &[("title", text(&game, "title").into())],
     );
+    if cfg!(windows) {
+        return over_games(title, body, true);
+    }
     let icon = Some(text(&game, "iconUrl")).filter(|u| !u.is_empty());
     show_async(title, body, icon, false);
 }
@@ -527,7 +552,11 @@ pub fn extraction_complete(game_id: &str) {
         "notifications.game_extracted",
         &[("title", text(&game, "title").into())],
     );
-    show_async(title.clone(), body.clone(), None, true);
+    if cfg!(windows) {
+        over_games(title.clone(), body.clone(), false);
+    } else {
+        show_async(title.clone(), body.clone(), None, true);
+    }
     let icon = Some(text(&game, "iconUrl")).filter(|u| !u.is_empty());
     let url = format!("/game/{}/{}", text(&game, "shop"), text(&game, "objectId"));
     create_local(

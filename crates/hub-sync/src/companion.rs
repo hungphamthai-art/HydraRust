@@ -80,8 +80,15 @@ struct Playing {
     searched: Instant,
     written: usize,
     gone: u32,
+    /// The newest file when it was last sent, and when that was.
+    sent_ms: u64,
+    sent: Option<Instant>,
 }
 
+/// A game that saves all the time is sent this often while it runs.
+const SEND_EVERY: Duration = Duration::from_secs(60);
+/// It is done writing.
+const STILL_MS: u64 = 6_000;
 const SEARCH_EVERY: Duration = Duration::from_secs(25);
 
 fn has_files(status: &GameStatus) -> bool {
@@ -156,6 +163,45 @@ fn note(step: Step, playing: &Playing) -> Note {
 }
 
 impl Companion {
+    /// Sends what the games that run have saved since the last time. What
+    /// was sent, and what went wrong; a failure is tried again.
+    pub fn send(&mut self, session: &mut Session) -> Vec<Result<String>> {
+        let mut out = Vec::new();
+        for playing in &mut self.playing {
+            let (Some(save), Some(game)) = (&playing.save, &playing.game) else {
+                continue;
+            };
+            if playing.gone > 0
+                || !matches!(
+                    save.status,
+                    Status::Synced | Status::LocalNewer | Status::Busy
+                )
+                || playing.sent.is_some_and(|t| t.elapsed() < SEND_EVERY)
+            {
+                continue;
+            }
+            let last = newest(&save.places);
+            if playing.sent_ms == 0 {
+                // before it ran: sent then, or by the sync that comes after it
+                playing.sent_ms = last.max(1);
+            }
+            if last <= playing.sent_ms || last + STILL_MS > now_ms() {
+                continue;
+            }
+            playing.sent = Some(Instant::now());
+            match session.send_playing(game, playing.event.started_ms) {
+                Ok(new) => {
+                    playing.sent_ms = last;
+                    if new {
+                        out.push(Ok(playing.event.title.clone()));
+                    }
+                }
+                Err(error) => out.push(Err(error)),
+            }
+        }
+        out
+    }
+
     pub fn is_playing(&self) -> bool {
         !self.playing.is_empty()
     }
@@ -223,6 +269,8 @@ impl Companion {
             searched: Instant::now(),
             written: 0,
             gone: 0,
+            sent_ms: 0,
+            sent: None,
             event,
         };
         let before = cached(&session.folder).outcome;
@@ -378,6 +426,25 @@ impl Playing {
             Ok(true) => tell(&note(Step::NeedsYou, self)),
             _ => tell(&note(Step::Missing, self)),
         }
+    }
+}
+
+/// A game played on another device arrives here again and again: said once in
+/// a while.
+#[derive(Default)]
+pub struct Arrivals(std::collections::HashMap<String, Instant>);
+
+impl Arrivals {
+    pub fn new_ones(&mut self, titles: &[String]) -> Vec<String> {
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for title in titles {
+            let before = self.0.insert(title.clone(), now);
+            if before.is_none_or(|t| t.elapsed() > Duration::from_secs(10 * 60)) {
+                out.push(title.clone());
+            }
+        }
+        out
     }
 }
 

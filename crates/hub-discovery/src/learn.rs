@@ -36,6 +36,11 @@ pub const NOISE: &[&str] = &[
     "discord",
     "slack",
     "spotify",
+    "zalo",
+    "telegram desktop",
+    // the browser inside another program (Spotify, Widgets, Teams)
+    "webview2",
+    "ebwebview",
     "claude",
     "code",
     "npm-cache",
@@ -70,6 +75,33 @@ pub const NOISE: &[&str] = &[
     "logs",
 ];
 
+/// Store apps that aren't games, by the start of their folder's name.
+const STORE_APPS: &[&str] = &[
+    "spotifyab.",
+    "microsoft.windows",
+    "microsoftwindows.",
+    "microsoft.microsoftedge",
+    "microsoft.win32webviewhost",
+    "microsoft.bing",
+    "microsoft.office",
+    "microsoft.outlook",
+    "microsoft.xbox",
+    "microsoft.gamingapp",
+    "microsoft.screensketch",
+    "msteams_",
+    "claude_",
+    "nvidiacorp.",
+    "appup.intel",
+];
+
+/// Whether `path` is where Windows or an everyday program lies, not a game.
+pub fn is_everyday(path: &Path) -> bool {
+    path.to_string_lossy()
+        .to_lowercase()
+        .split(['/', '\\'])
+        .any(|part| part != "steamapps" && part != "microsoft games" && NOISE.contains(&part))
+}
+
 /// A folder nothing is looked for in; `name` in lowercase.
 pub fn is_noise(root: &Root, depth: usize, name: &str) -> bool {
     NOISE.contains(&name)
@@ -78,6 +110,9 @@ pub fn is_noise(root: &Root, depth: usize, name: &str) -> bool {
         || root.portable == "<xdgData>" && depth == 1 && name == "steam"
         // the drive of a prefix: Wine's own part
         || root.portable == "<winDrive>" && depth == 1 && name == "windows"
+        || root.portable == "<winLocalAppData>"
+            && depth == 2
+            && STORE_APPS.iter().any(|app| name.starts_with(app))
 }
 
 /// A folder to watch and what it is called on every device.
@@ -447,7 +482,14 @@ pub fn analyze(
             reasons.push(Reason::GamesOwnFolder);
         }
         let named = relative.split('/').map(normalize).any(|part| {
-            part.chars().count() >= 4 && names.iter().any(|n| part.contains(n) || n.contains(&part))
+            // "Cyberpunk" for "Cyberpunk 2077", but not "edge" for a long name
+            let length = part.chars().count();
+            length >= 4
+                && names.iter().any(|n| {
+                    part.contains(n)
+                        || n.starts_with(&part)
+                        || n.contains(&part) && length * 2 >= n.chars().count()
+                })
         });
         if named {
             reasons.push(Reason::NamedAfterGame);

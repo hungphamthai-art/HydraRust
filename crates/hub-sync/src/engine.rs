@@ -16,8 +16,8 @@ use hub_discovery::scan::{
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    FORMAT, History, Place, Result, SavedFile, State, Version, is_safe_id, is_safe_relative, keys,
-    read_json, same_files, write_json,
+    FORMAT, History, Own, Place, Result, SavedFile, State, Version, account_in, for_accounts,
+    is_account, is_safe_id, is_safe_relative, keys, read_json, same_files, write_json,
 };
 use crate::place::{self, NewFile};
 use crate::store::Store;
@@ -187,6 +187,8 @@ struct Local {
     files: Vec<SavedFile>,
     paths: HashMap<(Place, String), PathBuf>,
     copies: Vec<Copy>,
+    /// The account the game runs as, for each folder with accounts.
+    own: BTreeMap<String, String>,
     /// The Wine prefix it is in.
     prefix: Option<PathBuf>,
     problem: Option<(Status, String)>,
@@ -203,6 +205,13 @@ pub struct Engine<'a> {
     /// Looks again at what runs before a save is replaced: a first sync takes
     /// minutes. Off in tests, which say what runs.
     pub watch_processes: bool,
+    /// The game runs, and its save is sent all the same: nothing is put in
+    /// its place.
+    pub while_playing: bool,
+    /// Old versions are somebody else's to clear away.
+    pub keep_all: bool,
+    /// When a version was made, if not now: it comes from a backup.
+    pub made_ms: Option<u64>,
     _lock: std::fs::File,
 }
 
@@ -260,6 +269,9 @@ impl<'a> Engine<'a> {
             state,
             on_live: None,
             watch_processes: false,
+            while_playing: false,
+            keep_all: false,
+            made_ms: None,
             _lock: lock,
         })
     }
@@ -389,6 +401,7 @@ impl<'a> Engine<'a> {
                     files: Vec::new(),
                     paths: HashMap::new(),
                     copies: Vec::new(),
+                    own: BTreeMap::new(),
                     prefix: None,
                     problem: None,
                 });
@@ -400,6 +413,7 @@ impl<'a> Engine<'a> {
             // the user named the places: all of them count
             if !self.state.folders.contains_key(game) {
                 self.pick_copy(game, local);
+                self.pick_account(game, local);
                 local.prefix = local.locations.iter().find_map(|l| {
                     self.machine.environments[l.environment_index]
                         .prefix()
@@ -420,7 +434,7 @@ impl<'a> Engine<'a> {
                 local.problem = Some((Status::NeedsConfirmation, String::new()));
                 continue;
             }
-            if self.is_running(game, local.steam_id) {
+            if !self.while_playing && self.is_running(game, local.steam_id) {
                 local.problem = Some((Status::Busy, "the game is running".into()));
                 continue;
             }
@@ -506,6 +520,184 @@ impl<'a> Engine<'a> {
             .sort_by_key(|c| (!c.used, std::cmp::Reverse(c.modified_ms)));
     }
 
+    /// Of several accounts' saves only the one the game uses here is synced:
+    /// the one it wrote last. The others stay as they are.
+    fn pick_account(&self, game: &str, local: &mut Local) {
+        // by group, then account
+        let mut found: BTreeMap<String, BTreeMap<String, Copy>> = BTreeMap::new();
+        for location in &local.locations {
+            for file in location.saves() {
+                let (group, id, folder) = match (&location.user_id, account_in(&file.relative)) {
+                    (Some(id), _) => (location.portable.clone(), id.clone(), location.path.clone()),
+                    (None, Some(id)) => (
+                        format!("{}/", location.portable),
+                        id.to_string(),
+                        location.path.join(id),
+                    ),
+                    _ => continue,
+                };
+                let copy = found.entry(group).or_default().entry(id).or_insert(Copy {
+                    prefix: folder,
+                    files: 0,
+                    size: 0,
+                    modified_ms: 0,
+                    used: false,
+                });
+                copy.files += 1;
+                copy.size += file.size;
+                copy.modified_ms = copy.modified_ms.max(file.modified_ms);
+            }
+        }
+        let known = self.state.accounts.get(game);
+        for (group, copies) in &mut found {
+            let before = known
+                .into_iter()
+                .flat_map(|k| [k.get(group), k.get("")])
+                .flatten()
+                .filter(|own| copies.contains_key(&own.id))
+                .max_by_key(|own| own.since_ms);
+            let last = copies.iter().max_by_key(|(_, copy)| copy.modified_ms);
+            let own = match (before, last) {
+                (Some(before), Some((_, last))) if last.modified_ms <= before.since_ms => {
+                    before.id.clone()
+                }
+                (_, Some((id, _))) => id.clone(),
+                _ => continue,
+            };
+            if let Some(copy) = copies.get_mut(&own) {
+                copy.used = true;
+            }
+            local.own.insert(group.clone(), own);
+        }
+        let own = &local.own;
+        local.locations.retain(|l| {
+            l.user_id
+                .as_ref()
+                .is_none_or(|id| own.get(&l.portable).is_none_or(|own| own == id))
+        });
+        for location in &mut local.locations {
+            let own = own.get(&format!("{}/", location.portable));
+            if location.user_id.is_none()
+                && let Some(own) = own
+            {
+                location
+                    .files
+                    .retain(|f| account_in(&f.relative).is_none_or(|a| a == own));
+            }
+        }
+        // which prefix comes first
+        if local.copies.is_empty()
+            && let Some(several) = found.into_values().find(|copies| copies.len() > 1)
+        {
+            local.copies = several.into_values().collect();
+            local
+                .copies
+                .sort_by_key(|c| (!c.used, std::cmp::Reverse(c.modified_ms)));
+        }
+    }
+
+    /// The game was the account's that `local` says when both were the same.
+    fn note_accounts(&mut self, key: &str, own: &BTreeMap<String, String>) {
+        if own.is_empty() {
+            return;
+        }
+        let game = key.split('/').next().unwrap_or_default();
+        let known = self.state.accounts.entry(game.into()).or_default();
+        for (group, id) in own {
+            let own = Own {
+                id: id.clone(),
+                since_ms: now_ms(),
+            };
+            known.insert(group.clone(), own);
+        }
+    }
+
+    /// The user says which account the game runs as here.
+    pub fn use_account(&mut self, game: &str, account: &str) -> Result<()> {
+        let own = Own {
+            id: account.into(),
+            since_ms: now_ms(),
+        };
+        self.state
+            .accounts
+            .insert(game.into(), BTreeMap::from([(String::new(), own)]));
+        self.state.confirmed.insert(game.into());
+        self.state.ignored.remove(game);
+        // what was synced may have been the other one's: a save that differs
+        // from the cloud's is asked about, not sent over it
+        let of_game = format!("{game}/");
+        self.state.base.retain(|key, _| !key.starts_with(&of_game));
+        self.save_state()
+    }
+
+    /// The game runs as another account than when it was last synced, or as
+    /// one of several and nobody knows which: a new start is no later part of
+    /// the old save.
+    fn is_another_account(&self, game: &str, local: &Local) -> bool {
+        let known = self.state.accounts.get(game);
+        local.own.iter().any(|(group, id)| {
+            match known.and_then(|k| k.get(group).or_else(|| k.get(""))) {
+                Some(known) => known.id != *id,
+                None => local.copies.iter().any(|c| c.prefix.ends_with(id)),
+            }
+        })
+    }
+
+    /// Folders the user picked that a rule names too, or an account's folder
+    /// in one: with the rule every device means the same place.
+    fn forget_known_folders(&mut self, detections: &[Detection]) {
+        let known = |game: &String, path: &PathBuf| {
+            detections
+                .iter()
+                .filter(|d| d.game_uuid.as_ref() == Some(game))
+                .flat_map(|d| &d.locations)
+                .any(|l| {
+                    l.only.is_none()
+                        && !l.portable.starts_with("<custom>")
+                        && (l.path == *path
+                            || path.parent() == Some(&l.path)
+                                && path
+                                    .file_name()
+                                    .is_some_and(|n| is_account(&n.to_string_lossy())))
+                })
+        };
+        let games: Vec<String> = self
+            .state
+            .folders
+            .iter()
+            .filter(|(game, paths)| !paths.is_empty() && paths.iter().all(|p| known(game, p)))
+            .map(|(game, _)| game.clone())
+            .collect();
+        for game in games {
+            let paths = self.state.folders.remove(&game).unwrap_or_default();
+            if let [one] = paths.as_slice()
+                && let Some(name) = one.file_name().map(|n| n.to_string_lossy().to_string())
+                && is_account(&name)
+            {
+                let own = Own {
+                    id: name,
+                    since_ms: now_ms(),
+                };
+                let own = BTreeMap::from([(String::new(), own)]);
+                self.state.accounts.insert(game.clone(), own);
+            }
+            self.state.confirmed.insert(game);
+        }
+    }
+
+    /// The files of `version` as they belong here: under the account the game
+    /// runs as on this device.
+    fn as_here(&self, game: &str, local: Option<&Local>, version: &Version) -> Vec<SavedFile> {
+        let known = self.state.accounts.get(game);
+        for_accounts(&version.files, |group| {
+            local.and_then(|l| l.own.get(group).cloned()).or_else(|| {
+                let known = known?;
+                let own = known.get(group).or_else(|| known.get(""))?;
+                Some(own.id.clone())
+            })
+        })
+    }
+
     /// Makes sure every save in `prefix` is in the cloud, as an older version
     /// of its game: what is the newest stays the newest. The titles.
     pub fn archive(&mut self, prefix: &Path) -> Result<Vec<String>> {
@@ -541,11 +733,12 @@ impl<'a> Engine<'a> {
             titles.push(here.title.clone());
             let empty = History::default();
             let history = histories.get(key).unwrap_or(&empty);
+            let kept = history.kept();
             if here.files.is_empty()
                 || history
                     .versions
                     .values()
-                    .any(|v| same_files(&v.files, &here.files))
+                    .any(|v| kept.contains(v.id.as_str()) && same_files(&v.files, &here.files))
             {
                 continue;
             }
@@ -557,6 +750,7 @@ impl<'a> Engine<'a> {
                     id: self.new_id(),
                     parents: vec![old.id],
                     created_ms: now_ms(),
+                    playing: None,
                     ..newest.clone()
                 };
                 self.publish(&again)?;
@@ -767,6 +961,12 @@ impl<'a> Engine<'a> {
         {
             return (Status::Conflict, Some("new-install".into()));
         }
+        if let (Some(base), Some(local)) = (base, local)
+            && self.is_another_account(game, local)
+            && !same_files(files, &base.files)
+        {
+            return (Status::Conflict, None);
+        }
         match base {
             Some(base)
                 if same_files(files, &base.files) && history.descends(&head.id, &base.id) =>
@@ -796,7 +996,12 @@ impl<'a> Engine<'a> {
     ) -> GameStatus {
         let (game, system) = key.split_once('/').unwrap_or((key, ""));
         let heads: Vec<&str> = history.heads().iter().map(|v| v.id.as_str()).collect();
-        let mut versions: Vec<&Version> = history.versions.values().collect();
+        let kept = history.kept();
+        let mut versions: Vec<&Version> = history
+            .versions
+            .values()
+            .filter(|v| kept.contains(v.id.as_str()))
+            .collect();
         versions.sort_by_key(|v| std::cmp::Reverse(v.created_ms));
         let index = self.index_of(game);
         GameStatus {
@@ -858,7 +1063,7 @@ impl<'a> Engine<'a> {
         if local.files.is_empty() {
             return Err("there is no save to upload".into());
         }
-        let created_ms = now_ms();
+        let created_ms = self.made_ms.unwrap_or_else(now_ms);
         let version = Version {
             format: FORMAT,
             id: self.new_id(),
@@ -869,6 +1074,7 @@ impl<'a> Engine<'a> {
             device_id: self.state.device_id.clone(),
             device_name: self.state.device_name.clone(),
             created_ms,
+            playing: self.state.playing.get(game).cloned(),
             chosen: self.state.folders.contains_key(game),
             only_files: local
                 .locations
@@ -902,8 +1108,43 @@ impl<'a> Engine<'a> {
         self.publish(&version)?;
         self.state.base.insert(key.into(), version.id.clone());
         self.settle(key, local.prefix.clone());
+        self.note_accounts(key, &local.own);
         self.save_state()?;
         Ok(version)
+    }
+
+    /// Takes the files of versions nobody goes back to out of the cloud, and
+    /// this device's old backups away.
+    fn thin(&mut self) -> Result<()> {
+        // what the others sent may use the same files
+        self.store.pull(VERSIONS, &self.cloud_folder())?;
+        let histories = self.histories();
+        let (mut needed, mut old) = (BTreeSet::new(), BTreeSet::new());
+        let mut done = Vec::new();
+        for history in histories.values() {
+            // a part that is still on its way may change what counts
+            let kept = history.is_complete().then(|| history.kept());
+            for version in history.versions.values() {
+                let hashes = version.files.iter().map(|f| f.hash.clone());
+                if kept
+                    .as_ref()
+                    .is_none_or(|k| k.contains(version.id.as_str()))
+                {
+                    needed.extend(hashes);
+                } else if !self.state.thinned.contains(&version.id) {
+                    old.extend(hashes);
+                    done.push(version.id.clone());
+                }
+            }
+        }
+        let gone: Vec<String> = old.difference(&needed).cloned().collect();
+        self.store.bin(BLOBS, &gone)?;
+        self.state.thinned.extend(done);
+        let backups = std::fs::read_dir(self.folder.join("backups"));
+        for game in backups.into_iter().flatten().flatten() {
+            place::keep_last(&game.path(), crate::model::KEPT);
+        }
+        Ok(())
     }
 
     /// Remembers where the save was when it was last the same as the cloud's.
@@ -1055,6 +1296,9 @@ impl<'a> Engine<'a> {
         if version.files.is_empty() {
             return Err("this version has no files".into());
         }
+        let mut version = version.clone();
+        version.files = self.as_here(game, local, &version);
+        let version = &version;
         // where the save already is, else where the game would look
         let used = local.and_then(|l| {
             l.locations
@@ -1163,6 +1407,8 @@ impl<'a> Engine<'a> {
                     .iter()
                     .filter(|f| !kept.contains(&(&f.place, f.relative.as_str())))
                     .map(|f| l.paths[&(f.place.clone(), f.relative.clone())].clone())
+                    // the same file under a place of another name
+                    .filter(|path| !files.iter().any(|f| f.target == *path))
                     .collect()
             })
             .unwrap_or_default();
@@ -1187,6 +1433,9 @@ impl<'a> Engine<'a> {
         }
         self.state.base.insert(key.into(), version.id.clone());
         self.settle(key, prefix);
+        if let Some(local) = local {
+            self.note_accounts(key, &local.own);
+        }
         self.save_state()
     }
 
@@ -1234,6 +1483,7 @@ impl<'a> Engine<'a> {
             None => None,
         };
         let report = scan_for(self.machine, self.manifest, index);
+        self.forget_known_folders(&report.detections);
         // a shortcut whose prefix has a known game's save is that game under
         // the user's own name
         let explained: Vec<&str> = self
@@ -1332,6 +1582,9 @@ impl<'a> Engine<'a> {
             let head = history.heads().first().map(|v| (*v).clone());
             if status == Status::Synced {
                 self.settle(key, here.and_then(|h| h.prefix.clone()));
+                if let Some(here) = here {
+                    self.note_accounts(key, &here.own);
+                }
             }
             if status == Status::Synced
                 && let Some(head) = &head
@@ -1344,7 +1597,7 @@ impl<'a> Engine<'a> {
                     (Status::LocalNewer, Some(_), head) => {
                         work.push((outcome.games.len(), key, head));
                     }
-                    (Status::CloudNewer, _, Some(head)) => {
+                    (Status::CloudNewer, _, Some(head)) if !self.while_playing => {
                         work.push((outcome.games.len(), key, Some(head)));
                     }
                     _ => {}
@@ -1398,7 +1651,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        if act && outcome.offline.is_none() {
+        if act && outcome.offline.is_none() && !self.while_playing {
             let histories = self.histories();
             for at in 0..outcome.games.len() {
                 let game = &outcome.games[at];
@@ -1430,6 +1683,30 @@ impl<'a> Engine<'a> {
                 } = outcome.games[at].clone();
                 let history = histories.get(key).unwrap_or(&empty);
                 outcome.games[at] = self.describe(key, local.get(key), history, status, message);
+            }
+        }
+        if act && !self.while_playing {
+            // it was closed, and what it wrote last is sent
+            let done = |game: &str| {
+                let of_game = |g: &&GameStatus| g.game == game;
+                outcome
+                    .games
+                    .iter()
+                    .find(of_game)
+                    .is_none_or(|g| g.status == Status::Synced)
+            };
+            self.state
+                .playing
+                .retain(|game, _| only.is_some_and(|o| o != game) || !done(game));
+        }
+        if act
+            && !self.keep_all
+            && outcome.offline.is_none()
+            && (only.is_none() || !outcome.uploaded.is_empty())
+        {
+            // the saves are safe: this can wait for the next time
+            if let Err(error) = self.thin() {
+                eprintln!("old versions: {error}");
             }
         }
         if act && outcome.offline.is_none() && only.is_none() {
@@ -1479,6 +1756,7 @@ impl<'a> Engine<'a> {
         self.store.pull(VERSIONS, &self.cloud_folder())?;
         let key = key(game, system);
         let report = scan(self.machine, self.manifest);
+        self.forget_known_folders(&report.detections);
         let mut local = self.local(report.detections, Some(game));
         if let Some((_, message)) = local.get(&key).and_then(|l| l.problem.clone()) {
             return Err(if message.is_empty() {
@@ -1496,7 +1774,13 @@ impl<'a> Engine<'a> {
                 .ok_or("there is no save on this device")?;
             return self.upload(&key, &here, heads).map(|_| ());
         };
-        let wanted = history.versions.get(id).ok_or("no such version")?.clone();
+        let kept = history.kept();
+        let wanted = history
+            .versions
+            .get(id)
+            .filter(|v| kept.contains(v.id.as_str()))
+            .ok_or("no such version")?
+            .clone();
         // what is here now goes to the cloud first, so that it can come back
         let here = local.remove(&key);
         let mut parents = heads;
@@ -1505,7 +1789,7 @@ impl<'a> Engine<'a> {
             && !history
                 .versions
                 .values()
-                .any(|v| same_files(&v.files, &here.files))
+                .any(|v| kept.contains(v.id.as_str()) && same_files(&v.files, &here.files))
         {
             let base = self.state.base.get(&key).cloned().into_iter().collect();
             parents.push(self.upload(&key, here, base)?.id);

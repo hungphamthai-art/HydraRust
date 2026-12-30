@@ -415,6 +415,7 @@ impl Service {
             "forget" => self.forget(with),
             "plan" => self.plan(with),
             "files" => self.files(with),
+            "unattended" => unattended(with),
             "installed" => self.installed(with),
             "choose" => self.choose(with),
             "clean" => self.clean(with),
@@ -936,6 +937,16 @@ impl Service {
         };
         let key = keys::game(&shop, &id);
         self.keep_game(with, &key);
+        // the user said where
+        if let Ok(to) = path_of(with, "to") {
+            let programs = programs(&[to]);
+            if let [only] = programs.as_slice() {
+                return self.bind(&key, only);
+            }
+            if !programs.is_empty() {
+                return Ok(json!({ "programs": programs }));
+            }
+        }
         // knows the names of the game's programs, for the search below
         executables::fetch_game(&self.api, &shop, &id);
         if installer::search_and_bind_installed_executable(
@@ -1269,6 +1280,65 @@ fn places(chosen: &Path) -> Vec<Value> {
     list.iter()
         .map(|p| json!({ "path": p, "free": free(p) }))
         .collect()
+}
+
+/// How `installer` runs on its own into a folder below `to`: nothing to click.
+/// `args` is missing when it is of a kind that can't.
+fn unattended(with: &Value) -> Answer {
+    let installer = path_of(with, "installer")?;
+    if !is_inno(&installer) {
+        return Ok(json!({}));
+    }
+    let Ok(place) = path_of(with, "to") else {
+        return Ok(json!({ "can": true }));
+    };
+    let name: String = text(with, "title")
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || "-_.()".contains(c) {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name = name.trim_matches(['.', ' ']);
+    if name.is_empty() {
+        return Err("no name".into());
+    }
+    let folder = place.join(name);
+    let shown = folder.to_string_lossy().to_string();
+    // Steam hands the line to a shell
+    if shown.contains(['"', '$', '`', '\\', '\n']) {
+        return Err("this folder's name can't be used".into());
+    }
+    std::fs::create_dir_all(&folder).map_err(|e| format!("{shown}: {e}"))?;
+    Ok(json!({
+        "can": true,
+        "to": folder,
+        "args": format!(
+            "/SILENT /SP- /SUPPRESSMSGBOXES /NOCANCEL /NORESTART /DIR=\"Z:{}\"",
+            shown.replace('/', "\\")
+        ),
+    }))
+}
+
+/// Inno Setup, which most installers of games are made with.
+fn is_inno(program: &Path) -> bool {
+    use std::io::Read;
+    const MARKS: [&[u8]; 2] = [b"Inno Setup", b"JR.Inno.Setup"];
+    let Ok(file) = std::fs::File::open(program) else {
+        return false;
+    };
+    // its loader is at the start; what it installs may be many gigabytes
+    let mut start = Vec::new();
+    if file.take(4 << 20).read_to_end(&mut start).is_err() {
+        return false;
+    }
+    MARKS
+        .iter()
+        .any(|mark| start.windows(mark.len()).any(|w| w == *mark))
 }
 
 /// The prefix Steam made for a shortcut, wherever Steam lives.

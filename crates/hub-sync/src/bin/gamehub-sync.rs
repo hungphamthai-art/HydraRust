@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use hub_discovery::machine::Machine;
 use hub_discovery::process;
 use hub_sync::clean;
-use hub_sync::companion::{Companion, Note, sync_games};
+use hub_sync::companion::{Arrivals, Companion, Note, sync_games};
 use hub_sync::engine::{Outcome, Phase, Status, live};
 use hub_sync::finder;
 use hub_sync::model::Result;
@@ -55,7 +55,10 @@ const GAMES_AGE: Duration = Duration::from_secs(60);
 /// Another sync on this device may take minutes.
 const BUSY_RETRIES: usize = 60;
 /// Steam's own cloud and the game's last writes come first.
-const AFTER_GAME: Duration = Duration::from_secs(8);
+const AFTER_GAME: Duration = Duration::from_secs(3);
+/// What the other devices sent is looked for this often: it should be here
+/// before the user is.
+const NEWS_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Options {
@@ -149,6 +152,8 @@ impl App {
         let mut games = Games::default();
         let mut read: Option<Instant> = None;
         let mut next = Instant::now();
+        let mut news_next = Instant::now();
+        let mut arrivals = Arrivals::default();
         let home = self.session.home.clone();
         let tell = |note: &Note| {
             println!("{}", json!({ "game": note }));
@@ -183,6 +188,13 @@ impl App {
             if !connected {
                 continue;
             }
+            for sent in companion.send(&mut self.session) {
+                match sent {
+                    Ok(title) => println!("{}", json!({ "sent": title })),
+                    Err(error) => println!("{}", json!({ "offline": error })),
+                }
+                let _ = std::io::stdout().flush();
+            }
             let mut due: Vec<String> = closed.into_iter().filter_map(|c| c.game).collect();
             if !due.is_empty() {
                 std::thread::sleep(AFTER_GAME);
@@ -201,6 +213,9 @@ impl App {
                         println!("{}", json!({ "hours": true }));
                         let _ = std::io::stdout().flush();
                     }
+                }
+                if !everything && Instant::now() >= news_next {
+                    news_next = Instant::now() + NEWS_EVERY;
                     match self.session.news() {
                         Ok(news) => due.extend(news),
                         Err(error) => println!("{}", json!({ "offline": error })),
@@ -230,7 +245,7 @@ impl App {
                     "{}",
                     json!({
                         "uploaded": outcome.uploaded,
-                        "restored": outcome.restored,
+                        "restored": arrivals.new_ones(&outcome.restored),
                         "conflicts": titles(&outcome, Status::Conflict),
                         "found": outcome
                             .without_saves
@@ -414,6 +429,9 @@ fn run(app: &mut App) -> Result<()> {
             println!("{}", json!(done));
             Ok(())
         }
+        ["import", backup] => app.session.import(Path::new(backup)).map(|done| {
+            println!("{}", json!(done));
+        }),
         ["ignore", game] => app.session.link(game, false),
         ["connect"] => app.connect(None),
         ["connect", file] => app.connect(Some(file)),

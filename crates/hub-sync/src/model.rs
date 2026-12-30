@@ -51,6 +51,10 @@ pub struct Version {
     pub device_id: String,
     pub device_name: String,
     pub created_ms: u64,
+    /// The time a game was played it was sent in. While it runs its save is
+    /// sent again and again: only the last of them is a version to go back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playing: Option<String>,
     /// From a folder the user picked: another device has to remember where
     /// it put it, since no rule names it.
     #[serde(default)]
@@ -62,8 +66,86 @@ pub struct Version {
     pub files: Vec<SavedFile>,
 }
 
-/// Whether two saves have the same files with the same bytes.
+/// Whether a folder's name is a Steam account's number: God of War keeps a
+/// folder for each inside its own. Not a date, nor a time as some games name
+/// their slots.
+pub fn is_account(name: &str) -> bool {
+    if name.starts_with('0') || !name.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match name.len() {
+        17 => name.starts_with("7656119"),
+        7 | 9 => true,
+        10 => name.parse::<u64>().is_ok_and(|n| {
+            n <= u64::from(u32::MAX) && !(1_500_000_000..1_900_000_000).contains(&n)
+        }),
+        8 => !name.starts_with("19") && !name.starts_with("20"),
+        _ => false,
+    }
+}
+
+/// The account a file of a save belongs to, and among which others: a rule
+/// names the folder, or it is the first one in the place.
+pub fn account_of(file: &SavedFile) -> Option<(String, &str)> {
+    if let Some(id) = &file.place.user_id {
+        return Some((file.place.portable.clone(), id));
+    }
+    let id = account_in(&file.relative)?;
+    Some((format!("{}/", file.place.portable), id))
+}
+
+pub fn account_in(relative: &str) -> Option<&str> {
+    let (first, _) = relative.split_once('/')?;
+    is_account(first).then_some(first)
+}
+
+pub fn accounts(files: &[SavedFile]) -> BTreeSet<(String, &str)> {
+    files.iter().filter_map(account_of).collect()
+}
+
+/// The same save as `own` says the accounts are called here: of each group
+/// the files of the one played last, and what belongs to no account. A group
+/// `own` doesn't know stays as it is.
+pub fn for_accounts(files: &[SavedFile], own: impl Fn(&str) -> Option<String>) -> Vec<SavedFile> {
+    let mut last: BTreeMap<String, (u64, &str)> = BTreeMap::new();
+    for file in files {
+        if let Some((group, id)) = account_of(file) {
+            let found = last.entry(group).or_insert((0, id));
+            *found = (*found).max((file.modified_ms, id));
+        }
+    }
+    files
+        .iter()
+        .filter_map(|f| {
+            let mut file = f.clone();
+            if let Some((group, id)) = account_of(f)
+                && let Some(to) = own(&group)
+            {
+                if last.get(&group).is_none_or(|(_, last)| *last != id) {
+                    return None;
+                }
+                if file.place.user_id.is_some() {
+                    file.place.user_id = Some(to);
+                } else {
+                    file.relative = format!("{to}{}", &f.relative[id.len()..]);
+                }
+            }
+            Some(file)
+        })
+        .collect()
+}
+
+/// Whether two saves have the same files with the same bytes. The same game
+/// may run as another account on another device: that is no difference.
 pub fn same_files(a: &[SavedFile], b: &[SavedFile]) -> bool {
+    if accounts(a) != accounts(b) {
+        let plain = |files| for_accounts(files, |_| Some("0".into()));
+        return same_named(&plain(a), &plain(b));
+    }
+    same_named(a, b)
+}
+
+fn same_named(a: &[SavedFile], b: &[SavedFile]) -> bool {
     let set = |files: &[SavedFile]| -> BTreeSet<(Place, String, String)> {
         files
             .iter()
@@ -83,7 +165,40 @@ pub struct History {
     pub versions: BTreeMap<String, Version>,
 }
 
+/// How many saves of a game can be gone back to.
+pub const KEPT: usize = 4;
+
 impl History {
+    /// The versions whose files are kept: the last few that differ, and the
+    /// newest of each side of a conflict. The others are only names, which
+    /// say what came from what. Every device finds the same ones.
+    pub fn kept(&self) -> HashSet<&str> {
+        let heads: HashSet<&str> = self.heads().iter().map(|v| v.id.as_str()).collect();
+        let mut all: Vec<&Version> = self.versions.values().collect();
+        all.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then(a.id.cmp(&b.id)));
+        let mut saves: Vec<&Version> = Vec::new();
+        let mut played: HashSet<&str> = HashSet::new();
+        let mut out = HashSet::new();
+        for version in all {
+            let head = heads.contains(version.id.as_str());
+            let again = version
+                .playing
+                .as_deref()
+                .is_some_and(|p| !played.insert(p));
+            if again && !head {
+                continue;
+            }
+            if saves.iter().any(|s| same_files(&s.files, &version.files)) {
+                // its files are kept anyway, unless under other names
+                out.insert(version.id.as_str());
+            } else if head || saves.len() < KEPT {
+                saves.push(version);
+                out.insert(version.id.as_str());
+            }
+        }
+        out
+    }
+
     /// The versions no other one came from. More than one: a conflict.
     pub fn heads(&self) -> Vec<&Version> {
         let parents: HashSet<&str> = self
@@ -148,6 +263,10 @@ pub struct State {
     /// without a choice, the one played last.
     #[serde(default)]
     pub copies: BTreeMap<String, PathBuf>,
+    /// `<game>` -> the account it runs as here, for each folder with accounts
+    /// ("": the user said so, for all of them).
+    #[serde(default)]
+    pub accounts: BTreeMap<String, BTreeMap<String, Own>>,
     /// Games whose copy the user chose just now: it goes where the game is
     /// played, over what is there.
     #[serde(default)]
@@ -159,6 +278,21 @@ pub struct State {
     /// `<game>/<system>` -> the version the files here were last equal to.
     pub base: BTreeMap<String, String>,
     pub last_sync_ms: u64,
+    /// `<game>` -> the time it is being played, see [`Version::playing`].
+    #[serde(default)]
+    pub playing: BTreeMap<String, String>,
+    /// The versions whose files were taken out of the cloud.
+    #[serde(default)]
+    pub thinned: BTreeSet<String>,
+}
+
+/// An account, and since when it is known to be the one: when the game writes
+/// as another one later, that is it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Own {
+    pub id: String,
+    pub since_ms: u64,
 }
 
 /// The first version kept one folder a game.

@@ -17,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 dirs.workspace = true
 walkdir = "=2.5.0"
+serde_yaml_ng = "0.10"
 chrono.workspace = true
 uuid = { version = "1.11.0", features = ["v4"] }
 

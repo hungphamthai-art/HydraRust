@@ -673,7 +673,7 @@ impl Games {
     /// The games that run, Steam's own too.
     pub fn running(&self, processes: &[Process]) -> Vec<Event> {
         let mut out: Vec<Event> = Vec::new();
-        for process in processes {
+        for process in &process::without_installs(processes) {
             let game = self.game(process).or_else(|| {
                 let steam = process.steam_app?;
                 let title = self.steams.get(&steam)?;

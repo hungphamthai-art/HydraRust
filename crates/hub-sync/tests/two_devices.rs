@@ -22,6 +22,10 @@ const MANIFEST: &str = r#"
     "<winAppData>/StardewValley/Saves": { tags: [save], when: [{ os: windows }] }
     "<xdgConfig>/StardewValley/Saves": { tags: [save], when: [{ os: linux }] }
   steam: { id: 413150 }
+"God of War":
+  files:
+    "<home>/Saved Games/God of War": { tags: [save], when: [{ os: windows }] }
+  steam: { id: 1593500 }
 "Portable Quest":
   files:
     "<base>/Saves/*.sav": { tags: [save], when: [{ os: windows }] }
@@ -594,4 +598,192 @@ fn a_picked_folder_follows_to_the_other_device() {
     assert_eq!(w.pc.sync(&w.store).restored, [title]);
     let back = fs::read_to_string(documents.join("HomeData/slot1.dat")).unwrap();
     assert_eq!(back, "played there");
+}
+
+/// The game keeps a folder for each account in its own, and runs as another
+/// one on every device.
+#[test]
+fn a_save_goes_to_the_account_the_game_uses_here() {
+    let cloud = TempDir::new().unwrap();
+    let store = Folder(cloud.path().into());
+    let (mut deck, mut pc) = (Device::new(false), Device::new(true));
+    for device in [&mut deck, &mut pc] {
+        let folder = device.root.path().join("Games/God of War");
+        put(&folder.join("GoW.exe"), "");
+        let prefix = (!device.windows).then(|| device.root.path().join("prefix"));
+        if let Some(prefix) = &prefix {
+            fs::create_dir_all(prefix.join("drive_c/users/steamuser")).unwrap();
+        }
+        device.library = vec![LibraryGame {
+            shop: "steam".into(),
+            object_id: "1593500".into(),
+            title: "God of War".into(),
+            executable: Some(folder.join("GoW.exe")),
+            prefix,
+        }];
+    }
+    let saves = |d: &Device| {
+        let home = if d.windows {
+            "Users/me"
+        } else {
+            "prefix/drive_c/users/steamuser"
+        };
+        d.root.path().join(home).join("Saved Games/God of War")
+    };
+    const DECK: &str = "1420711335/slot0/game.sav";
+    const PC: &str = "2067922899/slot0/game.sav";
+    let read = |d: &Device, name: &str| fs::read_to_string(saves(d).join(name)).ok();
+    let war = |outcome: &Outcome| -> GameStatus {
+        let game = outcome.games.iter().find(|g| g.title == "God of War");
+        game.unwrap_or_else(|| panic!("{outcome:#?}")).clone()
+    };
+    let play = |d: &Device, name: &str, text: &str| {
+        // newer than what was there
+        let path = saves(d).join(name);
+        put(&path, text);
+        let time = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    put(&saves(&deck).join(DECK), "deck");
+    deck.with(&store, Vec::new(), |e| {
+        let game = war(&e.sync(None, false).unwrap()).game;
+        e.state.confirmed.insert(game);
+        e.save_state().unwrap();
+    });
+    assert_eq!(deck.sync(&store).uploaded, ["God of War"]);
+
+    // the PC has its own, in a folder the user picked by hand
+    put(&saves(&pc).join(PC), "pc");
+    let game = war(&deck.sync(&store)).game;
+    pc.with(&store, Vec::new(), |e| {
+        let own = saves(&pc).join("2067922899");
+        e.state.folders.insert(game.clone(), vec![own]);
+        e.save_state().unwrap();
+    });
+    let seen = war(&pc.sync(&store));
+    assert_eq!(seen.status, Status::Conflict, "{seen:#?}");
+    let theirs = seen.versions.iter().find(|v| v.newest).unwrap().id.clone();
+    pc.choose(&store, &seen, Some(&theirs));
+    assert_eq!(read(&pc, PC).as_deref(), Some("deck"));
+    assert_eq!(read(&pc, DECK), None);
+    assert_eq!(war(&pc.sync(&store)).status, Status::Synced);
+
+    // and from now on both ways, each under its own number
+    play(&pc, PC, "pc 2");
+    assert_eq!(pc.sync(&store).uploaded, ["God of War"]);
+    assert_eq!(deck.sync(&store).restored, ["God of War"]);
+    assert_eq!(read(&deck, DECK).as_deref(), Some("pc 2"));
+    assert_eq!(read(&deck, PC), None);
+    play(&deck, DECK, "deck 3");
+    assert_eq!(deck.sync(&store).uploaded, ["God of War"]);
+    assert_eq!(pc.sync(&store).restored, ["God of War"]);
+    assert_eq!(read(&pc, PC).as_deref(), Some("deck 3"));
+
+    // another number's folder too: the one played last is the game's, and
+    // the other stays as it is
+    let other = Device::new(true);
+    let other = Device {
+        library: vec![LibraryGame {
+            executable: Some(other.root.path().join("Games/God of War/GoW.exe")),
+            ..pc.library[0].clone()
+        }],
+        ..other
+    };
+    const OTHER: &str = "123456789/slot0/game.sav";
+    put(&other.root.path().join("Games/God of War/GoW.exe"), "");
+    put(&saves(&other).join(PC), "old");
+    play(&other, OTHER, "mine");
+    let seen = war(&other.sync(&store));
+    assert_eq!((seen.status, seen.copies.len()), (Status::Conflict, 2));
+    assert!(seen.copies[0].used && seen.copies[0].prefix.ends_with("123456789"));
+    let newest = |g: &GameStatus| g.versions.iter().find(|v| v.newest).unwrap().id.clone();
+    other.choose(&store, &seen, Some(&newest(&seen)));
+    assert_eq!(read(&other, OTHER).as_deref(), Some("deck 3"));
+    assert_eq!(read(&other, PC).as_deref(), Some("old"));
+    let time = std::time::Duration::from_secs(5);
+    let step = |d: &Device, name: &str| {
+        let file = fs::File::options()
+            .write(true)
+            .open(saves(d).join(name))
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() + time)
+            .unwrap();
+    };
+    play(&other, OTHER, "other 4");
+    step(&other, OTHER);
+    assert_eq!(other.sync(&store).uploaded, ["God of War"]);
+    assert_eq!(deck.sync(&store).restored, ["God of War"]);
+    assert_eq!(read(&deck, DECK).as_deref(), Some("other 4"));
+
+    // a new start as a new number is never sent over the old save
+    let fresh = "987654321/slot0/game.sav";
+    put(&saves(&deck).join(fresh), "a new start");
+    step(&deck, fresh);
+    let seen = war(&deck.sync(&store));
+    assert_eq!(seen.status, Status::Conflict, "{seen:#?}");
+    deck.choose(&store, &seen, Some(&newest(&seen)));
+    assert_eq!(read(&deck, fresh).as_deref(), Some("other 4"));
+}
+
+/// The computer may be switched off while the game runs: its save is there
+/// already. The last four that differ are kept, and one for each time played.
+#[test]
+fn sent_while_playing_and_only_four_are_kept() {
+    let cloud = TempDir::new().unwrap();
+    let store = Folder(cloud.path().into());
+    let (deck, pc) = (Device::new(false), Device::new(true));
+    let running = |d: &Device| Process {
+        pid: 9,
+        parent: None,
+        name: "eldenring.exe".into(),
+        executable: Some(d.steam().join("steamapps/common/ELDEN RING/eldenring.exe")),
+        steam_app: Some(1_245_620),
+        shortcut: None,
+        prefix: None,
+    };
+    let play = |text: &str, time: &str| {
+        deck.write("ER0000.sl2", text);
+        deck.with(&store, vec![running(&deck)], |e| {
+            let game = elden(&e.sync(None, false).unwrap()).clone();
+            assert_eq!(game.status, Status::Busy);
+            e.state.playing.insert(game.game.clone(), time.into());
+            e.while_playing = true;
+            let sent = e.sync(Some(&game.game), true).unwrap();
+            assert_eq!(sent.uploaded, ["ELDEN RING"], "{sent:#?}");
+        });
+    };
+    let blobs = || fs::read_dir(cloud.path().join("blobs")).unwrap().count();
+    for time in ["one", "two", "three", "four", "five", "six"] {
+        for part in 0..3 {
+            play(&format!("{time} {part}"), time);
+            // the other device has it while the game still runs here
+            assert_eq!(pc.sync(&store).restored, ["ELDEN RING"]);
+            assert_eq!(pc.read("ER0000.sl2"), Some(format!("{time} {part}")));
+        }
+        assert_eq!(elden(&deck.sync(&store)).status, Status::Synced);
+    }
+    let seen = elden(&deck.sync(&store)).clone();
+    assert_eq!(seen.versions.len(), 4, "{seen:#?}");
+    assert_eq!(blobs(), 4);
+    assert_eq!(elden(&pc.sync(&store)).versions.len(), 4);
+
+    // each of them can be gone back to, and what is here now is kept too
+    let oldest = seen.versions.last().unwrap().id.clone();
+    pc.choose(&store, &seen, Some(&oldest));
+    assert_eq!(pc.read("ER0000.sl2").as_deref(), Some("three 2"));
+    assert_eq!(deck.sync(&store).restored, ["ELDEN RING"]);
+    assert_eq!(deck.read("ER0000.sl2").as_deref(), Some("three 2"));
+    let newest = &elden(&deck.sync(&store)).versions.clone()[1..];
+    assert!(newest.iter().any(|v| !v.newest));
+
+    // while it runs nothing is put in its place
+    pc.write("ER0000.sl2", "from the pc");
+    assert_eq!(pc.sync(&store).uploaded, ["ELDEN RING"]);
+    deck.with(&store, vec![running(&deck)], |e| {
+        e.while_playing = true;
+        let seen = e.sync(Some(&seen.game), true).unwrap();
+        assert!(seen.restored.is_empty() && seen.uploaded.is_empty());
+    });
+    assert_eq!(deck.read("ER0000.sl2").as_deref(), Some("three 2"));
 }

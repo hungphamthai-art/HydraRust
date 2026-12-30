@@ -241,6 +241,8 @@ export function explain(error: string): string {
   if (error.startsWith("not-connected")) return "Chưa đăng nhập Google Drive.";
   if (error.includes("client_secret")) return "Chưa thấy file client_secret….json trong thư mục Downloads.";
   if (error.includes("can't be a save folder")) return "Thư mục này quá rộng, không dùng làm chỗ lưu save được.";
+  if (error.startsWith("no-backup")) return "File này không có backup của Ludusavi.";
+  if (error.startsWith("zip:")) return "Không mở được file .zip này.";
   if (error.includes("is not there")) return "Không còn thấy chỗ này.";
   if (error.includes("in use")) return "Đang được dùng.";
   if (error.includes("personal files")) return "Có quá nhiều file cá nhân bên trong, bạn xem lại trước.";

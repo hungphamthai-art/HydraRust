@@ -159,6 +159,10 @@ pub fn classify(relative: &str, tags: Tags) -> FileKind {
     if config && !(tags.save && !tags.config) {
         return FileKind::Config;
     }
+    // which mods are on: beside the saves, written at every start
+    if matches!(stem, "enabledmods" | "modlist" | "loadorder") {
+        return FileKind::Mod;
+    }
     let saved = tags.save || has_save_shape(&folders, file);
     let backup = matches!(extension, "bak" | "backup" | "old")
         || folders.iter().any(|f| matches!(*f, "backup" | "backups"));
