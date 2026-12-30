@@ -741,14 +741,38 @@ fn a_save_goes_to_the_account_the_game_uses_here() {
     assert_eq!(deck.sync(&store).restored, ["God of War"]);
     assert_eq!(read(&deck, DECK).as_deref(), Some("other 4"));
 
-    // a new start as a new number is never sent over the old save
+    // removed, and another copy installed that runs as a new number: the old
+    // save goes on there, and what the copy made is kept as a version
     let fresh = "987654321/slot0/game.sav";
     put(&saves(&deck).join(fresh), "a new start");
     step(&deck, fresh);
-    let seen = war(&deck.sync(&store));
-    assert_eq!(seen.status, Status::Conflict, "{seen:#?}");
-    deck.choose(&store, &seen, Some(&newest(&seen)));
+    assert_eq!(deck.sync(&store).restored, ["God of War"]);
     assert_eq!(read(&deck, fresh).as_deref(), Some("other 4"));
+    let seen = war(&deck.sync(&store));
+    assert_eq!(seen.status, Status::Synced, "{seen:#?}");
+    let blobs = fs::read_dir(cloud.path().join("blobs")).unwrap();
+    let kept = blobs
+        .flatten()
+        .any(|b| fs::read_to_string(b.path()).unwrap() == "a new start");
+    assert!(kept);
+
+    // one that is no new folder any more is asked about
+    let later = "555444333/slot0/game.sav";
+    put(&saves(&deck).join(later), "played for days");
+    step(&deck, later);
+    let time = std::time::SystemTime::now() + std::time::Duration::from_secs(20);
+    fs::File::options()
+        .write(true)
+        .open(saves(&deck).join(later))
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    let seen = deck.with(&store, Vec::new(), |e| {
+        e.new_for = std::time::Duration::ZERO;
+        war(&e.sync(None, true).unwrap())
+    });
+    assert_eq!(seen.status, Status::Conflict, "{seen:#?}");
+    assert_eq!(read(&deck, later).as_deref(), Some("played for days"));
 }
 
 /// The computer may be switched off while the game runs: its save is there

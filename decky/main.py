@@ -268,6 +268,9 @@ class Plugin:
                     self.playing = None if event["game"]["step"] == "closed" else event["game"]
                     await decky.emit("game", event["game"])
                     continue
+                if event.get("trace"):
+                    await decky.emit("trace", event["trace"])
+                    continue
                 if event.get("reached"):
                     await decky.emit("reached", event["reached"])
                     continue
@@ -885,6 +888,13 @@ class Plugin:
             # they go to the games that are installed here
             asyncio.create_task(self._run("sync", seconds=SYNC_SECONDS))
         return answer
+
+    async def traces(self):
+        """What became of the saves on this device, the newest first."""
+        return await self._run("traces")
+
+    async def take_back(self, game: str, backup: str):
+        return await self._run("take-back", game, backup, seconds=SYNC_SECONDS)
 
     async def use_copy(self, game: str, prefix: str):
         return await self._then_look(await self._run("copy", game, prefix), game)

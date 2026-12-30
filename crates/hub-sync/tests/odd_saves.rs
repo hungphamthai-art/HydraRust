@@ -10,9 +10,13 @@ use hub_discovery::machine::{LibraryGame, Machine};
 use hub_discovery::manifest::Manifest;
 use hub_discovery::process::Process;
 use hub_discovery::shortcuts::Shortcut;
+use hub_sync::companion::Companion;
 use hub_sync::engine::{Engine, Outcome, Status};
 use hub_sync::finder::Finder;
+use hub_sync::play::Games;
+use hub_sync::session::Session;
 use hub_sync::store::Folder;
+use hub_sync::trace::{self, What};
 use tempfile::TempDir;
 
 const MANIFEST: &str =
@@ -271,4 +275,267 @@ fn a_folder_of_games_is_nobodys() {
     };
     assert_eq!(of("Axe Like"), Status::Busy);
     assert_ne!(of("Zelda Like"), Status::Busy);
+}
+
+/// A game with a rule, played on this device, with its save in the cloud.
+struct Played {
+    deck: Device,
+    cloud: TempDir,
+    session: Session,
+    library: Vec<LibraryGame>,
+    game: String,
+    process: Process,
+}
+
+const SAVES: &str = "AppData/Roaming/Known/Saves";
+
+fn played(files: &[(&str, &[u8])]) -> Played {
+    let (deck, cloud) = (Device::new(), TempDir::new().unwrap());
+    let state = deck.root.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let rule = "\"Known Game\":\n  files: { \"<winAppData>/Known/Saves\": { tags: [save], when: [{ os: windows }] } }\n  steam: { id: 777 }\n";
+    fs::write(state.join("manifest.yaml"), rule).unwrap();
+    let exe = deck.root.path().join("Games/Known/known.exe");
+    put(&exe, "");
+    let library = vec![LibraryGame {
+        shop: "steam".into(),
+        object_id: "777".into(),
+        title: "Known Game".into(),
+        executable: Some(exe.clone()),
+        prefix: Some(deck.prefix()),
+    }];
+    let mut session = Session::new(state).unwrap();
+    session.home = Some(deck.root.path().into());
+    session.store = Some(cloud.path().into());
+    session.set_library(&library).unwrap();
+    for (name, bytes) in files {
+        let path = deck.user().join(SAVES).join(name);
+        put(&path, "");
+        fs::write(&path, bytes).unwrap();
+        let when = SystemTime::now() - Duration::from_secs(600);
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(when).unwrap();
+    }
+    let game = session.game_id("steam", "777", "Known Game").unwrap();
+    session.link(&game, true).unwrap();
+    let sent = session.sync(None, true).unwrap();
+    assert_eq!(sent.uploaded, ["Known Game"], "{sent:#?}");
+    let process = Process {
+        pid: 77,
+        name: "known.exe".into(),
+        executable: Some(exe),
+        prefix: Some(deck.prefix()),
+        ..Process::default()
+    };
+    Played {
+        deck,
+        cloud,
+        session,
+        library,
+        game,
+        process,
+    }
+}
+
+impl Played {
+    /// The game runs, writes `files` below the user's folder, and closes.
+    fn play(&mut self, files: &[(String, &[u8])]) {
+        let home = self.deck.root.path();
+        let games = Games::of(&self.session.folder, Some(Machine::linux(home)));
+        let mut companion = Companion::default();
+        let running = [self.process.clone()];
+        assert!(
+            companion
+                .look(&mut self.session, &running, &games, &|_| ())
+                .is_empty()
+        );
+        for (name, bytes) in files {
+            let path = self.deck.user().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+        }
+        companion.look(&mut self.session, &running, &games, &|_| ());
+        let mut closed = Vec::new();
+        for _ in 0..3 {
+            closed.extend(companion.look(&mut self.session, &[], &games, &|_| ()));
+        }
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].game.as_ref(), Some(&self.game));
+        std::thread::sleep(Duration::from_millis(1_700));
+    }
+
+    fn sync(&mut self) -> Outcome {
+        self.session.sync(Some(&self.game), true).unwrap()
+    }
+
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        fs::read(self.deck.user().join(name)).ok()
+    }
+
+    fn traces(&self) -> Vec<What> {
+        trace::all(&self.session.folder)
+            .iter()
+            .map(|e| e.what)
+            .collect()
+    }
+}
+
+/// Encrypted, and with nothing in its name.
+const SECRET: &[u8] = &[
+    0x9f, 1, 2, 200, 201, 3, 0, 0, 7, 8, 9, 1, 2, 3, 4, 5, 6, 80, 80, 80,
+];
+const SECRET_NEW: &[u8] = &[
+    0x11, 9, 2, 100, 220, 3, 0, 1, 7, 8, 9, 1, 2, 3, 4, 5, 6, 1, 1, 1,
+];
+
+/// Another copy of the game keeps its save somewhere else: it is seen while
+/// playing, wherever that is, and the old save goes on there.
+#[test]
+fn a_copy_that_saves_somewhere_else_gets_the_old_save() {
+    let places = [
+        "AppData/Roaming/GSE Saves/777/remote/989898",
+        "AppData/Local/KnownStudio/Known/989898",
+        "AppData/LocalLow/KnownStudio/Known",
+        "Documents/Known/Player/989898",
+        "Saved Games/Known/989898",
+    ];
+    for there in places {
+        // several slots, a file without an ending, and one beside them
+        let mut one = played(&[
+            ("76223/profile", SECRET),
+            ("76223/slot1.sav", b"GVAS 80 hours in the first"),
+            ("76223/slot2.sav", b"GVAS 12 hours in the second"),
+            ("76223/thumbs/slot1.bin", SECRET),
+        ]);
+        one.play(&[
+            (format!("{there}/profile"), SECRET_NEW),
+            (format!("{there}/slot1.sav"), b"GVAS a new start, 1 minute"),
+        ]);
+        let done = one.sync();
+        assert_eq!(done.restored, ["Known Game"], "{there}: {done:#?}");
+        let read = |one: &Played, name: &str| one.read(&format!("{there}/{name}"));
+        assert_eq!(read(&one, "profile").as_deref(), Some(SECRET), "{there}");
+        assert_eq!(
+            read(&one, "slot1.sav").as_deref(),
+            Some(&b"GVAS 80 hours in the first"[..])
+        );
+        assert!(read(&one, "slot2.sav").is_some() && read(&one, "thumbs/slot1.bin").is_some());
+        // where it was stays as it was
+        assert_eq!(
+            one.read(&format!("{SAVES}/76223/profile")).as_deref(),
+            Some(SECRET)
+        );
+        let status = one.sync().games[0].clone();
+        assert_eq!(status.status, Status::Synced, "{status:#?}");
+        assert!(status.moved && status.versions.len() <= 4);
+        let seen = one.traces();
+        assert!(seen.contains(&What::NewPlace) && seen.contains(&What::Mapped));
+
+        // the user takes it back: the new start is there again
+        let history = trace::all(&one.session.folder);
+        let backup = history.iter().rev().find_map(|e| e.backup.clone()).unwrap();
+        let game = one.game.clone();
+        one.session.take_back(&game, &backup).unwrap();
+        assert_eq!(read(&one, "profile").as_deref(), Some(SECRET_NEW));
+        assert_eq!(one.sync().games[0].status, Status::Synced);
+        assert!(one.session.take_back(&game, "../../x").is_err());
+    }
+}
+
+/// From there it goes on, and a device with the first copy of the game gets
+/// it where that one looks.
+#[test]
+fn two_places_are_one_save() {
+    let mut one = played(&[("76223/slot1.sav", b"80 hours of playing")]);
+    let new = "AppData/Roaming/GSE Saves/777/remote/989898/slot1.sav";
+    one.play(&[(new.into(), b"a new start of it all")]);
+    assert_eq!(one.sync().restored, ["Known Game"]);
+    fs::write(one.deck.user().join(new), "81 hours").unwrap();
+    std::thread::sleep(Duration::from_millis(1_700));
+    assert_eq!(one.sync().uploaded, ["Known Game"]);
+
+    let other = Device::new();
+    let folder = other.root.path().join("state");
+    fs::create_dir_all(&folder).unwrap();
+    let manifest = one.session.folder.join("manifest.yaml");
+    fs::copy(manifest, folder.join("manifest.yaml")).unwrap();
+    let exe = other.root.path().join("Games/Known/known.exe");
+    put(&exe, "");
+    let first = other.user().join(SAVES).join("76223/slot1.sav");
+    put(&first, "80 hours of playing");
+    let mut session = Session::new(folder).unwrap();
+    session.home = Some(other.root.path().into());
+    session.store = Some(one.cloud.path().into());
+    let library = [LibraryGame {
+        executable: Some(exe),
+        prefix: Some(other.prefix()),
+        ..one.library[0].clone()
+    }];
+    session.set_library(&library).unwrap();
+    session.link(&one.game, true).unwrap();
+    // both changed, as far as this device can tell: asked once
+    let seen = session.sync(None, true).unwrap();
+    let status = seen.games.iter().find(|g| g.game == one.game).unwrap();
+    assert_eq!(status.status, Status::Conflict);
+    let newest = status.versions.iter().find(|v| v.newest).unwrap();
+    session
+        .choose(&one.game, &status.system, Some(&newest.id))
+        .unwrap();
+    assert_eq!(fs::read_to_string(&first).unwrap(), "81 hours");
+    let only = other.user().join("AppData/Roaming/GSE Saves");
+    assert!(!only.exists(), "no second folder");
+    // and back
+    fs::write(&first, "82 hours").unwrap();
+    std::thread::sleep(Duration::from_millis(1_700));
+    assert_eq!(
+        session.sync(Some(&one.game), true).unwrap().uploaded,
+        ["Known Game"]
+    );
+    assert_eq!(one.sync().restored, ["Known Game"]);
+    assert_eq!(one.read(new).as_deref(), Some(&b"82 hours"[..]));
+}
+
+/// What isn't sure is left alone.
+#[test]
+fn a_file_that_only_has_the_name_is_not_the_save() {
+    let mut one = played(&[("76223/slot1.sav", b"GVAS\x02\0 80 hours in the first")]);
+    let log = "AppData/Local/KnownStudio/Known/slot1.sav";
+    one.play(&[(log.into(), b"2026-12-30 opened slot 1, all is well")]);
+    let after = one.sync();
+    assert!(after.restored.is_empty() && after.uploaded.is_empty());
+    assert_eq!(after.games[0].status, Status::Synced);
+    assert!(!after.games[0].moved);
+    assert_eq!(one.traces(), [What::Unsure]);
+    // it writes there again, and now it looks like one: still not without a
+    // word, the user may have played on in it
+    one.play(&[(log.into(), b"GVAS\x02\0 2 hours of the new one")]);
+    assert!(one.sync().restored.is_empty());
+    let game = one.game.clone();
+    let place = one.deck.user().join("AppData/Local/KnownStudio/Known");
+    one.session.set_folders(&game, vec![place]).unwrap();
+    let asked = one.sync().games[0].clone();
+    assert_eq!(asked.status, Status::Conflict);
+    let old = asked.versions[0].id.clone();
+    one.session.choose(&game, "windows", Some(&old)).unwrap();
+    assert_eq!(
+        one.read(log).as_deref(),
+        Some(&b"GVAS\x02\0 80 hours in the first"[..])
+    );
+    assert_eq!(one.sync().games[0].status, Status::Synced);
+
+    // and a game that writes where it always did is never looked for elsewhere
+    let mut one = played(&[("76223/slot1.sav", b"GVAS\x02\0 80 hours in the first")]);
+    one.play(&[
+        (
+            format!("{SAVES}/76223/slot1.sav"),
+            b"GVAS 81 hours in the first",
+        ),
+        (
+            "AppData/Local/KnownStudio/Known/slot1.sav".into(),
+            b"GVAS a copy it makes itself",
+        ),
+    ]);
+    let after = one.sync();
+    assert_eq!(after.uploaded, ["Known Game"], "{after:#?}");
+    assert!(one.traces().is_empty());
 }

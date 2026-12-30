@@ -370,6 +370,15 @@ impl Session {
         done
     }
 
+    /// The user takes a change back: what the save was before `backup` was
+    /// made is there again, and becomes the newest.
+    pub fn take_back(&mut self, game: &str, backup: &str) -> Result<()> {
+        self.with_engine(|engine| {
+            engine.take_back(game, backup)?;
+            Ok(())
+        })
+    }
+
     /// Only what was played: right after a game.
     pub fn sync_history(&self) -> Result<bool> {
         play::sync(&self.folder, self.open_store()?.as_ref())
@@ -449,7 +458,18 @@ impl Session {
                     return Err("this folder can't be a save folder".into());
                 }
             }
+            // it was seen while playing, and left for the user to say: which
+            // of the two saves goes on is the next question
+            if let [one] = paths.as_slice()
+                && crate::trace::was_unsure(&engine.folder, game, one)
+            {
+                engine.state.asked.insert(game.into());
+                return engine.move_place(game, &[], one);
+            }
             engine.state.suggested.remove(game);
+            engine.state.asked.remove(game);
+            engine.state.moved.remove(game);
+            engine.state.moved_now.remove(game);
             if paths.is_empty() {
                 engine.state.folders.remove(game);
             } else {

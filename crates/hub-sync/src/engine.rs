@@ -16,12 +16,13 @@ use hub_discovery::scan::{
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    FORMAT, History, Own, Place, Result, SavedFile, State, Version, account_in, accounts,
+    FORMAT, History, Own, Place, Result, SavedFile, State, Version, account_in, accounts, fit,
     for_accounts, is_account, is_safe_id, is_safe_relative, keys, read_json, same_files,
     write_json,
 };
 use crate::place::{self, NewFile};
 use crate::store::Store;
+use crate::trace::{self, What};
 
 const VERSIONS: &str = "versions";
 const BLOBS: &str = "blobs";
@@ -83,6 +84,12 @@ pub struct GameStatus {
     /// This device's saves of the game, when several prefixes have one.
     #[serde(default)]
     pub copies: Vec<Copy>,
+    /// The account it is under here.
+    #[serde(default)]
+    pub account: Option<String>,
+    /// It was seen saving somewhere else than its rule says.
+    #[serde(default)]
+    pub moved: bool,
     pub message: Option<String>,
 }
 
@@ -213,6 +220,9 @@ pub struct Engine<'a> {
     pub keep_all: bool,
     /// When a version was made, if not now: it comes from a backup.
     pub made_ms: Option<u64>,
+    /// How long a save's folder counts as just made: see
+    /// [`Engine::is_new_start`].
+    pub new_for: Duration,
     _lock: std::fs::File,
 }
 
@@ -273,6 +283,7 @@ impl<'a> Engine<'a> {
             while_playing: false,
             keep_all: false,
             made_ms: None,
+            new_for: Duration::from_secs(3 * 60 * 60),
             _lock: lock,
         })
     }
@@ -302,6 +313,12 @@ impl<'a> Engine<'a> {
             .games
             .iter()
             .position(|g| game_uuid(g) == game)
+    }
+
+    fn title_of(&self, game: &str) -> String {
+        self.index_of(game)
+            .map(|i| self.manifest.games[i].name.clone())
+            .unwrap_or_default()
     }
 
     fn is_running(&self, game: &str, steam: Option<u64>) -> bool {
@@ -637,14 +654,69 @@ impl<'a> Engine<'a> {
             return;
         }
         let game = key.split('/').next().unwrap_or_default();
+        let title = self.title_of(game);
         let known = self.state.accounts.entry(game.into()).or_default();
         for (group, id) in own {
+            if let Some(before) = known.get(group).filter(|before| before.id != *id) {
+                let entry = trace::Entry {
+                    from: before.id.clone(),
+                    to: id.clone(),
+                    ..trace::entry(game, &title, What::NewId)
+                };
+                trace::note(&self.folder, entry);
+            }
             let own = Own {
                 id: id.clone(),
                 since_ms: now_ms(),
             };
             known.insert(group.clone(), own);
         }
+    }
+
+    /// The game was seen saving in `folder`, and not where its save was: from
+    /// now on it is there, and what was saved before is brought there.
+    pub fn move_place(&mut self, game: &str, from: &[PathBuf], folder: &Path) -> Result<()> {
+        trace::note(
+            &self.folder,
+            trace::Entry {
+                from: from
+                    .first()
+                    .map_or_else(String::new, |p| p.display().to_string()),
+                to: folder.display().to_string(),
+                ..trace::entry(game, &self.title_of(game), What::NewPlace)
+            },
+        );
+        self.state
+            .folders
+            .insert(game.into(), vec![folder.to_path_buf()]);
+        self.state.suggested.remove(game);
+        self.state.moved.insert(game.into());
+        self.state.moved_now.insert(game.into());
+        self.save_state()
+    }
+
+    /// See [`trace::take_back`]. The save it makes is this device's choice.
+    pub fn take_back(&mut self, game: &str, backup: &str) -> Result<()> {
+        let steam = self
+            .index_of(game)
+            .and_then(|i| self.manifest.games[i].steam);
+        if self.is_running(game, steam) {
+            return Err("the game is running".into());
+        }
+        trace::take_back(&self.folder, game, backup)?;
+        trace::note(
+            &self.folder,
+            trace::Entry {
+                to: backup.into(),
+                ..trace::entry(game, &self.title_of(game), What::TakenBack)
+            },
+        );
+        for system in ["windows", "linux"] {
+            if self.state.base.contains_key(&key(game, system)) {
+                self.choose(game, system, None)?;
+            }
+        }
+        Ok(())
     }
 
     /// The user says which account the game runs as here.
@@ -700,6 +772,7 @@ impl<'a> Engine<'a> {
             .state
             .folders
             .iter()
+            .filter(|(game, _)| !self.state.moved.contains(*game))
             .filter(|(game, paths)| !paths.is_empty() && paths.iter().all(|p| known(game, p)))
             .map(|(game, _)| game.clone())
             .collect();
@@ -720,17 +793,56 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// The game was removed and another copy of it installed, which made a
+    /// save of its own as another account or in another prefix: the user goes
+    /// on with the old one. Only while that folder is new, so that nobody has
+    /// got far in it; what it holds goes to the cloud as a version first.
+    fn is_new_start(&self, key: &str, local: &Local, message: Option<&str>) -> bool {
+        let game = key.split('/').next().unwrap_or_default();
+        let before = self
+            .state
+            .accounts
+            .get(game)
+            .is_some_and(|known| !known.is_empty());
+        let another = before && self.is_another_account(game, local);
+        if self.state.asked.contains(game) {
+            return false;
+        }
+        let moved = self.state.moved_now.contains(game);
+        if !moved && !self.state.base.contains_key(key)
+            || !another && message != Some("new-install")
+        {
+            return false;
+        }
+        let made = |folder: &Path| {
+            std::fs::metadata(folder)
+                .and_then(|m| m.created())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age < self.new_for)
+        };
+        !local.locations.is_empty()
+            && local.locations.iter().all(|l| {
+                let own = local.own.get(&format!("{}/", l.portable));
+                made(&own.map_or_else(|| l.path.clone(), |id| l.path.join(id)))
+            })
+    }
+
     /// The files of `version` as they belong here: under the account the game
     /// runs as on this device.
     fn as_here(&self, game: &str, local: Option<&Local>, version: &Version) -> Vec<SavedFile> {
         let known = self.state.accounts.get(game);
-        for_accounts(&version.files, |group| {
+        let files = for_accounts(&version.files, |group| {
             local.and_then(|l| l.own.get(group).cloned()).or_else(|| {
                 let known = known?;
                 let own = known.get(group).or_else(|| known.get(""))?;
                 Some(own.id.clone())
             })
-        })
+        });
+        match local {
+            Some(local) if !local.files.is_empty() => fit(&files, &local.files),
+            _ => files,
+        }
     }
 
     /// Makes sure every save in `prefix` is in the cloud, as an older version
@@ -770,10 +882,10 @@ impl<'a> Engine<'a> {
             let history = histories.get(key).unwrap_or(&empty);
             let kept = history.kept();
             if here.files.is_empty()
-                || history
-                    .versions
-                    .values()
-                    .any(|v| kept.contains(v.id.as_str()) && same_files(&v.files, &here.files))
+                || history.versions.values().any(|v| {
+                    kept.contains(v.id.as_str())
+                        && same_files(&fit(&v.files, &here.files), &here.files)
+                })
             {
                 continue;
             }
@@ -965,7 +1077,7 @@ impl<'a> Engine<'a> {
             return (Status::Conflict, None);
         }
         let head = heads[0];
-        if same_files(files, &head.files) {
+        if same_files(files, &fit(&head.files, files)) {
             return (Status::Synced, None);
         }
         let base = self
@@ -987,31 +1099,36 @@ impl<'a> Engine<'a> {
                 _ => (Status::CloudNewer, None),
             };
         }
+        let base_files = base.map_or_else(Vec::new, |b| fit(&b.files, files));
+        // it saves somewhere else since another copy of it is installed
+        if self.state.moved_now.contains(game) {
+            return (Status::Conflict, Some("new-install".into()));
+        }
         // a new start in a new prefix is no later part of the old save
         let prefix = local.and_then(|l| l.prefix.as_ref());
-        if let (Some(base), Some(last), Some(prefix)) = (base, self.state.prefixes.get(key), prefix)
+        if let (Some(_), Some(last), Some(prefix)) = (base, self.state.prefixes.get(key), prefix)
             && last != prefix
             && !self.state.chosen_now.contains(game)
-            && !same_files(files, &base.files)
+            && !same_files(files, &base_files)
         {
             return (Status::Conflict, Some("new-install".into()));
         }
-        if let (Some(base), Some(local)) = (base, local)
+        if let (Some(_), Some(local)) = (base, local)
             && self.is_another_account(game, local)
-            && !same_files(files, &base.files)
+            && !same_files(files, &base_files)
         {
             return (Status::Conflict, None);
         }
         match base {
             Some(base)
-                if same_files(files, &base.files) && history.descends(&head.id, &base.id) =>
+                if same_files(files, &base_files) && history.descends(&head.id, &base.id) =>
             {
                 (Status::CloudNewer, None)
             }
             // also when the other device chose the save this one went on from
             Some(base)
                 if base.id == head.id
-                    || (same_files(&head.files, &base.files)
+                    || (same_files(&head.files, &base_files)
                         && history.descends(&head.id, &base.id)) =>
             {
                 (Status::LocalNewer, None)
@@ -1087,6 +1204,8 @@ impl<'a> Engine<'a> {
                 })
                 .collect(),
             copies: local.map_or_else(Vec::new, |l| l.copies.clone()),
+            account: local.and_then(|l| l.own.values().next().cloned()),
+            moved: self.state.moved.contains(game),
             message,
         }
     }
@@ -1144,6 +1263,8 @@ impl<'a> Engine<'a> {
         self.state.base.insert(key.into(), version.id.clone());
         self.settle(key, local.prefix.clone());
         self.note_accounts(key, &local.own);
+        self.state.moved_now.remove(game);
+        self.state.asked.remove(game);
         self.save_state()?;
         Ok(version)
     }
@@ -1332,7 +1453,12 @@ impl<'a> Engine<'a> {
             return Err("this version has no files".into());
         }
         let mut version = version.clone();
-        version.files = self.as_here(game, local, &version);
+        let files = self.as_here(game, local, &version);
+        let mapped = files
+            .iter()
+            .zip(&version.files)
+            .any(|(here, there)| (&here.place, &here.relative) != (&there.place, &there.relative));
+        version.files = files;
         let version = &version;
         // where the save already is, else where the game would look
         let used = local.and_then(|l| {
@@ -1462,6 +1588,23 @@ impl<'a> Engine<'a> {
             .join(game)
             .join(format!("{}-{system}", now_ms()));
         place::replace(&files, &remove, &backup)?;
+        let first = files.first().and_then(|f| f.target.parent());
+        trace::note(
+            &self.folder,
+            trace::Entry {
+                from: crate::play::shown_name(&version.device_name, "linux"),
+                to: first.map_or_else(String::new, |p| p.display().to_string()),
+                backup: backup
+                    .file_name()
+                    .filter(|_| local.is_some_and(|l| !l.files.is_empty()))
+                    .map(|n| n.to_string_lossy().to_string()),
+                ..trace::entry(
+                    game,
+                    &version.title,
+                    if mapped { What::Mapped } else { What::Restored },
+                )
+            },
+        );
         let _ = std::fs::remove_dir_all(&staging);
         if !remember.is_empty() {
             self.state.folders.insert(game.into(), remember);
@@ -1471,6 +1614,8 @@ impl<'a> Engine<'a> {
         if let Some(local) = local {
             self.note_accounts(key, &local.own);
         }
+        self.state.moved_now.remove(game);
+        self.state.asked.remove(game);
         self.save_state()
     }
 
@@ -1607,6 +1752,7 @@ impl<'a> Engine<'a> {
         all.sort();
         all.dedup();
         let mut work: Vec<(usize, &String, Option<Version>)> = Vec::new();
+        let mut starts: Vec<(usize, String)> = Vec::new();
         for key in all {
             if only.is_some_and(|o| !key.starts_with(&format!("{o}/"))) {
                 continue;
@@ -1615,6 +1761,20 @@ impl<'a> Engine<'a> {
             let history = histories.get(key).unwrap_or(&empty);
             let (status, message) = self.judge(key, here, history);
             let head = history.heads().first().map(|v| (*v).clone());
+            if act
+                && status == Status::Conflict
+                && let (Some(here), Some(head)) = (here, &head)
+            {
+                let game = key.split('/').next().unwrap_or_default();
+                trace::note(
+                    &self.folder,
+                    trace::Entry {
+                        from: crate::play::shown_name(&head.device_name, "linux"),
+                        to: head.id.clone(),
+                        ..trace::entry(game, &here.title, What::Conflict)
+                    },
+                );
+            }
             if status == Status::Synced {
                 self.settle(key, here.and_then(|h| h.prefix.clone()));
                 if let Some(here) = here {
@@ -1628,6 +1788,14 @@ impl<'a> Engine<'a> {
                 self.state.base.insert(key.clone(), head.id.clone());
             }
             if act && outcome.offline.is_none() {
+                if status == Status::Conflict
+                    && !self.while_playing
+                    && let Some(here) = here
+                    && let [head] = history.heads()[..]
+                    && self.is_new_start(key, here, message.as_deref())
+                {
+                    starts.push((outcome.games.len(), head.id.clone()));
+                }
                 match (status, here, head) {
                     (Status::LocalNewer, Some(_), head) => {
                         work.push((outcome.games.len(), key, head));
@@ -1684,6 +1852,21 @@ impl<'a> Engine<'a> {
                     game.status = Status::Blocked;
                     game.message = Some(error);
                 }
+            }
+        }
+        for (at, version) in starts {
+            let (game, system) = (
+                outcome.games[at].game.clone(),
+                outcome.games[at].system.clone(),
+            );
+            match self.choose(&game, &system, Some(&version)) {
+                Ok(()) => {
+                    outcome.games[at].status = Status::Synced;
+                    outcome.games[at].message = None;
+                    outcome.restored.push(outcome.games[at].title.clone());
+                }
+                // the user is asked, as before
+                Err(error) => eprintln!("a new start: {error}"),
             }
         }
         if act && outcome.offline.is_none() && !self.while_playing {
@@ -1821,10 +2004,9 @@ impl<'a> Engine<'a> {
         let mut parents = heads;
         if let Some(here) = &here
             && !here.files.is_empty()
-            && !history
-                .versions
-                .values()
-                .any(|v| kept.contains(v.id.as_str()) && same_files(&v.files, &here.files))
+            && !history.versions.values().any(|v| {
+                kept.contains(v.id.as_str()) && same_files(&fit(&v.files, &here.files), &here.files)
+            })
         {
             let base = self.state.base.get(&key).cloned().into_iter().collect();
             parents.push(self.upload(&key, here, base)?.id);
@@ -1834,7 +2016,7 @@ impl<'a> Engine<'a> {
             let report = scan(self.machine, self.manifest);
             let mut now = self.local(report.detections, Some(game));
             let now = now.remove(&key).ok_or("the restored save was not found")?;
-            if !same_files(&now.files, &wanted.files) {
+            if !same_files(&now.files, &fit(&wanted.files, &now.files)) {
                 return Err("the restored save is not the chosen version".into());
             }
             self.upload(&key, &now, parents)?;

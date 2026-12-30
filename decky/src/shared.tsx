@@ -93,6 +93,8 @@ export interface Game {
   localModifiedMs: number;
   versions: Version[];
   copies?: Copy[];
+  account?: string | null;
+  moved?: boolean;
   message: string | null;
 }
 
@@ -151,6 +153,30 @@ export const confirm = callable<[games: string[]], { error?: string }>("confirm"
 export const ignore = callable<[game: string], { error?: string }>("ignore");
 type Done = { error?: string };
 export const setFolders = callable<[game: string, paths: string[]], Done>("folders");
+/** What became of a save on this device. */
+export interface Trace {
+  atMs: number;
+  game: string;
+  title: string;
+  what: "new-place" | "unsure" | "new-id" | "mapped" | "restored" | "backed-up" | "conflict" | "taken-back";
+  from: string;
+  to: string;
+  backup?: string;
+}
+export const getTraces = callable<[], { traces?: Trace[]; error?: string }>("traces");
+export const takeBack = callable<[game: string, backup: string], Done>("take_back");
+const lastOf = (path: string) => path.split(/[\\/]/).filter(Boolean).slice(-3).join("/");
+export function describeTrace({ what, from, to }: Trace): string {
+  if (what === "new-place") return `Game lưu ở chỗ mới: ${lastOf(to)}`;
+  if (what === "unsure") return `Có file giống save ở ${lastOf(to)} nhưng chưa chắc, app chưa đụng vào`;
+  if (what === "new-id") return `Đổi ID: ${from} sang ${to}`;
+  if (what === "mapped") return `Đã chép save từ ${from} vào ${lastOf(to)}`;
+  if (what === "restored") return `Đã lấy save từ ${from}`;
+  if (what === "conflict") return `Khác với save của ${from}`;
+  if (what === "taken-back") return "Đã lấy lại save trước đó";
+  return "Đã sao lưu";
+}
+
 export const useCopy = callable<[game: string, prefix: string], Done>("use_copy");
 export const findSave = callable<[game: string], Done>("find");
 export const getFinding = callable<[], Finding>("finding");

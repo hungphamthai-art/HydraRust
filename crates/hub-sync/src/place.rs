@@ -184,3 +184,34 @@ pub fn keep_last(folder: &Path, count: usize) {
         let _ = std::fs::remove_dir_all(backup);
     }
 }
+
+/// Puts the files a finished [`replace`] changed back as they were before it.
+/// What is there now goes to `now` in the same way, so that this can be taken
+/// back too.
+pub fn take_back(backup: &Path, now: &Path) -> Result<()> {
+    let journal: Journal = read_json(&backup.join("done.json"))?.ok_or("no such version")?;
+    let (mut files, mut remove) = (Vec::new(), Vec::new());
+    for step in journal.steps {
+        let Some(old) = step.old else {
+            if step.target.is_file() {
+                remove.push(step.target);
+            }
+            continue;
+        };
+        let modified_ms = std::fs::metadata(&old)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+        files.push(NewFile {
+            hash: hash_file(&old).map_err(at(&old))?,
+            target: step.target,
+            source: old,
+            modified_ms,
+        });
+    }
+    if files.is_empty() {
+        return Err("there was no save before it".into());
+    }
+    replace(&files, &remove, now)
+}

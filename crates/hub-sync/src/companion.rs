@@ -18,9 +18,10 @@ use walkdir::WalkDir;
 
 use crate::engine::{GameStatus, Outcome, Status, now_ms};
 use crate::finder::{self, Finder};
-use crate::model::Result;
+use crate::model::{Result, alike, kind_of, read_json, write_json};
 use crate::play::{Event, Games};
 use crate::session::{Session, cached};
+use crate::trace;
 
 /// Looks without the game before it counts as closed.
 const GONE_LOOKS: u32 = 2;
@@ -83,6 +84,58 @@ struct Playing {
     /// The newest file when it was last sent, and when that was.
     sent_ms: u64,
     sent: Option<Instant>,
+    /// Its save is known, and nobody has seen this copy of the game write
+    /// there yet: the finder looks whether it saves somewhere else.
+    doubted: bool,
+}
+
+/// When each game was last seen writing where its save is known to be.
+const PROOF: &str = "written.json";
+
+fn proofs(session: &Session) -> std::collections::BTreeMap<String, u64> {
+    read_json(&session.folder.join(PROOF))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn prove(session: &Session, game: &str) {
+    let mut all = proofs(session);
+    all.insert(game.into(), now_ms());
+    let _ = write_json(&session.folder.join(PROOF), &all);
+}
+
+/// When the program of the game that runs was put on this device.
+fn installed_ms(event: &Event, processes: &[Process]) -> u64 {
+    processes
+        .iter()
+        .filter_map(|p| p.executable.as_deref())
+        .filter(|e| {
+            e.file_name()
+                .is_some_and(|n| n.to_string_lossy() == event.detail)
+        })
+        .filter_map(|e| e.metadata().ok()?.created().ok())
+        .filter_map(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The save's files below `folder`, by name.
+fn names_in(folder: &std::path::Path) -> Vec<String> {
+    WalkDir::new(folder)
+        .max_depth(8)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| {
+            let below = e.path().strip_prefix(folder).ok()?.to_string_lossy();
+            classify(&below, Tags::default())
+                .is_progress()
+                .then(|| below.replace('\\', "/"))
+        })
+        .take(MAX_FILES)
+        .collect()
 }
 
 /// A game that saves all the time is sent this often while it runs.
@@ -271,6 +324,7 @@ impl Companion {
             gone: 0,
             sent_ms: 0,
             sent: None,
+            doubted: false,
             event,
         };
         let before = cached(&session.folder).outcome;
@@ -299,6 +353,24 @@ impl Companion {
                     _ => Step::Ready,
                 };
                 tell(&note(step, &playing));
+                // another copy of the game may save elsewhere
+                let proof = playing
+                    .game
+                    .as_ref()
+                    .and_then(|g| proofs(session).get(g).copied())
+                    .unwrap_or(0);
+                playing.doubted = proof <= installed_ms(&playing.event, processes);
+                if playing.doubted
+                    && !finder::is_busy(&session.folder)
+                    && let Ok(machine) = session.machine()
+                {
+                    playing.finder = Some(Finder::of_shortcut(
+                        machine,
+                        &playing.event.title,
+                        playing.event.steam,
+                        playing.event.shortcut,
+                    ));
+                }
             }
             _ => {
                 // the save it reads now, or the one it writes later
@@ -372,6 +444,11 @@ impl Playing {
             let now = newest(&save.places);
             if now > self.modified_ms && self.modified_ms > 0 {
                 let first = self.modified_ms < self.event.started_ms;
+                if first && let Some(game) = &self.game {
+                    prove(session, game);
+                    self.doubted = false;
+                    self.finder = None;
+                }
                 self.modified_ms = now;
                 // every autosave would be a message a minute
                 if first {
@@ -407,12 +484,88 @@ impl Playing {
         }
     }
 
+    /// Where it saved, when that isn't where its save is known to be: a
+    /// folder with files called as the save's are. Only for a save that is
+    /// safe in the cloud.
+    /// Whether its files also begin as the save's do.
+    fn elsewhere(&self, places: &[finder::Found]) -> Option<(PathBuf, bool)> {
+        let save = self
+            .save
+            .as_ref()
+            .filter(|s| matches!(s.status, Status::Synced | Status::Busy))?;
+        let known: Vec<String> = save.places.iter().flat_map(|p| names_in(p)).collect();
+        let known: Vec<&str> = known.iter().map(String::as_str).collect();
+        places
+            .iter()
+            .filter(|p| p.path.is_dir())
+            // another account's folder in the same place is seen to by the sync
+            .filter(|p| {
+                !save
+                    .places
+                    .iter()
+                    .any(|k| p.path.starts_with(k) || k.starts_with(&p.path))
+            })
+            .filter_map(|p| {
+                let names = names_in(&p.path);
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                let (new, old) = alike(&names, &known)?;
+                let mut pairs = Vec::new();
+                for name in &names {
+                    let Some(below) = name.strip_prefix(&new) else {
+                        continue;
+                    };
+                    let before = format!("{old}{below}");
+                    let exact = known.iter().find(|k| **k == before);
+                    // another slot is the same kind of file
+                    let like = || known.iter().find(|k| kind_of(k) == kind_of(&before));
+                    pairs.extend(exact.or_else(like).and_then(|k| {
+                        let file = save
+                            .places
+                            .iter()
+                            .map(|p| p.join(k))
+                            .find(|k| k.is_file())?;
+                        Some((file, p.path.join(name)))
+                    }));
+                }
+                Some((p.path.clone(), trace::fits(&pairs)))
+            })
+            .max_by_key(|(_, sure)| *sure)
+    }
+
     /// The last writes come while a game closes.
     fn close(&mut self, session: &mut Session, tell: &dyn Fn(&Note)) {
         let (Some(finder), Some(game)) = (&mut self.finder, self.game.clone()) else {
             return;
         };
         let places = finder.look();
+        if self.doubted {
+            let known = self.save.as_ref().map_or(&[][..], |s| &s.places);
+            // it was written where it always is, whatever else was
+            let written = places
+                .iter()
+                .any(|p| known.iter().any(|k| p.path.starts_with(k)));
+            if written || newest(known) >= self.event.started_ms {
+                return prove(session, &game);
+            }
+            let Some((there, sure)) = self.elsewhere(&places) else {
+                return;
+            };
+            if !sure || trace::was_unsure(&session.folder, &game, &there) {
+                // called as its save, and something else inside
+                let mut entry = trace::entry(&game, &self.event.title, trace::What::Unsure);
+                entry.to = there.display().to_string();
+                trace::note(&session.folder, entry);
+                return tell(&note(Step::NeedsYou, self));
+            }
+            let known = self.save.as_ref().map_or(&[][..], |s| &s.places);
+            if session
+                .with_engine(|engine| engine.move_place(&game, known, &there))
+                .is_ok()
+            {
+                prove(session, &game);
+            }
+            return;
+        }
         let sure = places.iter().any(|p| p.sure);
         if self.search(session) {
             if !self.found {

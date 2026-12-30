@@ -25,9 +25,11 @@ import {
   ago,
   choose,
   confirm,
+  describeTrace,
   explain,
   findSave,
   getFinding,
+  getTraces,
   ignore,
   minor,
   oneLine,
@@ -36,10 +38,11 @@ import {
   setFolders,
   size,
   stopFinding,
+  takeBack,
   time,
   useCopy,
 } from "./shared";
-import type { Copy, Finding, Game, Missing, Unknown, Version } from "./shared";
+import type { Copy, Finding, Game, Missing, Trace, Unknown, Version } from "./shared";
 
 type Answer = { error?: string } | void;
 
@@ -205,6 +208,68 @@ function Copies({
   );
 }
 
+/** Where the save is, under which account, and what became of it. */
+function Track({
+  game,
+  working,
+  act,
+}: {
+  game: Game;
+  working: boolean;
+  act: (work: Promise<Answer>, text: string) => void;
+}) {
+  const [traces, setTraces] = useState<Trace[]>([]);
+  useEffect(() => {
+    getTraces()
+      .then((answer) => setTraces((answer.traces ?? []).filter((one) => one.game === game.game)))
+      .catch(() => undefined);
+  }, []);
+  const back = (one: Trace) =>
+    showModal(
+      <ConfirmModal
+        strTitle={game.title}
+        strDescription={`Lấy lại save của máy này như trước lúc ${time(one.atMs)}? Save hiện tại cũng được giữ lại, đổi ý thì lấy lại được.`}
+        strOKButtonText="Lấy lại"
+        strCancelButtonText="Hủy"
+        onOK={() => act(takeBack(game.game, one.backup ?? ""), "Đã lấy lại save trước đó.")}
+      />,
+    );
+  return (
+    <>
+      <Title>Theo dõi save</Title>
+      <div style={{ ...minor, marginBottom: "8px", overflowWrap: "anywhere" }}>
+        {game.places.length ? `Đang lưu ở ${game.places.map(short).join(", ")}` : "Chưa có save trên máy này"}
+        {game.account ? `. ID đang dùng: ${game.account}` : ""}
+        {game.moved ? ". App tự thấy chỗ này khi bạn chơi" : ""}.
+      </div>
+      <Focusable style={column}>
+        {traces.slice(0, 12).map((one) =>
+          one.backup || one.what === "unsure" ? (
+            <DialogButton
+              key={`${one.atMs}${one.what}`}
+              disabled={working}
+              style={{ textAlign: "left" }}
+              onClick={() =>
+                one.backup ? back(one) : act(setFolders(game.game, [one.to]), "Đã nhận chỗ save này.")
+              }
+            >
+              <div>{one.backup ? "Lấy lại save trước lúc này" : "Đúng, đây là chỗ save"}</div>
+              <div style={minor}>
+                {time(one.atMs)}: {describeTrace(one)}
+              </div>
+            </DialogButton>
+          ) : (
+            <div key={`${one.atMs}${one.what}`} style={{ ...minor, overflowWrap: "anywhere" }}>
+              {time(one.atMs)}: {describeTrace(one)}
+            </div>
+          ),
+        )}
+        {!traces.length && <div style={minor}>Chưa có thay đổi nào.</div>}
+      </Focusable>
+    </>
+  );
+}
+
 export function GameModal({ game, closeModal, done }: { game: Game; closeModal?: () => void; done: () => void }) {
   const { working, act } = useAction(game.title, done, closeModal);
   const ask = (version: Version | null) =>
@@ -238,6 +303,7 @@ export function GameModal({ game, closeModal, done }: { game: Game; closeModal?:
         </Focusable>
       )}
       <Copies game={game} working={working} act={act} />
+      <Track game={game} working={working} act={act} />
       {!unlinked && (
         <>
           <Title>Các bản đã lưu</Title>

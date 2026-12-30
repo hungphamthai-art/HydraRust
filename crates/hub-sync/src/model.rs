@@ -135,6 +135,89 @@ pub fn for_accounts(files: &[SavedFile], own: impl Fn(&str) -> Option<String>) -
         .collect()
 }
 
+/// `slot12.sav` and `slot3.sav` are one kind of file.
+pub fn kind_of(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.to_lowercase().chars() {
+        if !c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.ends_with('*') {
+            out.push('*');
+        }
+    }
+    out
+}
+
+/// Two lists of files that are the same game's save in two layouts: what
+/// comes before the part they share, on each side. `None`: not the same.
+pub fn alike<'a>(a: &[&'a str], b: &[&'a str]) -> Option<(String, String)> {
+    let mut found: BTreeMap<(String, String), BTreeSet<&str>> = BTreeMap::new();
+    for one in a {
+        let left: Vec<&str> = one.split('/').collect();
+        for other in b {
+            let right: Vec<&str> = other.split('/').collect();
+            let shared = left
+                .iter()
+                .rev()
+                .zip(right.iter().rev())
+                .take_while(|(l, r)| kind_of(l) == kind_of(r))
+                .count();
+            if shared == 0 {
+                continue;
+            }
+            let before = |parts: &[&str]| -> String {
+                parts[..parts.len() - shared]
+                    .iter()
+                    .map(|p| format!("{p}/"))
+                    .collect()
+            };
+            found
+                .entry((before(&left), before(&right)))
+                .or_default()
+                .insert(one);
+        }
+    }
+    let (sides, files) = found.into_iter().max_by_key(|(sides, files)| {
+        (
+            files.len(),
+            std::cmp::Reverse(sides.0.len() + sides.1.len()),
+        )
+    })?;
+    (files.len() * 2 >= a.len().min(b.len())).then_some(sides)
+}
+
+/// Another copy of a game may keep its save somewhere else: `files` as they
+/// are called in the one place `here` is in. Unchanged when they have a place
+/// in common, or aren't alike.
+pub fn fit(files: &[SavedFile], here: &[SavedFile]) -> Vec<SavedFile> {
+    let places = |files: &[SavedFile]| -> BTreeSet<Place> {
+        files.iter().map(|f| f.place.clone()).collect()
+    };
+    let (theirs, ours) = (places(files), places(here));
+    if theirs.len() != 1 || ours.len() != 1 || theirs == ours {
+        return files.to_vec();
+    }
+    let Some(to) = ours.first() else {
+        return files.to_vec();
+    };
+    let left: Vec<&str> = files.iter().map(|f| f.relative.as_str()).collect();
+    let right: Vec<&str> = here.iter().map(|f| f.relative.as_str()).collect();
+    let Some((from, onto)) = alike(&left, &right) else {
+        return files.to_vec();
+    };
+    files
+        .iter()
+        .filter_map(|f| {
+            let below = f.relative.strip_prefix(&from)?;
+            Some(SavedFile {
+                place: to.clone(),
+                relative: format!("{onto}{below}"),
+                ..f.clone()
+            })
+        })
+        .collect()
+}
+
 /// Whether two saves have the same files with the same bytes. The same game
 /// may run as another account on another device: that is no difference.
 pub fn same_files(a: &[SavedFile], b: &[SavedFile]) -> bool {
@@ -267,6 +350,16 @@ pub struct State {
     /// ("": the user said so, for all of them).
     #[serde(default)]
     pub accounts: BTreeMap<String, BTreeMap<String, Own>>,
+    /// Games that were seen saving somewhere else than their rule says: the
+    /// folder in `folders` is that place.
+    #[serde(default)]
+    pub moved: BTreeSet<String>,
+    /// Those of them whose save is still to be brought there.
+    #[serde(default)]
+    pub moved_now: BTreeSet<String>,
+    /// Those of them where the user says which save it is.
+    #[serde(default)]
+    pub asked: BTreeSet<String>,
     /// Games whose copy the user chose just now: it goes where the game is
     /// played, over what is there.
     #[serde(default)]

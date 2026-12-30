@@ -44,6 +44,7 @@ use hub_sync::model::Result;
 use hub_sync::patches::{self, Moving};
 use hub_sync::play::{self, Games, Tracker};
 use hub_sync::session::{Session, cached, computer_name, default_folder};
+use hub_sync::trace;
 use hub_sync::trophies;
 use serde_json::json;
 
@@ -154,6 +155,7 @@ impl App {
         let mut next = Instant::now();
         let mut news_next = Instant::now();
         let mut arrivals = Arrivals::default();
+        let mut traces = trace::News::from_now();
         let home = self.session.home.clone();
         let tell = |note: &Note| {
             println!("{}", json!({ "game": note }));
@@ -161,6 +163,10 @@ impl App {
         };
         loop {
             std::thread::sleep(LOOK_EVERY);
+            for news in traces.next(&self.session.folder) {
+                println!("{}", json!({ "trace": news }));
+                let _ = std::io::stdout().flush();
+            }
             let fresh = read.is_none_or(|t| t.elapsed() > GAMES_AGE);
             if fresh {
                 let machine = match &home {
@@ -432,6 +438,22 @@ fn run(app: &mut App) -> Result<()> {
         ["import", backup] => app.session.import(Path::new(backup)).map(|done| {
             println!("{}", json!(done));
         }),
+        ["traces"] => {
+            let folder = &app.session.folder;
+            let mut list = trace::all(folder);
+            list.reverse();
+            // a backup that was cleared away can't be put back
+            for entry in &mut list {
+                if let Some(backup) = &entry.backup
+                    && !trace::backups(folder, &entry.game).contains(backup)
+                {
+                    entry.backup = None;
+                }
+            }
+            println!("{}", json!({ "traces": list }));
+            Ok(())
+        }
+        ["take-back", game, backup] => app.session.take_back(game, backup),
         ["ignore", game] => app.session.link(game, false),
         ["connect"] => app.connect(None),
         ["connect", file] => app.connect(Some(file)),

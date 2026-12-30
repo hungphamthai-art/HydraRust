@@ -40,6 +40,8 @@ fn vdf(list: &[(u32, &str, &str)]) -> Vec<u8> {
 struct Deck {
     /// As a session does; without: only the prefixes are known.
     with_shortcuts: bool,
+    /// The user is asked about a new start, however new it is.
+    asks: bool,
     root: TempDir,
     cloud: TempDir,
 }
@@ -48,6 +50,7 @@ impl Deck {
     fn new() -> Deck {
         let deck = Deck {
             with_shortcuts: false,
+            asks: false,
             root: TempDir::new().unwrap(),
             cloud: TempDir::new().unwrap(),
         };
@@ -99,6 +102,9 @@ impl Deck {
         let store = Folder(self.cloud.path().into());
         let folder = self.root.path().join("state");
         let mut engine = Engine::open(&folder, &store, &machine, &manifest, Vec::new()).unwrap();
+        if self.asks {
+            engine.new_for = Duration::ZERO;
+        }
         work(&mut engine)
     }
 
@@ -286,6 +292,7 @@ fn what_is_used_is_never_deleted() {
 fn added_again() -> (Deck, String) {
     let deck = Deck {
         with_shortcuts: true,
+        asks: true,
         root: TempDir::new().unwrap(),
         cloud: TempDir::new().unwrap(),
     };
@@ -346,6 +353,22 @@ fn a_new_start_never_replaces_the_old_save() {
         assert_eq!(after.status, Status::Synced);
         assert!(after.versions.iter().any(|v| v.size == 11));
     }
+}
+
+/// The game was installed again, and has made a save of its own.
+#[test]
+fn a_new_copy_goes_on_with_the_old_save() {
+    let (deck, _) = added_again();
+    let deck = Deck {
+        asks: false,
+        ..deck
+    };
+    deck.save(&NOW.to_string(), "a new start", 0);
+    deck.sync();
+    assert_eq!(text(&deck, NOW), "80 hours");
+    let game = deck.sync();
+    assert_eq!(game.status, Status::Synced);
+    assert!(game.versions.iter().any(|v| v.size == 11));
 }
 
 #[test]

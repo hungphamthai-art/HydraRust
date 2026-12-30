@@ -1270,6 +1270,69 @@ impl SavesPage {
         rows
     }
 
+    /// Where the save is, and what became of it on this device.
+    fn trace_rows(&self, game: &GameStatus, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = vec![
+            div()
+                .pt(px(12.))
+                .font_weight(FontWeight::BOLD)
+                .child(t("track"))
+                .into_any_element(),
+        ];
+        if let Some(place) = game.places.first() {
+            let place = place.display().to_string();
+            rows.push(
+                small(tr_with("hub_saves.track_place", &[("place", place.into())]))
+                    .into_any_element(),
+            );
+        }
+        if let Some(id) = game.account.clone() {
+            rows.push(
+                small(tr_with("hub_saves.track_id", &[("id", id.into())])).into_any_element(),
+            );
+        }
+        let traces = hub_sync::traces(&game.game);
+        if traces.is_empty() {
+            rows.push(small(t("track_none")).into_any_element());
+        }
+        for (i, entry) in traces.into_iter().take(12).enumerate() {
+            let text = format!("{}: {}", ago(entry.at_ms), hub_sync::describe(&entry));
+            let id = game.game.clone();
+            let action = match (entry.backup.clone(), entry.what) {
+                (Some(backup), _) => Some(
+                    button(("saves-back", i), ButtonTheme::Outline)
+                        .label(t("track_back"))
+                        .on_click(cx.listener(move |page: &mut SavesPage, _, _, cx| {
+                            hub_sync::take_back(id.clone(), backup.clone());
+                            page.close_details(cx);
+                        })),
+                ),
+                (None, hub_sync::What::Unsure) => {
+                    let place = std::path::PathBuf::from(&entry.to);
+                    Some(
+                        button(("saves-accept", i), ButtonTheme::Outline)
+                            .label(t("track_accept"))
+                            .on_click(cx.listener(move |page: &mut SavesPage, _, _, cx| {
+                                hub_sync::set_folders(id.clone(), vec![place.clone()]);
+                                page.close_details(cx);
+                            })),
+                    )
+                }
+                _ => None,
+            };
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().child(small(text)))
+                    .children(action)
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
     fn details_frame(
         &self,
         title: SharedString,
@@ -1360,6 +1423,7 @@ impl SavesPage {
         let (confirm_id, ignore_id) = (game.game.clone(), game.game.clone());
         let places = self.places_editor(&game.game, &game.places, cx);
         let copies = self.copy_rows(game, cx);
+        let traces = self.trace_rows(game, cx);
         let actions = div()
             .pt(px(16.))
             .flex()
@@ -1411,6 +1475,7 @@ impl SavesPage {
             .children(alternatives)
             .children(rows)
             .children(copies)
+            .children(traces)
             .children(places)
             .child(actions)
             .into_any_element();

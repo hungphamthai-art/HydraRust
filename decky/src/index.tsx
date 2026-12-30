@@ -22,8 +22,8 @@ import {
 } from "./pages";
 import type { Page } from "./pages";
 import { patchGamePage } from "./play";
-import { describePlaying } from "./shared";
-import type { Finding, Playing, Synced } from "./shared";
+import { describePlaying, describeTrace } from "./shared";
+import type { Finding, Playing, Synced, Trace } from "./shared";
 import { startSteamTime } from "./steamtime";
 import { startInstalls } from "./install";
 import { Folders } from "./folders";
@@ -149,6 +149,9 @@ export default definePlugin(() => {
     const kind = game.step === "needs-you" || game.step === "missing" ? "warn" : "save";
     if (text) notify(kind, game.title, text, game.title);
   });
+  const traced = addEventListener<[Trace]>("trace", (one) => {
+    notify(one.what === "unsure" ? "warn" : "save", one.title, describeTrace(one), one.title);
+  });
   const reached = addEventListener<[{ game: string; earlier: boolean; trophies: { title: string }[] }]>(
     "reached",
     ({ game, earlier, trophies }) => {
@@ -172,6 +175,7 @@ export default definePlugin(() => {
       removeEventListener("finding", finding);
       removeEventListener("game", playing);
       removeEventListener("reached", reached);
+      removeEventListener("trace", traced);
       stopData();
       stopViet();
       stopInstalls();

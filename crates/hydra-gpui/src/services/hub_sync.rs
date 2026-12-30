@@ -18,6 +18,8 @@ use hub_sync::patches;
 use hub_sync::play::{self, Games};
 use hub_sync::session::{Session, cached, default_folder};
 use hub_sync::store::Store;
+use hub_sync::trace;
+pub use hub_sync::trace::What;
 use hub_sync::trophies;
 use hydra_db::{Db, keys};
 use serde_json::{Value, json};
@@ -369,8 +371,22 @@ fn keep_watch() {
     let mut read: Option<Instant> = None;
     let mut next = Instant::now();
     let mut news_next = Instant::now();
+    let mut told = trace::News::from_now();
     loop {
         std::thread::sleep(play::LOOK_EVERY);
+        for entry in told.next(&shared.folder) {
+            log::info!(
+                "[Save sync] {}: {:?} {} > {}",
+                entry.title,
+                entry.what,
+                entry.from,
+                entry.to
+            );
+            ui_thread::invoke(move |_| {
+                let warn = entry.what == What::Unsure;
+                super::notify::over_games(entry.title.clone(), describe(&entry).to_string(), warn);
+            });
+        }
         let now = view();
         if !now.connected {
             continue;
@@ -458,6 +474,52 @@ fn tell_game(note: &Note) {
         let text = crate::app::tr_string(&format!("hub_saves.{key}"));
         super::notify::over_games(title, text, warn);
     });
+}
+
+/// What became of a save, in a sentence.
+pub fn describe(entry: &trace::Entry) -> gpui::SharedString {
+    let key = match entry.what {
+        What::NewPlace => "trace_new_place",
+        What::Unsure => "trace_unsure",
+        What::NewId => "trace_new_id",
+        What::Mapped => "trace_mapped",
+        What::Restored => "trace_restored",
+        What::BackedUp => "trace_backed_up",
+        What::Conflict => "trace_conflict",
+        What::TakenBack => "trace_taken_back",
+    };
+    // the end of a folder says which one it is
+    let short = |text: &str| -> String {
+        let parts: Vec<&str> = text.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+        parts[parts.len().saturating_sub(3)..].join("/")
+    };
+    tr_with(
+        &format!("hub_saves.{key}"),
+        &[
+            ("from", short(&entry.from).into()),
+            ("to", short(&entry.to).into()),
+        ],
+    )
+}
+
+/// What became of one game's save, the last first.
+pub fn traces(game: &str) -> Vec<trace::Entry> {
+    let Some(folder) = folder() else {
+        return Vec::new();
+    };
+    let there = trace::backups(&folder, game);
+    let mut list = trace::all(&folder);
+    list.retain(|e| e.game == game);
+    list.reverse();
+    for entry in &mut list {
+        entry.backup = entry.backup.take().filter(|b| there.contains(b));
+    }
+    list
+}
+
+/// What this device's save was before `backup` was made is there again.
+pub fn take_back(game: String, backup: String) {
+    act(vec![game.clone()], move |s| s.take_back(&game, &backup));
 }
 
 /// Follows a game from before its start, because the user asked. The page
