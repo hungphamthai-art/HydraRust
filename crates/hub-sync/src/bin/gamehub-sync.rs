@@ -206,7 +206,9 @@ fn run(app: &mut App) -> Result<()> {
         ["choose", game, system, id] => app
             .session
             .with_engine(|e| e.choose(game, system, Some(id))),
-        ["confirm", game] => app.session.link(game, true),
+        ["confirm", games @ ..] if !games.is_empty() => games
+            .iter()
+            .try_for_each(|game| app.session.link(game, true)),
         ["ignore", game] => app.session.link(game, false),
         ["connect"] => app.connect(None),
         ["connect", file] => app.connect(Some(file)),

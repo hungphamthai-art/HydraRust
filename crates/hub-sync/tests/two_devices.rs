@@ -23,7 +23,9 @@ const MANIFEST: &str = r#"
     "<xdgConfig>/StardewValley/Saves": { tags: [save], when: [{ os: linux }] }
   steam: { id: 413150 }
 "Portable Quest":
-  files: { "<base>/Saves/*.sav": { tags: [save], when: [{ os: windows }] } }
+  files:
+    "<base>/Saves/*.sav": { tags: [save], when: [{ os: windows }] }
+    "<winAppData>/PortableQuest": { tags: [save], when: [{ os: windows }] }
   steam: { id: 777 }
 "#;
 const ACCOUNT: &str = "76561198000000001";
@@ -503,6 +505,49 @@ fn a_hydra_game_is_known_without_steam() {
         .find(|g| g.title == "Portable Quest")
         .unwrap();
     assert_eq!(game.status, Status::Synced);
+}
+
+/// Like Steam Cloud: a device sends the saves of games the other doesn't
+/// have, and the other takes them when it gets the game, before it starts.
+#[test]
+fn saves_wait_in_the_cloud_for_a_device_without_the_game() {
+    let mut w = world();
+    let title = "Portable Quest";
+    let exe = w.deck.root.path().join("Games/quest/quest.exe");
+    let prefix = w.deck.root.path().join("prefixes/777");
+    let roaming = "drive_c/users/steamuser/AppData/Roaming/PortableQuest";
+    put(&prefix.join(roaming).join("a/slot.sav"), "80 hours");
+    w.deck.library = vec![hydra_game("steam", "777", title, &exe, Some(&prefix))];
+    assert!(w.deck.sync(&w.store).uploaded.contains(&title.to_string()));
+
+    // the PC only knows of it
+    let before = w.pc.sync(&w.store);
+    assert!(before.restored.is_empty(), "{before:#?}");
+    let known = before.games.iter().find(|g| g.title == title).unwrap();
+    assert_eq!(known.status, Status::NotInstalled);
+    let game = known.game.clone();
+    let here =
+        w.pc.root
+            .path()
+            .join("Users/me/AppData/Roaming/PortableQuest");
+    assert!(!here.exists());
+
+    // downloaded, and about to start for the first time
+    let exe = w.pc.root.path().join("Downloads/Portable Quest/quest.exe");
+    put(&exe, "");
+    w.pc.library = vec![hydra_game("steam", "777", title, &exe, None)];
+    let first =
+        w.pc.with(&w.store, Vec::new(), |e| e.sync(Some(&game), true).unwrap());
+    assert_eq!(first.restored, [title], "{first:#?}");
+    let save = here.join("a/slot.sav");
+    assert_eq!(fs::read_to_string(&save).unwrap(), "80 hours");
+
+    // and what is played here goes back
+    put(&save, "81 hours");
+    assert_eq!(w.pc.sync(&w.store).uploaded, [title]);
+    assert!(w.deck.sync(&w.store).restored.contains(&title.to_string()));
+    let back = fs::read_to_string(prefix.join(roaming).join("a/slot.sav")).unwrap();
+    assert_eq!(back, "81 hours");
 }
 
 /// No rule anywhere names the save: the user picks the folder on one device

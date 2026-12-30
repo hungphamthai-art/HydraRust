@@ -129,7 +129,7 @@ pub fn start(db: Arc<Db>) {
         .ok()
         .flatten()
         .is_none_or(|s| s.auto);
-    let view = View {
+    let first = View {
         connected: session.is_connected(),
         auto,
         ..View::default()
@@ -138,7 +138,7 @@ pub fn start(db: Arc<Db>) {
         db,
         folder,
         session: Mutex::new(session),
-        view: Mutex::new(view),
+        view: Mutex::new(first),
         told: Mutex::default(),
     };
     if SHARED.set(shared).is_err() {
@@ -157,6 +157,9 @@ pub fn start(db: Arc<Db>) {
         .spawn(|| {
             // the app's own start comes first
             std::thread::sleep(Duration::from_secs(5));
+            if !view().auto {
+                refresh();
+            }
             loop {
                 automatic();
                 std::thread::sleep(SYNC_EVERY);
@@ -299,9 +302,10 @@ pub fn before_launch(shop: &str, object_id: &str) -> bool {
         .unwrap_or_default();
     let result = in_session(shared, |session| {
         session.quick = true;
-        let result = session
-            .game_id(shop, object_id, &title)
-            .and_then(|game| session.sync(Some(&game), true));
+        let result = session.game_id(shop, object_id, &title).and_then(|game| {
+            let outcome = session.sync(Some(&game), true)?;
+            bring_back(session, &game, outcome)
+        });
         session.quick = false;
         result
     });
@@ -331,7 +335,52 @@ pub fn before_launch(shop: &str, object_id: &str) -> bool {
     }
 }
 
+/// A save this device had and no longer has (the game was removed and
+/// installed again) comes back before the game starts: nothing is replaced.
+fn bring_back(session: &mut Session, game: &str, outcome: Outcome) -> Result<Outcome, String> {
+    let gone: Vec<(String, String)> = outcome
+        .games
+        .iter()
+        .filter(|g| g.status == Status::LocalMissing)
+        .filter_map(|g| {
+            Some((
+                g.system.clone(),
+                g.versions.iter().find(|v| v.newest)?.id.clone(),
+            ))
+        })
+        .collect();
+    if gone.is_empty() || outcome.offline.is_some() {
+        return Ok(outcome);
+    }
+    for (system, version) in &gone {
+        session.with_engine(|e| e.choose(game, system, Some(version)))?;
+    }
+    let mut after = session.sync(Some(game), true)?;
+    after
+        .restored
+        .extend(outcome.games.first().map(|g| g.title.clone()));
+    Ok(after)
+}
+
 fn tell_launch(outcome: &Outcome) {
+    // the save is in the cloud, and the game is about to start without it
+    if let Some(reason) = outcome
+        .games
+        .iter()
+        .find(|g| g.status == Status::Blocked && !g.versions.is_empty())
+        .and_then(|g| g.message.clone())
+    {
+        return ui_thread::invoke(move |cx| {
+            let reason = explain(&reason);
+            toast::warning(
+                tr_with(
+                    "hub_saves.launch_without",
+                    &[("reason", reason.to_string().into())],
+                ),
+                cx,
+            )
+        });
+    }
     if let Some(title) = outcome.restored.first().cloned() {
         ui_thread::invoke(move |cx| {
             toast::success(
@@ -374,6 +423,11 @@ pub fn choose(game: String, system: String, version: Option<String>) {
 
 pub fn link(game: String, wanted: bool) {
     act(move |s| s.link(&game, wanted));
+}
+
+/// Every one of `games` is what it was taken for.
+pub fn confirm_all(games: Vec<String>) {
+    act(move |s| games.iter().try_for_each(|game| s.link(game, true)));
 }
 
 pub fn set_folder(game: String, folder: Option<PathBuf>) {

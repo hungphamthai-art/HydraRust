@@ -1969,6 +1969,9 @@
     "try_again": "Thử lại"
   },
   "hub_saves": {
+    "launch_without": "Chưa lấy được save từ Drive: {{reason}}",
+    "confirm_all": "Đồng bộ cả {{count}} game",
+    "confirm_all_description": "{{count}} save nằm đúng chỗ của game, nhưng game không còn cài hoặc không rõ cài từ đâu.",
     "title": "Save game",
     "description": "Tự tìm save của từng game và giữ giống nhau trên mọi máy qua Google Drive.",
     "auto": "Tự động",
@@ -1990,7 +1993,7 @@
     "status_cloud_newer": "Có save mới trên Drive",
     "status_conflict": "Hai máy cùng đổi save, cần bạn chọn",
     "status_local_missing": "Save trên máy này đã mất, Drive vẫn còn",
-    "status_not_installed": "Chưa cài trên máy này",
+    "status_not_installed": "Chưa cài trên máy này, save chờ sẵn trên Drive",
     "status_needs_confirmation": "Cần bạn xác nhận đúng game",
     "status_ignored": "Không đồng bộ",
     "status_busy": "Đang chờ",
@@ -2049,5 +2052,23 @@
     "error_folder": "Không thể dùng thư mục này làm thư mục save.",
     "error_too_many": "Thư mục có quá nhiều file. Hãy chọn đúng thư mục save.",
     "error_offline": "Không vào được Google Drive. App sẽ tự thử lại."
+  },
+  "hub_update": {
+    "title": "Cập nhật",
+    "current": "Game Hub {{version}}",
+    "check": "Kiểm tra cập nhật",
+    "checking": "Đang kiểm tra…",
+    "up_to_date": "Bạn đang dùng bản mới nhất.",
+    "unreachable": "Không kiểm tra được. Xem lại mạng rồi thử lại.",
+    "not_checked": "Chưa kiểm tra.",
+    "downloading": "Đang tải bản {{version}}:",
+    "ready": "Bản {{version}} đã sẵn sàng.",
+    "restart": "Khởi động lại để cập nhật",
+    "available": "Có bản {{version}}. Hãy tải về để cập nhật.",
+    "open_page": "Mở trang tải",
+    "failed": "Chưa cập nhật được lên bản {{version}}.",
+    "retry": "Thử lại",
+    "automatic": "Tự động cập nhật",
+    "automatic_hint": "Tải bản mới khi có và cài lúc bạn thoát app."
   }
 }

@@ -2,12 +2,14 @@
 """Makes the zip Decky Loader installs (Settings > Developer > Install from zip).
 
 package.py --sync <gamehub-sync> --rclone <rclone folder> --manifest <manifest.yaml> --out <zip>
+    [--version <x.y.z>]
 
 Run `npm ci && npm run build` first.
 """
 
 import argparse
 import json
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -24,7 +26,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("sync", "rclone", "manifest", "out"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--version")
     args = parser.parse_args()
+    if args.version and not re.fullmatch(r"\d+\.\d+\.\d+", args.version):
+        sys.exit(f"not a version: {args.version}")
     files = {
         "plugin.json": (HERE / "plugin.json", 0o644),
         "package.json": (HERE / "package.json", 0o644),
@@ -51,7 +56,11 @@ def main():
             out.writestr(entry, data)
 
         for name, (path, mode) in files.items():
-            add(name, path.read_bytes(), mode)
+            data = path.read_bytes()
+            if name == "package.json" and args.version:
+                # the version Decky shows, and the plugin compares
+                data = json.dumps({**json.loads(data), "version": args.version}, indent=2).encode()
+            add(name, data, mode)
         add("NOTICE", NOTICE, 0o644)
     print(f"{args.out} ({args.out.stat().st_size >> 20} MB)")
 

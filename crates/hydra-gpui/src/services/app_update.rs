@@ -56,6 +56,10 @@ pub struct AppUpdate {
     pub phase: Phase,
     /// When the phase last changed.
     pub changed_at: Instant,
+    /// The feed is being asked.
+    pub checking: bool,
+    /// How the last check of this run ended.
+    pub checked: Option<Result<(), String>>,
 }
 
 impl AppUpdate {
@@ -123,7 +127,7 @@ const CONFIRM_AFTER: Duration = Duration::from_secs(60);
 /// waiting install, which is rolled back once it failed too often. True
 /// when the old build was started instead: exit at once.
 pub fn on_start(user_data: &std::path::Path) -> bool {
-    let current = hydra_core::config::app_version();
+    let current = hydra_core::config::hub_version();
     let dir = UPDATER_DIR.get_or_init(|| user_data.join("updater"));
     if super::pr_builds::running().is_some() {
         return false;
@@ -144,7 +148,7 @@ pub fn install_on_start(args: &[String]) -> bool {
     {
         return false;
     }
-    let current = hydra_core::config::app_version();
+    let current = hydra_core::config::hub_version();
     // a failure is logged and recorded: init() shows it, the next quit retries
     let Some(Ok(applied)) = hydra_update::apply::install_on_start(dir, current) else {
         return false;
@@ -179,7 +183,7 @@ fn forwarded(args: &[String]) -> Vec<String> {
 
 /// The new build is healthy (a minute of running, or a clean quit).
 fn confirm() {
-    hydra_update::health::confirm(&updater_dir(), hydra_core::config::app_version());
+    hydra_update::health::confirm(&updater_dir(), hydra_core::config::hub_version());
 }
 
 /// POST /neo/releases/health with what the updater saw, unless the user
@@ -232,6 +236,8 @@ pub fn init(cx: &mut App) {
     let entity = cx.new(|_| AppUpdate {
         phase: Phase::Hidden,
         changed_at: Instant::now(),
+        checking: false,
+        checked: None,
     });
     cx.set_global(UpdateGlobal(entity));
     if let Ok(state) = std::env::var("HYDRA_DEV_UPDATE_STATE") {
@@ -242,7 +248,7 @@ pub fn init(cx: &mut App) {
         return;
     }
     let dir = updater_dir();
-    let current = hydra_core::config::app_version().to_string();
+    let current = hydra_core::config::hub_version().to_string();
     let previous_dir = dir.clone();
     ui_thread::spawn(
         "update: previous",
@@ -256,7 +262,7 @@ pub fn init(cx: &mut App) {
                         &updater_dir(),
                         hydra_update::health::Report {
                             version: result.version.clone(),
-                            from: hydra_core::config::app_version().to_string(),
+                            from: hydra_core::config::hub_version().to_string(),
                             outcome: hydra_update::health::Outcome::InstallFailed,
                         },
                     );
@@ -278,7 +284,9 @@ pub fn init(cx: &mut App) {
             if has_update() {
                 watch_idle();
             }
-            check(cx);
+            if automatic() {
+                check(cx);
+            }
             send_reports(reports_enabled());
             std::thread::Builder::new()
                 .name("update: confirm".into())
@@ -317,7 +325,9 @@ fn periodic_check(cx: &mut App) {
         )
     });
     if !staged && !busy {
-        check(cx);
+        if automatic() {
+            check(cx);
+        }
     } else if staged {
         recheck_pending();
     }
@@ -355,7 +365,7 @@ fn recheck_pending() {
             let install_id = hydra_update::health::install_id(&dir);
             let refused = hydra_update::health::refused(&dir);
             let client = hydra_update::releases::Client {
-                current: hydra_core::config::app_version(),
+                current: hydra_core::config::hub_version(),
                 install_id: &install_id,
                 early_access,
                 refused: &refused,
@@ -382,7 +392,7 @@ fn recheck_pending() {
 
 /// The check for updates: the feed, then (when this copy can
 /// install itself) the download and staging.
-pub fn check(_cx: &mut App) {
+pub fn check(cx: &mut App) {
     let config = match Config::from_env() {
         Ok(config) => config,
         Err(e) => {
@@ -397,9 +407,10 @@ pub fn check(_cx: &mut App) {
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
+    set_checked(true, None, cx);
     let early_access = app::preference(EARLY_ACCESS_PREF);
     let dir = updater_dir();
-    let current = hydra_core::config::app_version().to_string();
+    let current = hydra_core::config::hub_version().to_string();
     std::thread::Builder::new()
         .name("update: check".into())
         .spawn(move || {
@@ -409,14 +420,29 @@ pub fn check(_cx: &mut App) {
         .ok();
 }
 
+fn set_checked(checking: bool, checked: Option<Result<(), String>>, cx: &mut App) {
+    if let Some(entity) = entity(cx) {
+        entity.update(cx, |u, cx| {
+            u.checking = checking;
+            u.checked = checked;
+            cx.notify();
+        });
+    }
+}
+
+/// "Update automatically" off: only the button in the settings asks the feed.
+pub const AUTO_OFF_PREF: &str = "disableAutoUpdate";
+
+fn automatic() -> bool {
+    !app::preference(AUTO_OFF_PREF)
+}
+
 /// "Get updates early": prereleases, and stable releases before the
 /// rollout reaches this install.
 pub const EARLY_ACCESS_PREF: &str = "updateEarlyAccess";
-/// "Send anonymous update reports" off.
-pub const REPORTS_OFF_PREF: &str = "disableUpdateReports";
-
+/// The reports tell the Hydra team about Hydra's own releases: never sent.
 fn reports_enabled() -> bool {
-    !app::preference(REPORTS_OFF_PREF)
+    false
 }
 
 /// The release this install should take, with the page a manual install
@@ -512,16 +538,18 @@ fn run(config: Config, early_access: bool, dir: PathBuf, current: String) {
         log::info!("Auto-update: installs from the release page ({reason})");
     }
     let client = hydra_update::client();
-    let (release, page) =
-        match find_release(&client, &config, &target, early_access, &dir, &current) {
-            Ok(Some(found)) => found,
-            Ok(None) => return,
-            Err(e) => {
-                // the failed check is only logged; the indicator stays hidden
-                log::error!("Check for updates failed: {e}");
-                return;
-            }
-        };
+    let found = find_release(&client, &config, &target, early_access, &dir, &current);
+    let checked = found.as_ref().map(|_| ()).map_err(String::clone);
+    ui_thread::invoke(move |cx| set_checked(false, Some(checked), cx));
+    let (release, page) = match found {
+        Ok(Some(found)) => found,
+        Ok(None) => return,
+        Err(e) => {
+            // the failed check is only logged; the indicator stays hidden
+            log::error!("Check for updates failed: {e}");
+            return;
+        }
+    };
     let version = release.version().to_string();
     log::info!("Found version {version} (url: {})", release.url);
     if !target.can_install() {
@@ -624,7 +652,7 @@ pub fn try_again(cx: &mut App) {
 fn has_update() -> bool {
     PENDING.lock().map(|p| p.is_some()).unwrap_or(false)
         || UPDATER_DIR.get().is_some_and(|dir| {
-            hydra_update::apply::waiting(dir, hydra_core::config::app_version()).is_some()
+            hydra_update::apply::waiting(dir, hydra_core::config::hub_version()).is_some()
         })
 }
 
@@ -782,7 +810,7 @@ pub fn on_exit() {
     if hydra_core::test_mode::block("update install on quit") {
         return;
     }
-    let current = hydra_core::config::app_version();
+    let current = hydra_core::config::hub_version();
     // staged by this run, else one an earlier run left (this run's check
     // failed, or never got that far)
     let pending = PENDING.lock().ok().and_then(|mut p| p.take()).or_else(|| {

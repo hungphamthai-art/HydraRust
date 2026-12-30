@@ -8,11 +8,15 @@ import asyncio
 import json
 import os
 import shutil
+import re
 import signal
+import ssl
 import stat
+import urllib.request
 
 import decky
 
+RELEASES = "https://github.com/hungphamthai-art/HydraRust/releases/latest/download"
 PROGRAMS = ("gamehub-sync", "rclone", "manifest.yaml")
 SIGN_IN_SECONDS = 600
 COMMAND_SECONDS = 900
@@ -180,8 +184,8 @@ class Plugin:
     async def choose(self, game: str, system: str, version: str):
         return await self._run("choose", game, system, *([version] if version else []))
 
-    async def confirm(self, game: str):
-        return await self._run("confirm", game)
+    async def confirm(self, games: list):
+        return await self._run("confirm", *games)
 
     async def ignore(self, game: str):
         return await self._run("ignore", game)
@@ -219,6 +223,45 @@ class Plugin:
                 except json.JSONDecodeError:
                     pass
         await decky.emit("connected", {"error": error})
+
+    async def check_update(self):
+        """The newest release: {"version", "url", "sha256", "current",
+        "newer"} or {"error"}. Decky Loader installs it, after asking."""
+        try:
+            feed = await asyncio.to_thread(self._feed)
+            newest, current = feed["version"], decky.DECKY_PLUGIN_VERSION
+            if not re.fullmatch(r"[0-9a-f]{64}", feed["sha256"]) or not feed["url"].startswith(
+                "https://github.com/hungphamthai-art/HydraRust/releases/download/"
+            ):
+                return {"error": "unreadable answer"}
+            newer = self._parts(newest) > self._parts(current)
+            return {**feed, "current": current, "newer": newer}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            decky.logger.warning("update check: %s", error)
+            return {"error": "offline", "current": decky.DECKY_PLUGIN_VERSION}
+
+    @staticmethod
+    def _feed():
+        with urllib.request.urlopen(
+            f"{RELEASES}/latest-decky.json", timeout=20, context=Plugin._certificates()
+        ) as answer:
+            return json.loads(answer.read(65536))
+
+    @staticmethod
+    def _certificates():
+        """Decky's Python is a bundle that may not find the system's."""
+        for path in (
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+        ):
+            if os.path.exists(path):
+                return ssl.create_default_context(cafile=path)
+        return ssl.create_default_context()
+
+    @staticmethod
+    def _parts(version):
+        return tuple(int(part) for part in version.split("."))
 
     async def cancel_connect(self):
         process, self.sign_in = self.sign_in, None

@@ -113,6 +113,12 @@ pub fn app_version() -> &'static str {
     env!("HYDRA_APP_VERSION")
 }
 
+/// Game Hub's own version, which its updates go by: [`app_version`] is that of
+/// the Hydra it was made from. 0.0.0 in development builds.
+pub fn hub_version() -> &'static str {
+    env!("GAMEHUB_APP_VERSION")
+}
+
 /// Staging when the API URL says so.
 pub fn is_staging() -> bool {
     api_url().contains("staging")

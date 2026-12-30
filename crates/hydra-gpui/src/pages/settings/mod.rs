@@ -212,6 +212,9 @@ impl SettingsPage {
         if let Some(cards) = integrations::entity(cx) {
             subs.push(cx.observe(&cards, |_, _, cx| cx.notify()));
         }
+        if let Some(update) = crate::services::app_update::entity(cx) {
+            subs.push(cx.observe(&update, |_, _, cx| cx.notify()));
+        }
         let mut page = SettingsPage {
             category: "general",
             scroll: ScrollArea::new().with_track_radius(SETTINGS_INNER_RADIUS),
@@ -1044,6 +1047,7 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap(px(16.))
+            .child(self.updates(&p, cx))
             .child(
                 group(tr("settings.app_basics"))
                     .child(field_labeled(
@@ -1141,27 +1145,86 @@ impl SettingsPage {
             })
             .when(cfg!(windows), |d| d.child(self.graphics(&p, window, cx)))
             .child(group(tr("settings.appearance")).child(self.appearance(cx)))
-            .child(
-                group(tr("settings.updates"))
-                    .child(self.hinted(
-                        crate::services::app_update::EARLY_ACCESS_PREF,
-                        tr("settings.update_early_access"),
-                        tr("settings.update_early_access_hint"),
-                        prefs::flag(&p, crate::services::app_update::EARLY_ACCESS_PREF),
-                        true,
-                        cx,
-                    ))
-                    // stored as its opposite, so the reports are on by default
-                    .child(self.hinted(
-                        crate::services::app_update::REPORTS_OFF_PREF,
-                        tr("settings.update_reports"),
-                        tr("settings.update_reports_hint"),
-                        !prefs::flag(&p, crate::services::app_update::REPORTS_OFF_PREF),
-                        true,
-                        cx,
-                    )),
-            )
             .into_any_element()
+    }
+
+    /// Game Hub's own updates: what runs, the check, and what it found.
+    fn updates(&mut self, p: &Map<String, Value>, cx: &mut Context<Self>) -> Group {
+        use crate::services::app_update::{self, Phase};
+        let version = hydra_core::config::hub_version();
+        let update = app_update::entity(cx);
+        let update = update.as_ref().map(|e| e.read(cx));
+        let checking = update.is_some_and(|u| u.checking);
+        let phase = update.map_or(Phase::Hidden, |u| u.phase.clone());
+        let of = |key: &str, version: &str| {
+            tr_with(
+                &format!("hub_update.{key}"),
+                &[("version", version.to_string().into())],
+            )
+        };
+        let (state, label, busy) = match &phase {
+            Phase::Downloading { version, progress } => (
+                format!("{} {:.0}%", of("downloading", version), progress * 100.).into(),
+                tr("hub_update.check"),
+                true,
+            ),
+            Phase::Ready { version } => (of("ready", version), tr("hub_update.restart"), false),
+            Phase::Manual { version, .. } => {
+                (of("available", version), tr("hub_update.open_page"), false)
+            }
+            Phase::Failed { version } => (of("failed", version), tr("hub_update.retry"), false),
+            Phase::Hidden => (
+                match update.and_then(|u| u.checked.as_ref()) {
+                    _ if checking => tr("hub_update.checking"),
+                    Some(Ok(())) => tr("hub_update.up_to_date"),
+                    Some(Err(_)) => tr("hub_update.unreachable"),
+                    None => tr("hub_update.not_checked"),
+                },
+                tr("hub_update.check"),
+                checking,
+            ),
+        };
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(of("current", version))
+                    .child(
+                        div()
+                            .text_size(px(theme::SMALL_SIZE))
+                            .text_color(hex(theme::BODY))
+                            .child(state),
+                    ),
+            )
+            .child(
+                button("settings-update", ButtonTheme::Outline)
+                    .disabled(busy)
+                    .glyph("sync", 16.)
+                    .label(label)
+                    .on_click(cx.listener(move |_, _, _, cx| match &phase {
+                        Phase::Ready { .. } => app_update::restart(cx),
+                        Phase::Manual { .. } => app_update::open_release_page(cx),
+                        _ => app_update::try_again(cx),
+                    })),
+            );
+        group(tr("hub_update.title"))
+            .child(row)
+            // stored as its opposite, so that it is on by default
+            .child(self.hinted(
+                app_update::AUTO_OFF_PREF,
+                tr("hub_update.automatic"),
+                tr("hub_update.automatic_hint"),
+                !prefs::flag(p, app_update::AUTO_OFF_PREF),
+                true,
+                cx,
+            ))
     }
 
     /// Windows: where the windows draw. Automatic is the GPU, except an AMD

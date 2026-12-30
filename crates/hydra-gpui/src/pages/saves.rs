@@ -13,6 +13,7 @@ use gpui::{
     ParentElement, Render, RenderImage, Rgba, SharedString, StatefulInteractiveElement, Styled,
     WeakEntity, Window, div, img, prelude::*, px, relative, svg,
 };
+use hub_discovery::scan::Confidence;
 use serde_json::Value;
 
 use crate::app::{self, tr, tr_with};
@@ -552,6 +553,31 @@ impl SavesPage {
             .into_any_element()
     }
 
+    /// Saves in a place the game list names, of games that aren't installed
+    /// or came from elsewhere: right nearly always, and the user says so once.
+    fn confirm_all(&self, games: Vec<String>, cx: &mut Context<Self>) -> AnyElement {
+        let count = [("count", games.len().to_string().into())];
+        card()
+            .p(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(hex(theme::BODY))
+                    .child(tr_with("hub_saves.confirm_all_description", &count)),
+            )
+            .child(
+                button("saves-confirm-all", ButtonTheme::Primary)
+                    .glyph("check", 16.)
+                    .label(tr_with("hub_saves.confirm_all", &count))
+                    .on_click(cx.listener(move |_, _, _, _| hub_sync::confirm_all(games.clone()))),
+            )
+            .into_any_element()
+    }
+
     fn missing_row(&mut self, index: usize, game: &Missing, cx: &mut Context<Self>) -> AnyElement {
         let art = self.icon(&game.title, game.steam_id, cx);
         let id = game.game.clone();
@@ -863,6 +889,18 @@ impl Render for SavesPage {
                 cx,
             )));
             let outcome = view.outcome.clone();
+            let sure: Vec<String> = outcome
+                .iter()
+                .flat_map(|o| &o.games)
+                .filter(|g| {
+                    g.status == Status::NeedsConfirmation
+                        && g.confidence == Some(Confidence::Medium)
+                })
+                .map(|g| g.game.clone())
+                .collect();
+            if self.filter.as_ref() == "waiting" && sure.len() > 1 {
+                content = content.child(self.confirm_all(sure, cx));
+            }
             let mut rows = Vec::new();
             if let Some(outcome) = &outcome {
                 let mut games: Vec<&GameStatus> = outcome

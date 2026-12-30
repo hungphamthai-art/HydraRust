@@ -37,3 +37,14 @@ bản Windows, máy Bazzite.
     cargo build --release -p hydra-gpui
 
 Bản cài cho Windows và Linux: workflow `Game Hub packages`.
+
+## Cập nhật
+
+Mỗi lần push lên `gamehub/main` mà build Windows đạt, `hub-packages.yml` ra một
+release `v1.0.<số lần chạy>` gồm bản Windows, AppImage, plugin Decky và các file
+`latest*.yml` / `latest-decky.json`.
+
+- App: **Cài đặt > Chung > Cập nhật**. Tải bản mới, kiểm sha512, cài khi thoát;
+  bản mới không chạy nổi thì quay lại bản cũ.
+- Decky: mục **Cập nhật** trong plugin, cài bằng chính trình cài của Decky.
+- Repo phải ở chế độ Public thì máy mới tải được. Không có mã bí mật nào trong app.

@@ -7720,6 +7720,9 @@
     "later": "Maybe later"
   },
   "hub_saves": {
+    "launch_without": "The save in Drive wasn't placed: {{reason}}",
+    "confirm_all": "Sync all {{count}} games",
+    "confirm_all_description": "{{count}} saves are where their games keep them, but the games are no longer installed or came from elsewhere.",
     "title": "Save games",
     "description": "Finds each game's saves and keeps them the same on every device through Google Drive.",
     "auto": "Automatic",
@@ -7741,7 +7744,7 @@
     "status_cloud_newer": "Newer save in Drive",
     "status_conflict": "Both devices changed the save: choose one",
     "status_local_missing": "The save on this device is gone; Drive still has it",
-    "status_not_installed": "Not installed on this device",
+    "status_not_installed": "Not installed here; the save waits in Drive",
     "status_needs_confirmation": "Check that this is the right game",
     "status_ignored": "Not synced",
     "status_busy": "Waiting",
@@ -7800,5 +7803,23 @@
     "error_folder": "This folder can't be a save folder.",
     "error_too_many": "Too many files. Choose the save folder itself.",
     "error_offline": "Google Drive can't be reached. The app tries again by itself."
+  },
+  "hub_update": {
+    "title": "Updates",
+    "current": "Game Hub {{version}}",
+    "check": "Check for updates",
+    "checking": "Checking…",
+    "up_to_date": "You have the newest version.",
+    "unreachable": "Couldn't check. Look at your connection and try again.",
+    "not_checked": "Not checked yet.",
+    "downloading": "Downloading {{version}}:",
+    "ready": "Version {{version}} is ready.",
+    "restart": "Restart to update",
+    "available": "Version {{version}} is out. Download it to update.",
+    "open_page": "Open download page",
+    "failed": "Couldn't update to {{version}}.",
+    "retry": "Try again",
+    "automatic": "Update automatically",
+    "automatic_hint": "Downloads new versions and installs them when you quit."
   }
 }

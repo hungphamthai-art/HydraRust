@@ -25,4 +25,9 @@ fn main() {
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| "0.0.0".into());
     println!("cargo:rustc-env=HYDRA_APP_VERSION={version}");
+    // Game Hub's own version, given by its release workflow
+    println!("cargo:rerun-if-env-changed=GAMEHUB_VERSION");
+    let hub = std::env::var("GAMEHUB_VERSION").unwrap_or_default();
+    let hub = if hub.is_empty() { "0.0.0" } else { &hub };
+    println!("cargo:rustc-env=GAMEHUB_APP_VERSION={hub}");
 }
