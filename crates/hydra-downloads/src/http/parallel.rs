@@ -37,7 +37,12 @@ const SPEED_WINDOW: Duration = Duration::from_secs(2);
 const SHORTEST_MEASURE: f64 = 0.001;
 /// HTTP statuses that mean too many connections or too much traffic.
 const LIMIT_STATUSES: [u16; 3] = [429, 503, 509];
-const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(4);
+/// Making sure that everything is on the disk holds up the writing. A slow
+/// disk (a card, a handheld's btrfs) is asked less often: it is busy with it
+/// for at most one part in this many.
+const CHECKPOINT_SHARE: u32 = 20;
+const LONGEST_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
 /// New connections start this far apart.
 const TICK: Duration = Duration::from_millis(250);
 /// A silent connection is replaced after this, while others receive data.
@@ -400,6 +405,7 @@ impl HttpDownloader {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut last_checkpoint = Instant::now();
+        let mut checkpoint_every = CHECKPOINT_INTERVAL;
         let mut first_error = None;
         while !tasks.is_empty() {
             tokio::select! {
@@ -428,9 +434,13 @@ impl HttpDownloader {
                     if more {
                         start_one(&mut tasks);
                     }
-                    if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
+                    if last_checkpoint.elapsed() >= checkpoint_every {
+                        let began = Instant::now();
+                        let persisted = shared.persist().await;
                         last_checkpoint = Instant::now();
-                        if let Err(error) = shared.persist().await {
+                        checkpoint_every = (began.elapsed() * CHECKPOINT_SHARE)
+                            .clamp(CHECKPOINT_INTERVAL, LONGEST_CHECKPOINT_INTERVAL);
+                        if let Err(error) = persisted {
                             shared.token.cancel();
                             first_error.get_or_insert(error);
                         }

@@ -15,7 +15,7 @@ use hydra_core::repacks::Downloader;
 /// A download starts with its server's limit divided by this.
 const START_DIVISOR: usize = 2;
 /// It never starts with more than this.
-const MOST_AT_FIRST: usize = 4;
+const MOST_AT_FIRST: usize = 8;
 /// Connections to a server whose limit is not known.
 pub const MOST_BY_DEFAULT: usize = 4;
 const MOST_FOR_DEBRID: usize = 12;
@@ -27,10 +27,10 @@ const MEASURE: Duration = Duration::from_millis(1500);
 /// How many times as many connections each step up tries.
 const GROWTH: usize = 2;
 /// More connections stay only when the download gets this much faster.
-const WORTH_IT: f64 = 1.15;
+const WORTH_IT: f64 = 1.07;
 /// The line or the server may have more to give later.
 const TRY_AGAIN: Duration = Duration::from_secs(60);
-const MAX_TRIES: u32 = 3;
+const MAX_TRIES: u32 = 10;
 /// The end of a host name that all servers of a hoster share: `example.com`.
 const SHARED_HOST_LABELS: usize = 2;
 /// How long a server's refusal counts.
@@ -262,7 +262,7 @@ mod tests {
     fn grows_while_the_server_limits_each_connection() {
         let now = Instant::now();
         let mut c = Connections::new("https://a.capped.test/f", 12, now);
-        assert_eq!(c.wanted(), 4);
+        assert_eq!(c.wanted(), 6);
         run(&mut c, now, 30, 10e6, 1e9);
         assert_eq!(c.wanted(), 12);
         // the next file starts there
@@ -287,7 +287,7 @@ mod tests {
         let now = Instant::now();
         let mut c = Connections::new("https://s1.strict.test/f", 12, now);
         run(&mut c, now, 4, 10e6, 1e9);
-        assert_eq!(c.wanted(), 8);
+        assert_eq!(c.wanted(), 12);
         c.refused(3, true, now);
         assert_eq!(c.wanted(), 3);
         run(&mut c, now, 300, 10e6, 1e9);

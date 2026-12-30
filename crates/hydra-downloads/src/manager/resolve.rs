@@ -24,8 +24,8 @@ pub(crate) const PREPARED_TTL: Duration = Duration::from_millis(120_000);
 const PREFLIGHT_MAX_ATTEMPTS: u32 = 3;
 const PREFLIGHT_RETRY_DELAY_MS: u64 = 1000;
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_millis(15_000);
-const DEFAULT_REAL_DEBRID_CONNECTIONS: usize = 4;
-const REAL_DEBRID_MAX_CONNECTIONS: usize = 8;
+const DEFAULT_REAL_DEBRID_CONNECTIONS: usize = 8;
+const REAL_DEBRID_MAX_CONNECTIONS: usize = 16;
 const GOFILE_RANGE_SIZE: u64 = crate::http::MAX_PARALLEL_RANGE_SIZE;
 
 /// A download's direct link, file name and HTTP options.
