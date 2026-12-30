@@ -279,6 +279,27 @@ const OWN: Record<Shape, string[]> = {
 /** What worked, so that a page opened again asks for nothing twice. */
 const known = new Map<string, string>();
 
+type Kept = Partial<Record<"tall" | "hero" | "wide", string>>;
+const getPictures = callable<[steam: number], Kept>("pictures");
+const asked = new Map<number, Promise<Kept>>();
+/** Steam's word on where the pictures are: a new game's names can't be
+ * guessed. */
+function askSteam(steam: number): Promise<Kept> {
+  let answer = asked.get(steam);
+  if (!answer) {
+    answer = getPictures(steam).catch(() => ({}) as Kept);
+    asked.set(steam, answer);
+    // nothing found: perhaps the network, so ask again another time
+    answer.then((found) => Object.keys(found ?? {}).length || asked.delete(steam));
+  }
+  return answer;
+}
+const WANTED: Record<Shape, (keyof Kept)[]> = {
+  tall: ["tall", "wide"],
+  wide: ["hero", "wide"],
+  small: ["wide", "hero", "tall"],
+};
+
 export function shortcutOf(title: string): number | undefined {
   const name = plain(title);
   return shortcuts().find((app) => plain(app.display_name) === name)?.appid;
@@ -335,6 +356,18 @@ export function Art(props: { title: string; steam?: number | null; shape: Shape;
     };
   }, [key, steam]);
   const address = list[at];
+  const tried = list.length > 0 && at >= list.length;
+  useEffect(() => {
+    if (!tried || !steam) return undefined;
+    let gone = false;
+    askSteam(steam).then((found) => {
+      const more = WANTED[shape].map((kind) => found?.[kind]).filter((one): one is string => !!one && !list.includes(one));
+      if (!gone && more.length) setList([...list, ...more]);
+    });
+    return () => {
+      gone = true;
+    };
+  }, [tried, steam]);
   const hue = [...plain(title)].reduce((sum, letter) => (sum * 31 + letter.charCodeAt(0)) % 360, 7);
   return (
     <div

@@ -25,6 +25,9 @@ import decky
 
 RELEASES = "https://github.com/hungphamthai-art/HydraRust/releases/latest/download"
 ALL_RELEASES = "https://api.github.com/repos/hungphamthai-art/HydraRust/releases?per_page=10"
+STEAM_API = "https://api.steampowered.com"
+STEAM_STORE = "https://store.steampowered.com"
+STEAM_PICTURES = "https://shared.steamstatic.com/store_item_assets/"
 PROGRAMS = (
     "gamehub-sync",
     "rclone",
@@ -92,6 +95,7 @@ class Plugin:
         self.watch_task = None
         self.sign_in = None
         self.finder = None
+        self.addresses = {}
         self.store_process = None
         self.store_lock = asyncio.Lock()
         self.store_waiting = {}
@@ -622,24 +626,86 @@ class Plugin:
         """Steam's own pictures of a game, for its place in the library."""
         return await asyncio.to_thread(self._art, int(steam))
 
+    async def pictures(self, steam: int):
+        """{"tall", "hero", "wide", "logo"}: where Steam keeps a game's
+        pictures. A new game's have addresses nobody can guess."""
+        steam = int(steam)
+        if steam not in self.addresses:
+            found = await asyncio.to_thread(self._pictures, steam)
+            if not found:
+                return {}
+            self.addresses[steam] = found
+        return self.addresses[steam]
+
+    @staticmethod
+    def _pictures(steam):
+        def read(address):
+            with urllib.request.urlopen(
+                address, timeout=10, context=Plugin._certificates()
+            ) as answer:
+                return json.loads(answer.read(4 * 1024 * 1024))
+
+        found = {}
+        request = {
+            "ids": [{"appid": steam}],
+            "context": {"language": "english", "country_code": "US"},
+            "data_request": {"include_assets": True},
+        }
+        query = urllib.parse.urlencode({"input_json": json.dumps(request)})
+        try:
+            items = read(f"{STEAM_API}/IStoreBrowseService/GetItems/v1/?{query}")
+            assets = items["response"]["store_items"][0]["assets"]
+            pattern = assets["asset_url_format"]
+            for kind, names in (
+                ("tall", ("library_capsule_2x", "library_capsule")),
+                ("hero", ("library_hero", "library_hero_2x")),
+                ("wide", ("header", "main_capsule")),
+                ("logo", ("logo", "logo_2x")),
+            ):
+                name = next((assets[one] for one in names if assets.get(one)), None)
+                if name:
+                    found[kind] = STEAM_PICTURES + pattern.replace("${FILENAME}", name)
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+            decky.logger.info("no pictures of %s: %s", steam, error)
+        if "wide" not in found or "hero" not in found:
+            try:
+                data = read(f"{STEAM_STORE}/api/appdetails?appids={steam}&filters=basic,screenshots")
+                data = data[str(steam)]["data"]
+                if data.get("header_image"):
+                    found.setdefault("wide", data["header_image"])
+                shots = data.get("screenshots") or []
+                if shots:
+                    found.setdefault("hero", shots[0]["path_full"])
+            except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+                decky.logger.info("no pictures of %s: %s", steam, error)
+        return found
+
     @staticmethod
     def _art(steam):
         found = {}
+        known = None
         for kind, name in (
             ("tall", "library_600x900.jpg"),
             ("hero", "library_hero.jpg"),
             ("logo", "logo.png"),
             ("wide", "header.jpg"),
         ):
-            address = f"https://shared.steamstatic.com/store_item_assets/steam/apps/{steam}/{name}"
-            try:
-                with urllib.request.urlopen(
-                    address, timeout=15, context=Plugin._certificates()
-                ) as answer:
-                    data = answer.read(MAX_COVER)
-                found[kind] = [base64.b64encode(data).decode(), name.rsplit(".", 1)[1]]
-            except OSError:
-                continue
+            address = f"{STEAM_PICTURES}steam/apps/{steam}/{name}"
+            for _ in range(2):
+                try:
+                    with urllib.request.urlopen(
+                        address, timeout=15, context=Plugin._certificates()
+                    ) as answer:
+                        data = answer.read(MAX_COVER)
+                    ending = "png" if urllib.parse.urlparse(address).path.endswith("png") else "jpg"
+                    found[kind] = [base64.b64encode(data).decode(), ending]
+                    break
+                except OSError:
+                    if known is None:
+                        known = Plugin._pictures(steam)
+                    if not known.get(kind) or known[kind] == address:
+                        break
+                    address = known[kind]
         return found
 
     # ---- translations
