@@ -18,6 +18,8 @@ pub struct Process {
     pub executable: Option<PathBuf>,
     /// Steam puts it in the environment of everything it starts.
     pub steam_app: Option<u64>,
+    /// The Wine prefix it runs in: the folder that holds `drive_c`.
+    pub prefix: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +210,14 @@ pub fn list() -> Result<Vec<Process>, String> {
                 steam_app: variable("SteamAppId")
                     .and_then(|v| v.parse().ok())
                     .filter(|id| *id != 0),
+                prefix: prefix.map(PathBuf::from).map(|p| {
+                    let inner = p.join("pfx");
+                    if inner.join("drive_c").is_dir() {
+                        inner
+                    } else {
+                        p
+                    }
+                }),
             }
         })
         .collect())

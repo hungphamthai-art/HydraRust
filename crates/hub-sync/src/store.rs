@@ -121,6 +121,17 @@ impl Rclone {
     fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.arg("--config").arg(&self.config);
+        // saves are many small files: rclone's defaults send a few a second,
+        // made for a Google client that everyone shared
+        for (name, value) in [
+            ("RCLONE_TRANSFERS", "16"),
+            ("RCLONE_CHECKERS", "16"),
+            ("RCLONE_FAST_LIST", "true"),
+            ("RCLONE_DRIVE_PACER_MIN_SLEEP", "10ms"),
+            ("RCLONE_DRIVE_PACER_BURST", "200"),
+        ] {
+            command.env(name, value);
+        }
         without_window(&mut command);
         command.stdin(Stdio::null());
         command

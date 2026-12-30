@@ -1,0 +1,372 @@
+//! Finds a game's save while the user plays: what changes in the places games
+//! write to, from before the game starts until it closes.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use hub_discovery::learn::{Candidate, Reason, Root, Snapshot, analyze, changes, roots};
+use hub_discovery::machine::{Machine, prefix_environments};
+use hub_discovery::process::{self, Process, Role};
+use hub_discovery::scan::Confidence;
+use serde::{Deserialize, Serialize};
+
+use crate::engine::now_ms;
+use crate::model::{Result, read_json, write_json};
+use crate::session::Session;
+
+pub const LOOK_EVERY: Duration = Duration::from_secs(3);
+/// Nobody started the game.
+const PATIENCE_MS: u64 = 15 * 60 * 1000;
+const FILE: &str = "finding.json";
+const STOP: &str = "finding.stop";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Step {
+    /// Remembering how everything is.
+    #[default]
+    Preparing,
+    /// Start the game now.
+    Waiting,
+    /// The game runs: save in it.
+    Playing,
+    /// Found: the game can be closed.
+    Found,
+    /// The game closed and nothing was found.
+    Nothing,
+    Stopped,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Finding {
+    pub step: Step,
+    pub game: String,
+    pub title: String,
+    pub running: bool,
+    /// The best first.
+    pub places: Vec<Found>,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Found {
+    pub path: PathBuf,
+    pub files: Vec<String>,
+    /// Sure enough to say so without the user looking for it.
+    pub likely: bool,
+    /// The game was seen writing it: no question left.
+    pub sure: bool,
+}
+
+/// One game being looked at.
+pub struct Finder {
+    title: String,
+    folders: Vec<PathBuf>,
+    steam: Option<u64>,
+    prefix: Option<PathBuf>,
+    machine: Machine,
+    before: Snapshot,
+    roots: Vec<Root>,
+    started_ms: u64,
+    /// What ran before: not the game.
+    others: HashSet<u32>,
+    written: HashSet<PathBuf>,
+    /// What its programs are called.
+    names: HashSet<String>,
+    pub seen: bool,
+}
+
+impl Finder {
+    /// Remembers how everything is now.
+    pub fn new(machine: Machine, title: &str, steam: Option<u64>, running: &[Process]) -> Finder {
+        let (mut out, prefix) = Finder::bare(machine, title, steam, running);
+        out.watch(prefix);
+        out
+    }
+
+    /// Whether one of `running` is the game.
+    pub fn runs(machine: Machine, title: &str, steam: Option<u64>, running: &[Process]) -> bool {
+        let (mut game, prefix) = Finder::bare(machine, title, steam, &[]);
+        game.prefix = prefix;
+        running.iter().any(|p| game.is_the_game(p, false))
+    }
+
+    fn bare(
+        machine: Machine,
+        title: &str,
+        steam: Option<u64>,
+        running: &[Process],
+    ) -> (Finder, Option<PathBuf>) {
+        let folders: Vec<PathBuf> = machine
+            .installs
+            .iter()
+            .filter(|i| i.title == title || steam.is_some() && i.id == steam.map(|s| s.to_string()))
+            .map(|i| i.dir.clone())
+            .filter(|d| d.is_dir())
+            .collect();
+        let prefix = machine
+            .shortcuts
+            .iter()
+            .find(|(name, _)| name == title)
+            .map(|(_, prefix)| prefix.clone())
+            .or_else(|| {
+                let id = steam?.to_string();
+                machine
+                    .environments
+                    .iter()
+                    .find(|e| e.owner.as_ref().is_some_and(|o| o.1 == id))?
+                    .prefix()
+                    .map(Path::to_path_buf)
+            });
+        let out = Finder {
+            title: title.into(),
+            folders,
+            steam,
+            prefix: None,
+            machine,
+            before: Snapshot::default(),
+            roots: Vec::new(),
+            started_ms: now_ms(),
+            others: running.iter().map(|p| p.pid).collect(),
+            written: HashSet::new(),
+            names: HashSet::new(),
+            seen: false,
+        };
+        (out, prefix)
+    }
+
+    /// The user's own folders, the game's, and its prefix.
+    fn watch(&mut self, prefix: Option<PathBuf>) {
+        let list = self.new_roots(prefix.as_deref());
+        self.before.extend(Snapshot::take(&list));
+        self.roots.extend(list);
+        self.prefix = prefix.or(self.prefix.take());
+    }
+
+    /// Those that aren't watched yet: "Saved Games" may be made by the game.
+    fn new_roots(&self, prefix: Option<&Path>) -> Vec<Root> {
+        let own: Vec<_> = prefix
+            .map(|p| prefix_environments(p, "", None))
+            .unwrap_or_default();
+        let shared = self.machine.environments.iter().filter(|e| !e.is_prefix);
+        let places: Vec<_> = shared
+            .map(|e| (e, false))
+            .chain(own.iter().map(|e| (e, true)))
+            .collect();
+        let mut list = roots(&places, self.folders.first().map(PathBuf::as_path));
+        // what was looked at before keeps its first look
+        list.retain(|r| !self.roots.iter().any(|known| known.path == r.path));
+        list
+    }
+
+    fn is_the_game(&self, process: &Process, guess: bool) -> bool {
+        if process::role(&process.name) != Role::Other {
+            return false;
+        }
+        let inside = |folder: &Path| {
+            process
+                .executable
+                .as_deref()
+                .is_some_and(|e| process::is_inside(e, folder))
+        };
+        if self.folders.iter().any(|f| inside(f))
+            || self.steam.is_some() && process.steam_app == self.steam
+            || self.prefix.is_some() && process.prefix == self.prefix
+        {
+            return true;
+        }
+        // the user said the game starts now: a new program in a prefix, or on
+        // Windows one that isn't Windows' own
+        guess
+            && !self.others.contains(&process.pid)
+            && if cfg!(windows) {
+                process.executable.as_deref().is_some_and(|e| {
+                    let path = e.to_string_lossy().to_lowercase();
+                    !path.contains("\\windows\\") && !path.contains("\\program files\\")
+                })
+            } else {
+                process.prefix.is_some()
+                    && process
+                        .executable
+                        .as_deref()
+                        .is_some_and(|e| !e.to_string_lossy().contains("/drive_c/windows/"))
+            }
+    }
+
+    /// Whether the game runs; remembers what it writes. Cheap: no folder is
+    /// read. `guess`: a new program is the game.
+    pub fn note(&mut self, processes: &[Process], guess: bool) -> bool {
+        let game: Vec<Process> = processes
+            .iter()
+            .filter(|p| self.is_the_game(p, guess))
+            .cloned()
+            .collect();
+        for process in &game {
+            if let Some(prefix) = &process.prefix
+                && self.prefix.as_ref() != Some(prefix)
+            {
+                self.watch(Some(prefix.clone()));
+            }
+            self.written
+                .extend(process::open_for_writing(process.pid).into_iter().flatten());
+        }
+        for process in &game {
+            self.names
+                .insert(process.name.trim_end_matches(".exe").to_string());
+        }
+        self.seen |= !game.is_empty();
+        !game.is_empty()
+    }
+
+    /// What looks like the game's save by now.
+    pub fn look(&mut self) -> Vec<Found> {
+        if !self.seen {
+            return Vec::new();
+        }
+        let made = self.new_roots(self.prefix.as_deref());
+        self.roots.extend(made);
+        // a prefix that was made just now has only new files in it: Wine's
+        // copies keep their old times, a save doesn't
+        let mut all = changes(&self.before, &Snapshot::take(&self.roots));
+        all.retain(|c| c.modified_ms + 2_000 >= self.started_ms);
+        let mut names = vec![self.title.clone()];
+        names.extend(self.names.iter().cloned());
+        for folder in &self.folders {
+            names.extend(folder.file_name().map(|n| n.to_string_lossy().to_string()));
+        }
+        let mut found = analyze(&all, &self.roots, &names, &self.written).candidates;
+        found.sort_by_key(|c| (!likely(c), std::cmp::Reverse(c.confidence)));
+        found
+            .into_iter()
+            .take(8)
+            .map(|c| Found {
+                likely: likely(&c),
+                sure: likely(&c) && c.confidence == Confidence::High,
+                files: c
+                    .files
+                    .iter()
+                    .take(6)
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+                path: c.path,
+            })
+            .collect()
+    }
+}
+
+fn likely(found: &Candidate) -> bool {
+    let has = |r| found.reasons.contains(&r);
+    found.confidence >= Confidence::Medium && has(Reason::LooksLikeSave)
+        || has(Reason::WrittenByGame) && has(Reason::GamesOwnFolder)
+}
+
+/// After a game nobody asked about closed: a sure find becomes its save, a
+/// likely one waits for the user's yes. True when there is one of them.
+pub fn keep(session: &mut Session, game: &str, places: &[Found]) -> Result<bool> {
+    let sure: Vec<PathBuf> = places
+        .iter()
+        .filter(|p| p.sure)
+        .map(|p| p.path.clone())
+        .collect();
+    if !sure.is_empty() {
+        session.set_folders(game, sure)?;
+        return Ok(true);
+    }
+    let likely: Vec<PathBuf> = places
+        .iter()
+        .filter(|p| p.likely)
+        .map(|p| p.path.clone())
+        .collect();
+    if likely.is_empty() {
+        return Ok(false);
+    }
+    session.with_engine(|engine| {
+        engine.state.suggested.insert(game.into(), likely);
+        engine.save_state()
+    })?;
+    Ok(true)
+}
+
+/// The user follows a game right now, on the page.
+pub fn is_busy(folder: &Path) -> bool {
+    let now = finding(folder);
+    matches!(
+        now.step,
+        Step::Preparing | Step::Waiting | Step::Playing | Step::Found
+    ) && now.at_ms + PATIENCE_MS > now_ms()
+        && (now.step == Step::Waiting || now.running)
+}
+
+/// What the page shows.
+pub fn finding(folder: &Path) -> Finding {
+    read_json(&folder.join(FILE))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+pub fn stop(folder: &Path) {
+    let _ = std::fs::write(folder.join(STOP), "");
+}
+
+/// Follows one game from before its start: the user asked for it. `tell`
+/// hears every step.
+pub fn find(session: &mut Session, game: &str, tell: impl Fn(&Finding)) -> Result<Finding> {
+    let folder = session.folder.clone();
+    let _ = std::fs::remove_file(folder.join(STOP));
+    let mut out = Finding {
+        game: game.into(),
+        ..Finding::default()
+    };
+    let say = |out: &mut Finding| {
+        out.at_ms = now_ms();
+        let _ = write_json(&folder.join(FILE), out);
+        tell(out);
+    };
+    say(&mut out);
+    let machine = session.machine()?;
+    let (title, steam) = session.game(game).ok_or("unknown game")?;
+    out.title.clone_from(&title);
+    say(&mut out);
+    let mut finder = Finder::new(machine, &title, steam, &process::list()?);
+    out.step = Step::Waiting;
+    say(&mut out);
+    let begun = now_ms();
+    let mut pause = LOOK_EVERY;
+    loop {
+        std::thread::sleep(pause);
+        if std::fs::remove_file(folder.join(STOP)).is_ok() {
+            out.step = Step::Stopped;
+            break;
+        }
+        let running = finder.note(&process::list()?, true);
+        if !finder.seen {
+            if now_ms() - begun > PATIENCE_MS {
+                out.step = Step::Stopped;
+                break;
+            }
+            continue;
+        }
+        // many files: the game needs the disk more
+        let looking = Instant::now();
+        out.places = finder.look();
+        pause = LOOK_EVERY.max(looking.elapsed() * 4);
+        out.running = running;
+        let sure = out.places.iter().any(|p| p.likely);
+        out.step = match (sure, running) {
+            (true, _) => Step::Found,
+            (false, true) => Step::Playing,
+            // the last writes come while it closes: this was one more look
+            (false, false) => Step::Nothing,
+        };
+        say(&mut out);
+        if !running {
+            break;
+        }
+    }
+    say(&mut out);
+    Ok(out)
+}

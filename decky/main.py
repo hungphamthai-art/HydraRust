@@ -20,6 +20,8 @@ RELEASES = "https://github.com/hungphamthai-art/HydraRust/releases/latest/downlo
 PROGRAMS = ("gamehub-sync", "rclone", "manifest.yaml")
 SIGN_IN_SECONDS = 600
 COMMAND_SECONDS = 900
+# the first one sends every save
+SYNC_SECONDS = 6 * 60 * 60
 BUSY_RETRIES = 20
 
 
@@ -93,13 +95,13 @@ class Plugin:
             except asyncio.TimeoutError:
                 continue
 
-    async def _run(self, *args):
+    async def _run(self, *args, seconds=COMMAND_SECONDS):
         """The program's answer: its JSON, {} when it says nothing, or
         {"error": ...}."""
         for _ in range(BUSY_RETRIES):
             process = await self._start(*args)
             try:
-                output, _ = await asyncio.wait_for(process.communicate(), COMMAND_SECONDS)
+                output, _ = await asyncio.wait_for(process.communicate(), seconds)
             except asyncio.TimeoutError:
                 await self._stop(process)
                 return {"error": "timeout"}
@@ -175,11 +177,15 @@ class Plugin:
         else:
             await self._stop_watch()
 
+    async def live(self):
+        """How a sync goes on, whoever started it: {"running", "live"}."""
+        return await self._run("live", seconds=20)
+
     async def status(self):
         return await self._run("status")
 
     async def sync(self):
-        return await self._run("sync")
+        return await self._run("sync", seconds=SYNC_SECONDS)
 
     async def choose(self, game: str, system: str, version: str):
         return await self._run("choose", game, system, *([version] if version else []))

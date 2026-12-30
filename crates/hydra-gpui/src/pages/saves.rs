@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use ::hub_sync::engine::{GameStatus, Missing, Outcome, Status, VersionInfo};
+use ::hub_sync::engine::{GameStatus, Live, Missing, Outcome, Phase, Status, VersionInfo};
 use ::hub_sync::session::Session;
 use gpui::{
     AnyElement, App, Context, EventEmitter, FontWeight, InteractiveElement, IntoElement,
@@ -387,6 +387,49 @@ impl SavesPage {
                     .text_color(hex(theme::ERROR))
                     .child(hub_sync::explain(e))
             }))
+            .into_any_element()
+    }
+
+    fn progress(&self, live: &Live) -> AnyElement {
+        let text = match live.phase {
+            Phase::Checking => t("live_checking"),
+            Phase::Scanning | Phase::Done => t("live_scanning"),
+            Phase::Uploading | Phase::Downloading => tr_with(
+                if live.phase == Phase::Uploading {
+                    "hub_saves.live_uploading"
+                } else {
+                    "hub_saves.live_downloading"
+                },
+                &[
+                    ("done", (live.done + 1).to_string().into()),
+                    ("total", live.total.to_string().into()),
+                    ("game", live.title.clone().into()),
+                    ("files", live.files.to_string().into()),
+                    ("size", crate::data::format_bytes(live.size as f64).into()),
+                ],
+            ),
+        };
+        let part = live.done as f32 / live.total.max(1) as f32;
+        card()
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(div().truncate().child(text))
+            .child(
+                div()
+                    .h(px(4.))
+                    .w_full()
+                    .rounded_full()
+                    .bg(white(0.1))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(part))
+                            .rounded_full()
+                            .bg(hex(theme::BRAND_TEAL)),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -867,7 +910,10 @@ impl Render for SavesPage {
             content = content.child(self.sign_in_card(&view, cx));
         } else {
             content = content.child(self.summary(&view, cx));
-            if let Some(error) = &view.error {
+            if let Some(live) = &view.live {
+                content = content.child(self.progress(live));
+            }
+            if let Some(error) = view.error.as_ref().filter(|_| view.live.is_none()) {
                 content = content.child(
                     div()
                         .text_color(hex(theme::WARNING))

@@ -8,8 +8,9 @@ use hub_discovery::machine::{LibraryGame, Machine};
 use hub_discovery::manifest::Manifest;
 use hub_discovery::process;
 use hub_discovery::scan::game_uuid;
+use hub_discovery::shortcuts;
 
-use crate::engine::{Engine, Outcome};
+use crate::engine::{Engine, OnLive, Outcome};
 use crate::model::{Result, read_json, write_json};
 use crate::store::{Client, Folder, Rclone, Store, rclone_program};
 
@@ -27,6 +28,8 @@ pub struct Session {
     pub name: Option<String>,
     /// See [`Rclone::quick`].
     pub quick: bool,
+    /// Told how a sync goes on.
+    pub on_live: Option<OnLive>,
     manifest: Option<Manifest>,
 }
 
@@ -57,6 +60,7 @@ impl Session {
             store: None,
             name: None,
             quick: false,
+            on_live: None,
             manifest: None,
         })
     }
@@ -151,6 +155,11 @@ impl Session {
             .unwrap_or_default();
         if let Some(manifest) = &mut self.manifest {
             machine.add_library(&games, manifest);
+            if cfg!(target_os = "linux")
+                && let Some(list) = shortcuts::all(&machine.steam_roots)
+            {
+                machine.add_shortcuts(&list, manifest);
+            }
         }
         Ok(machine)
     }
@@ -167,6 +176,13 @@ impl Session {
             .ok_or_else(|| "unknown game".into())
     }
 
+    /// A game's title and Steam number, by the sync's id.
+    pub fn game(&self, id: &str) -> Option<(String, Option<u64>)> {
+        let games = &self.manifest.as_ref()?.games;
+        let game = games.iter().find(|g| game_uuid(g) == id)?;
+        Some((game.name.clone(), game.steam))
+    }
+
     pub fn with_engine<T>(&mut self, work: impl FnOnce(&mut Engine) -> Result<T>) -> Result<T> {
         let store = self.open_store()?;
         let machine = self.machine()?;
@@ -178,6 +194,8 @@ impl Session {
             manifest,
             process::list()?,
         )?;
+        engine.on_live.clone_from(&self.on_live);
+        engine.watch_processes = true;
         if let Some(name) = &self.name {
             engine.state.device_name = name.clone();
         } else if engine.state.device_name.is_empty() {
@@ -205,20 +223,41 @@ impl Session {
         })
     }
 
-    /// Uses `path` as a game's save folder; `None` goes back to what is found.
-    pub fn set_folder(&mut self, game: &str, path: Option<&Path>) -> Result<()> {
+    /// Which prefix's save is this game's, when several have one.
+    pub fn use_copy(&mut self, game: &str, prefix: &Path) -> Result<()> {
         self.with_engine(|engine| {
-            match path {
-                Some(path) if !path.is_dir() || path.components().count() < 3 => {
+            engine.state.copies.insert(game.into(), prefix.into());
+            engine.state.confirmed.insert(game.into());
+            engine.state.ignored.remove(game);
+            engine.save_state()
+        })
+    }
+
+    /// The folders and files that are a game's save; none goes back to what is
+    /// found.
+    pub fn set_folders(&mut self, game: &str, paths: Vec<PathBuf>) -> Result<()> {
+        self.with_engine(|engine| {
+            for path in &paths {
+                if !path.exists() {
+                    return Err(format!("{}: it is not there", path.display()));
+                }
+                // whole drives and folders every game shares
+                let shared = engine
+                    .machine
+                    .environments
+                    .iter()
+                    .flat_map(|e| e.places.folders.values())
+                    .any(|place| place.starts_with(path));
+                if path.components().count() < 3 || (path.is_dir() && shared) {
                     return Err("this folder can't be a save folder".into());
                 }
-                Some(path) => {
-                    engine.state.folders.insert(game.into(), path.into());
-                    engine.state.ignored.remove(game);
-                }
-                None => {
-                    engine.state.folders.remove(game);
-                }
+            }
+            engine.state.suggested.remove(game);
+            if paths.is_empty() {
+                engine.state.folders.remove(game);
+            } else {
+                engine.state.folders.insert(game.into(), paths);
+                engine.state.ignored.remove(game);
             }
             engine.save_state()
         })

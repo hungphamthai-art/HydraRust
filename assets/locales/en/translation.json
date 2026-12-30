@@ -7720,6 +7720,10 @@
     "later": "Maybe later"
   },
   "hub_saves": {
+    "live_checking": "Looking in Drive…",
+    "live_scanning": "Looking for saves here…",
+    "live_uploading": "Sending {{done}}/{{total}}: {{game}} ({{files}} files, {{size}})",
+    "live_downloading": "Fetching {{done}}/{{total}}: {{game}} ({{files}} files, {{size}})",
     "launch_without": "The save in Drive wasn't placed: {{reason}}",
     "confirm_all": "Sync all {{count}} games",
     "confirm_all_description": "{{count}} saves are where their games keep them, but the games are no longer installed or came from elsewhere.",

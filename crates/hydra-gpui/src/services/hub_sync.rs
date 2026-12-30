@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use hub_discovery::machine::LibraryGame;
-use hub_sync::engine::{Outcome, Status};
+use hub_sync::engine::{Live, Outcome, Phase, Status};
 use hub_sync::model::{read_json, write_json};
 use hub_sync::session::{Session, default_folder};
 use hydra_db::{Db, keys};
@@ -40,6 +40,8 @@ pub struct View {
     pub auto: bool,
     pub signing_in: bool,
     pub work: Option<Work>,
+    /// How the running sync goes on.
+    pub live: Option<Live>,
     pub outcome: Option<Arc<Outcome>>,
     pub error: Option<String>,
 }
@@ -139,6 +141,17 @@ pub fn start(db: Arc<Db>) {
     if SHARED.set(shared).is_err() {
         return;
     }
+    if let Some(shared) = SHARED.get() {
+        lock(&shared.session).on_live = Some(Arc::new(|live| {
+            let live = live.clone();
+            change(shared, |v| {
+                if !live.outcome.games.is_empty() {
+                    v.outcome = Some(Arc::new(live.outcome.clone()));
+                }
+                v.live = (live.phase != Phase::Done).then_some(live);
+            });
+        }));
+    }
     watcher::add_lifecycle_hook(|event, _, _| {
         if event == Lifecycle::Closed {
             std::thread::spawn(|| {
@@ -215,6 +228,7 @@ fn run(act: bool, before: Option<Box<dyn Fn(&mut Session) -> Result<(), String>>
     }
     change(shared, |v| {
         v.work = None;
+        v.live = None;
         match result {
             Ok(outcome) => {
                 v.error = outcome.offline.clone();

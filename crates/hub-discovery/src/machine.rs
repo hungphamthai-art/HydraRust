@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::expand::Places;
 use crate::manifest::{Game, Manifest, Os};
+use crate::shortcuts::Shortcut;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -45,11 +46,22 @@ pub struct Environment {
     pub is_prefix: bool,
 }
 
+impl Environment {
+    /// The Wine prefix it is in: the folder that holds `drive_c`.
+    pub fn prefix(&self) -> Option<&Path> {
+        self.is_prefix
+            .then(|| self.places.get("winDir")?.parent()?.parent())
+            .flatten()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Machine {
     pub steam_roots: Vec<PathBuf>,
     pub installs: Vec<Install>,
     pub environments: Vec<Environment>,
+    /// The prefixes of games the user added to Steam by hand, by title.
+    pub shortcuts: Vec<(String, PathBuf)>,
 }
 
 /// Every `"…"` token, with `\\` and `\"` undone.
@@ -302,6 +314,60 @@ impl Machine {
                     store: Store::Hydra,
                     id: steam.map(|id| id.to_string()),
                     title: game.title.clone(),
+                    dir,
+                });
+            }
+        }
+    }
+
+    /// Games the user added to Steam by hand. The name is the user's: it
+    /// says whose prefix it is when the game list has it, else the prefix
+    /// may be any game's and the name is only one more game to look for.
+    pub fn add_shortcuts(&mut self, list: &[Shortcut], manifest: &mut Manifest) {
+        for shortcut in list {
+            let folder = self.steam_roots.iter().find_map(|root| {
+                let path = root.join(format!("steamapps/compatdata/{}", shortcut.id));
+                path.join("pfx/drive_c").is_dir().then(|| path.join("pfx"))
+            });
+            let Some(prefix) = folder else {
+                continue;
+            };
+            self.shortcuts
+                .push((shortcut.title.clone(), prefix.clone()));
+            let known = manifest.by_name(&shortcut.title);
+            if known.is_none() {
+                manifest.add(Game {
+                    name: shortcut.title.clone(),
+                    ..Game::default()
+                });
+            }
+            for environment in &mut self.environments {
+                if known.is_some() && environment.prefix() == Some(&prefix) {
+                    environment.owner = Some((
+                        Store::Folder,
+                        shortcut.id.to_string(),
+                        shortcut.title.clone(),
+                    ));
+                }
+            }
+            let dir = shortcut
+                .command
+                .lines()
+                .next()
+                .map(|exe| PathBuf::from(exe.trim_matches('"')))
+                .and_then(|exe| install_root(&exe, &[]))
+                .filter(|d| d.is_dir() && d.components().count() > 3)
+                // no folder of its own: still a game the user has
+                .unwrap_or_else(|| prefix.join("drive_c/gamehub-no-folder"));
+            if !self
+                .installs
+                .iter()
+                .any(|i| i.title == shortcut.title && i.dir == dir)
+            {
+                self.installs.push(Install {
+                    store: Store::Folder,
+                    id: None,
+                    title: shortcut.title.clone(),
                     dir,
                 });
             }

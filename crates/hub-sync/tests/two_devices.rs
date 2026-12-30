@@ -325,6 +325,7 @@ fn a_running_game_is_left_alone() {
         pid: 1,
         name: "eldenring.exe".into(),
         steam_app: Some(1245620),
+        prefix: None,
         ..Process::default()
     };
     let outcome = w
@@ -574,7 +575,9 @@ fn a_picked_folder_follows_to_the_other_device() {
         .game
         .clone();
     w.pc.with(&w.store, Vec::new(), |e| {
-        e.state.folders.insert(game, documents.join("HomeData"));
+        e.state
+            .folders
+            .insert(game, vec![documents.join("HomeData")]);
         e.save_state().unwrap();
     });
     assert_eq!(w.pc.sync(&w.store).uploaded, [title]);

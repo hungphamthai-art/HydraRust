@@ -21,3 +21,4 @@ pub mod manifest;
 pub mod mapping;
 pub mod process;
 pub mod scan;
+pub mod shortcuts;

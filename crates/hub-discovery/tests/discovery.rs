@@ -511,6 +511,7 @@ fn launchers_are_not_games() {
         name: name.into(),
         executable: exe.map(PathBuf::from),
         steam_app: None,
+        prefix: None,
     };
     let all = [
         make(1, None, "EpicGamesLauncher.exe", None),

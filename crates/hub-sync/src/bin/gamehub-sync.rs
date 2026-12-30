@@ -6,20 +6,27 @@
 //! gamehub-sync choose <game> <system> [id]    settle a conflict or bring a version back
 //! gamehub-sync confirm|ignore <game>
 //! gamehub-sync connect [client_secret.json]   sign in to Google Drive
+//! gamehub-sync folders <game> [path]...       its save is these; none: find it again
+//! gamehub-sync find <game> | finding | stop-finding   find it while it is played
+//! gamehub-sync copy <game> <prefix>           which of several saves is the game's
+//! gamehub-sync clean [path]...                list old prefixes and shaders; delete
+//! gamehub-sync live                           how the running sync goes on
 //! gamehub-sync watch                          sync when games close
 //! ```
 //!
 //! Options: `--json`, `--home DIR`, `--state DIR`, `--store DIR` (a folder
-//! instead of Google Drive), `--name NAME`.
+//! instead of Google Drive), `--name NAME`, `--in-use ID,ID` (never cleaned).
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use hub_discovery::machine::Machine;
 use hub_discovery::process::{self, Process, Role};
-use hub_sync::engine::{Outcome, Status};
+use hub_sync::clean;
+use hub_sync::engine::{Missing, Outcome, Status, live};
+use hub_sync::finder::{self, Finder};
 use hub_sync::model::Result;
 use hub_sync::session::{Session, computer_name, default_folder};
 use serde_json::json;
@@ -37,6 +44,7 @@ struct Options {
     state: Option<PathBuf>,
     store: Option<PathBuf>,
     name: Option<String>,
+    in_use: Vec<String>,
 }
 
 fn options() -> Result<Options> {
@@ -49,6 +57,7 @@ fn options() -> Result<Options> {
             "--home" => out.home = Some(value()?.into()),
             "--state" => out.state = Some(value()?.into()),
             "--store" => out.store = Some(value()?.into()),
+            "--in-use" => out.in_use = value()?.split(',').map(str::to_string).collect(),
             "--name" => out.name = Some(value()?),
             _ if arg.starts_with("--") => return Err(format!("unknown option {arg}")),
             _ => out.words.push(arg),
@@ -86,9 +95,24 @@ impl App {
         })
     }
 
+    /// The game with no known save that has just started, being watched.
+    fn follow(&mut self, all: &[Process], missing: &[Missing]) -> Option<(String, Finder)> {
+        if finder::is_busy(&self.session.folder) {
+            return None;
+        }
+        let machine = self.session.machine().ok()?;
+        let game = missing
+            .iter()
+            .find(|m| Finder::runs(machine.clone(), &m.title, m.steam_id, all))?;
+        let finder = Finder::new(machine, &game.title, game.steam_id, all);
+        Some((game.game.clone(), finder))
+    }
+
     fn watch(&mut self) -> Result<()> {
         let mut playing = false;
         let mut next = Instant::now();
+        let mut following: Option<(String, Finder)> = None;
+        let mut missing: Vec<Missing> = Vec::new();
         loop {
             if !self.session.is_connected() {
                 std::thread::sleep(LOOK_EVERY);
@@ -96,24 +120,47 @@ impl App {
             }
             let all = process::list()?;
             let now = self.session.machine().is_ok_and(|m| is_playing(&all, &m));
+            if now && !playing {
+                following = self.follow(&all, &missing);
+            }
+            if let Some((_, finder)) = &mut following {
+                finder.note(&all, false);
+            }
             if playing && !now {
                 std::thread::sleep(AFTER_GAME);
                 next = Instant::now();
+                if let Some((game, mut finder)) = following.take()
+                    && let Err(error) = finder::keep(&mut self.session, &game, &finder.look())
+                {
+                    println!("{}", json!({ "error": error }));
+                }
             }
             playing = now;
             if !playing && Instant::now() >= next {
                 match self.session.sync(None, true) {
                     Ok(outcome) => {
                         let conflicts = titles(&outcome, Status::Conflict);
+                        missing.clone_from(&outcome.without_saves);
+                        let found: Vec<&str> = missing
+                            .iter()
+                            .filter(|m| !m.suggested.is_empty())
+                            .map(|m| m.title.as_str())
+                            .collect();
                         println!(
                             "{}",
                             json!({
                                 "uploaded": outcome.uploaded,
                                 "restored": outcome.restored,
                                 "conflicts": conflicts,
+                                "found": found,
                                 "offline": outcome.offline,
                             })
                         );
+                    }
+                    // the page is looking: right after it
+                    Err(error) if error.starts_with("busy:") => {
+                        std::thread::sleep(LOOK_EVERY);
+                        continue;
                     }
                     Err(error) => println!("{}", json!({ "error": error })),
                 }
@@ -190,6 +237,12 @@ fn run(app: &mut App) -> Result<()> {
             );
             Ok(())
         }
+        // for the page, also while another process syncs
+        ["live"] => {
+            let (running, live) = live(&app.session.folder);
+            println!("{}", json!({ "running": running, "live": live }));
+            Ok(())
+        }
         ["status"] => {
             let outcome = app.session.sync(None, false)?;
             print(app, outcome)
@@ -209,6 +262,36 @@ fn run(app: &mut App) -> Result<()> {
         ["confirm", games @ ..] if !games.is_empty() => games
             .iter()
             .try_for_each(|game| app.session.link(game, true)),
+        // the folders and files that are its save; none: find them again
+        ["folders", game, paths @ ..] => app
+            .session
+            .set_folders(game, paths.iter().map(PathBuf::from).collect()),
+        ["find", game] => finder::find(&mut app.session, game, |_| {}).map(|_| ()),
+        ["finding"] => {
+            println!("{}", json!(finder::finding(&app.session.folder)));
+            Ok(())
+        }
+        ["stop-finding"] => {
+            finder::stop(&app.session.folder);
+            Ok(())
+        }
+        // which of several prefixes has the game's save
+        ["copy", game, prefix] => app.session.use_copy(game, Path::new(prefix)),
+        ["clean"] => {
+            let more = app.options.in_use.clone();
+            let list = app.session.with_engine(|e| clean::list(e, &more))?;
+            println!("{}", json!({ "junk": list }));
+            Ok(())
+        }
+        ["clean", paths @ ..] => {
+            let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            let more = app.options.in_use.clone();
+            let done = app
+                .session
+                .with_engine(|e| clean::delete(e, &paths, &more))?;
+            println!("{}", json!(done));
+            Ok(())
+        }
         ["ignore", game] => app.session.link(game, false),
         ["connect"] => app.connect(None),
         ["connect", file] => app.connect(Some(file)),

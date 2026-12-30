@@ -1969,6 +1969,10 @@
     "try_again": "Thử lại"
   },
   "hub_saves": {
+    "live_checking": "Đang xem trên Drive…",
+    "live_scanning": "Đang tìm save trên máy…",
+    "live_uploading": "Đang tải lên {{done}}/{{total}}: {{game}} ({{files}} file, {{size}})",
+    "live_downloading": "Đang lấy về {{done}}/{{total}}: {{game}} ({{files}} file, {{size}})",
     "launch_without": "Chưa lấy được save từ Drive: {{reason}}",
     "confirm_all": "Đồng bộ cả {{count}} game",
     "confirm_all_description": "{{count}} save nằm đúng chỗ của game, nhưng game không còn cài hoặc không rõ cài từ đâu.",

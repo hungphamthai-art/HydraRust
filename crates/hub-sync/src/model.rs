@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -55,6 +55,10 @@ pub struct Version {
     /// it put it, since no rule names it.
     #[serde(default)]
     pub chosen: bool,
+    /// The places of which only the files listed here are the save's, when
+    /// the user picked files.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub only_files: BTreeSet<String>,
     pub files: Vec<SavedFile>,
 }
 
@@ -132,11 +136,41 @@ pub struct State {
     /// Games the user linked by hand (Medium and Low finds).
     pub confirmed: BTreeSet<String>,
     pub ignored: BTreeSet<String>,
-    /// The save folder the user picked for a game, instead of what was found.
-    pub folders: BTreeMap<String, PathBuf>,
+    /// The folders and files the user picked as a game's save, instead of
+    /// what was found.
+    #[serde(deserialize_with = "one_or_more")]
+    pub folders: BTreeMap<String, Vec<PathBuf>>,
+    /// What changed while a game ran that no rule knows, for the user to say
+    /// yes to.
+    #[serde(default)]
+    pub suggested: BTreeMap<String, Vec<PathBuf>>,
+    /// The Wine prefix whose save is the game's, when several have one;
+    /// without a choice, the one played last.
+    #[serde(default)]
+    pub copies: BTreeMap<String, PathBuf>,
     /// `<game>/<system>` -> the version the files here were last equal to.
     pub base: BTreeMap<String, String>,
     pub last_sync_ms: u64,
+}
+
+/// The first version kept one folder a game.
+fn one_or_more<'de, D: Deserializer<'de>>(
+    from: D,
+) -> std::result::Result<BTreeMap<String, Vec<PathBuf>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Picked {
+        One(PathBuf),
+        More(Vec<PathBuf>),
+    }
+    let all: BTreeMap<String, Picked> = Deserialize::deserialize(from)?;
+    Ok(all
+        .into_iter()
+        .map(|(game, picked)| match picked {
+            Picked::One(path) => (game, vec![path]),
+            Picked::More(paths) => (game, paths),
+        })
+        .collect())
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {

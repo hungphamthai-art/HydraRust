@@ -1,6 +1,6 @@
 //! Compares this device's saves with the cloud's and does what is safe.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,7 +10,7 @@ use hub_discovery::manifest::{Manifest, Os};
 use hub_discovery::mapping::{Target, target};
 use hub_discovery::process::{self, Process};
 use hub_discovery::scan::{Confidence, Detection, Location, by_store_id, chosen, game_uuid, scan};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{
     FORMAT, History, Place, Result, SavedFile, State, Version, is_safe_id, is_safe_relative, keys,
@@ -24,7 +24,7 @@ const BLOBS: &str = "blobs";
 /// How long a save must stay as it is before it is read.
 const QUIET: Duration = Duration::from_millis(1_500);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Status {
     /// The same here and in the cloud.
@@ -49,7 +49,7 @@ pub enum Status {
     Blocked,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionInfo {
     pub id: String,
@@ -60,7 +60,7 @@ pub struct VersionInfo {
     pub newest: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameStatus {
     pub game: String,
@@ -76,10 +76,26 @@ pub struct GameStatus {
     pub local_size: u64,
     pub local_modified_ms: u64,
     pub versions: Vec<VersionInfo>,
+    /// This device's saves of the game, when several prefixes have one.
+    #[serde(default)]
+    pub copies: Vec<Copy>,
     pub message: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+/// One of several saves: each time a game is added to Steam again it gets a
+/// new prefix.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Copy {
+    pub prefix: PathBuf,
+    pub files: usize,
+    pub size: u64,
+    pub modified_ms: u64,
+    /// The one that is synced.
+    pub used: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Outcome {
     pub games: Vec<GameStatus>,
@@ -89,10 +105,13 @@ pub struct Outcome {
     pub offline: Option<String>,
     /// Installed games no save was found for.
     pub without_saves: Vec<Missing>,
+    /// Saves nobody knows the game of: the user can say.
+    #[serde(default)]
+    pub unknown: Vec<Unknown>,
     pub last_sync_ms: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Missing {
     pub game: String,
@@ -100,6 +119,60 @@ pub struct Missing {
     pub steam_id: Option<u64>,
     /// Its saves are in the Windows registry, which is not supported.
     pub in_registry: bool,
+    /// What changed while it ran: most likely its save.
+    #[serde(default)]
+    pub suggested: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Unknown {
+    pub path: PathBuf,
+    pub name: String,
+    pub files: usize,
+    pub size: u64,
+    pub modified_ms: u64,
+    /// A game of a similar name.
+    pub maybe: Option<String>,
+}
+
+/// What a whole sync is at. It is also in `live.json`: the page that shows it
+/// may belong to another process than the sync.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Live {
+    pub phase: Phase,
+    /// The game that is being sent or fetched.
+    pub title: String,
+    pub files: usize,
+    pub size: u64,
+    pub done: usize,
+    pub total: usize,
+    /// What is known so far.
+    pub outcome: Outcome,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Phase {
+    #[default]
+    Done,
+    /// Reading what the cloud has.
+    Checking,
+    /// Looking for saves on this device.
+    Scanning,
+    Uploading,
+    Downloading,
+}
+
+pub const LIVE: &str = "live.json";
+
+/// The last sync's state, and whether it still runs.
+pub fn live(folder: &Path) -> (bool, Live) {
+    let running = std::fs::File::open(folder.join("lock"))
+        .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    let live = read_json(&folder.join(LIVE)).ok().flatten();
+    (running, live.unwrap_or_default())
 }
 
 struct Local {
@@ -110,6 +183,7 @@ struct Local {
     locations: Vec<Location>,
     files: Vec<SavedFile>,
     paths: HashMap<(Place, String), PathBuf>,
+    copies: Vec<Copy>,
     problem: Option<(Status, String)>,
 }
 
@@ -120,8 +194,14 @@ pub struct Engine<'a> {
     pub manifest: &'a Manifest,
     pub processes: Vec<Process>,
     pub state: State,
+    pub on_live: Option<OnLive>,
+    /// Looks again at what runs before a save is replaced: a first sync takes
+    /// minutes. Off in tests, which say what runs.
+    pub watch_processes: bool,
     _lock: std::fs::File,
 }
+
+pub type OnLive = std::sync::Arc<dyn Fn(&Live) + Send + Sync>;
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -166,6 +246,8 @@ impl<'a> Engine<'a> {
             manifest,
             processes,
             state,
+            on_live: None,
+            watch_processes: false,
             _lock: lock,
         })
     }
@@ -216,7 +298,7 @@ impl<'a> Engine<'a> {
                 .as_ref()
                 .is_none_or(|g| !self.state.folders.contains_key(g))
         });
-        for (game, path) in &self.state.folders {
+        for (game, paths) in &self.state.folders {
             let Some(index) = self.index_of(game) else {
                 continue;
             };
@@ -227,7 +309,10 @@ impl<'a> Engine<'a> {
                 steam_id: known.steam,
                 gog_id: known.gog,
                 installed: true,
-                locations: vec![chosen(self.machine, &self.installs_of(game), path)],
+                locations: paths
+                    .iter()
+                    .map(|path| chosen(self.machine, &self.installs_of(game), path))
+                    .collect(),
             });
         }
         let mut out: BTreeMap<String, Local> = BTreeMap::new();
@@ -246,7 +331,7 @@ impl<'a> Engine<'a> {
                 // an install folder is looked at once for the whole computer; on
                 // Linux it holds the Windows build when the game has a prefix
                 let through_proton = (location.portable.starts_with("<base>")
-                    || location.portable == "<custom>")
+                    || location.portable.starts_with("<custom>"))
                     && self.home_for(&game, "windows").is_ok();
                 let system = if through_proton {
                     "windows"
@@ -261,14 +346,24 @@ impl<'a> Engine<'a> {
                     locations: Vec::new(),
                     files: Vec::new(),
                     paths: HashMap::new(),
+                    copies: Vec::new(),
                     problem: None,
                 });
-                entry.confidence = entry.confidence.min(location.confidence);
                 entry.locations.push(location);
             }
         }
         for (key, local) in &mut out {
             let game = key.split('/').next().unwrap_or_default();
+            // the user named the places: all of them count
+            if !self.state.folders.contains_key(game) {
+                self.pick_copy(game, local);
+            }
+            local.confidence = local
+                .locations
+                .iter()
+                .map(|l| l.confidence)
+                .min()
+                .unwrap_or(local.confidence);
             if self.state.ignored.contains(game) {
                 local.problem = Some((Status::Ignored, String::new()));
                 continue;
@@ -286,6 +381,136 @@ impl<'a> Engine<'a> {
             }
         }
         out
+    }
+
+    /// Of saves in several prefixes only one is synced: the user's choice,
+    /// else the one that was played last. The others stay as they are.
+    fn pick_copy(&self, game: &str, local: &mut Local) {
+        let prefix_of = |l: &Location| {
+            self.machine.environments[l.environment_index]
+                .prefix()
+                .map(Path::to_path_buf)
+        };
+        let mut copies: BTreeMap<PathBuf, Copy> = BTreeMap::new();
+        for location in &local.locations {
+            let Some(prefix) = prefix_of(location) else {
+                continue;
+            };
+            let copy = copies.entry(prefix.clone()).or_insert(Copy {
+                prefix,
+                files: 0,
+                size: 0,
+                modified_ms: 0,
+                used: false,
+            });
+            for file in location.saves() {
+                copy.files += 1;
+                copy.size += file.size;
+                copy.modified_ms = copy.modified_ms.max(file.modified_ms);
+            }
+        }
+        if copies.len() < 2 {
+            return;
+        }
+        let used = self
+            .state
+            .copies
+            .get(game)
+            .filter(|p| copies.contains_key(*p))
+            .cloned()
+            .or_else(|| {
+                let last = copies.values().max_by_key(|c| c.modified_ms)?;
+                Some(last.prefix.clone())
+            });
+        local
+            .locations
+            .retain(|l| prefix_of(l).is_none_or(|p| Some(p) == used));
+        local.copies = copies.into_values().collect();
+        for copy in &mut local.copies {
+            copy.used = Some(&copy.prefix) == used.as_ref();
+        }
+        local
+            .copies
+            .sort_by_key(|c| (!c.used, std::cmp::Reverse(c.modified_ms)));
+    }
+
+    /// Makes sure every save in `prefix` is in the cloud, as an older version
+    /// of its game: what is the newest stays the newest. The titles.
+    pub fn archive(&mut self, prefix: &Path) -> Result<Vec<String>> {
+        let report = scan(self.machine, self.manifest);
+        let mut detections = report.detections;
+        for detection in &mut detections {
+            detection.locations.retain(|l| {
+                self.machine.environments[l.environment_index].prefix() == Some(prefix)
+                    && !l.portable.starts_with("<base>")
+                    && l.confidence > Confidence::Low
+            });
+        }
+        // the user's own folders and choices are about the synced save
+        let (folders, copies) = (
+            std::mem::take(&mut self.state.folders),
+            std::mem::take(&mut self.state.copies),
+        );
+        let mut local = self.local(detections, None);
+        (self.state.folders, self.state.copies) = (folders, copies);
+        if local.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.store.pull(VERSIONS, &self.cloud_folder())?;
+        let histories = self.histories();
+        let mut titles = Vec::new();
+        for (key, here) in &mut local {
+            // also a save the user doesn't sync, or never confirmed
+            if here.files.is_empty() {
+                self.read(here).map_err(|(_, message)| message)?;
+            }
+            titles.push(here.title.clone());
+            let empty = History::default();
+            let history = histories.get(key).unwrap_or(&empty);
+            if here.files.is_empty()
+                || history
+                    .versions
+                    .values()
+                    .any(|v| same_files(&v.files, &here.files))
+            {
+                continue;
+            }
+            let base = self.state.base.get(key).cloned();
+            let newest = history.heads().first().map(|v| (*v).clone());
+            let old = self.upload(key, here, newest.iter().map(|v| v.id.clone()).collect())?;
+            if let Some(newest) = newest {
+                let again = Version {
+                    id: self.new_id(),
+                    parents: vec![old.id],
+                    created_ms: now_ms(),
+                    ..newest.clone()
+                };
+                self.publish(&again)?;
+                // this device's save is what it was
+                match base {
+                    Some(base) if base == newest.id => {
+                        self.state.base.insert(key.clone(), again.id);
+                    }
+                    Some(base) => {
+                        self.state.base.insert(key.clone(), base);
+                    }
+                    None => {
+                        self.state.base.remove(key);
+                    }
+                }
+                self.save_state()?;
+            }
+        }
+        Ok(titles)
+    }
+
+    fn new_id(&self) -> String {
+        format!(
+            "{}-{}-{}",
+            now_ms(),
+            &self.state.device_id[..8.min(self.state.device_id.len())],
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        )
     }
 
     /// Hashes a save's files, once they have stopped changing.
@@ -333,6 +558,13 @@ impl<'a> Engine<'a> {
             return Err((Status::Busy, "the save is still being written".into()));
         }
         for (place, file) in wanted {
+            // a picked file in a picked folder
+            if local
+                .paths
+                .contains_key(&(place.clone(), file.relative.clone()))
+            {
+                continue;
+            }
             let hash = hash_file(&file.path)
                 .map_err(|e| (Status::Busy, format!("{}: {e}", file.path.display())))?;
             local
@@ -516,6 +748,7 @@ impl<'a> Engine<'a> {
                     newest: heads.contains(&v.id.as_str()),
                 })
                 .collect(),
+            copies: local.map_or_else(Vec::new, |l| l.copies.clone()),
             message,
         }
     }
@@ -530,11 +763,7 @@ impl<'a> Engine<'a> {
         let created_ms = now_ms();
         let version = Version {
             format: FORMAT,
-            id: format!(
-                "{created_ms}-{}-{}",
-                &self.state.device_id[..8.min(self.state.device_id.len())],
-                &uuid::Uuid::new_v4().simple().to_string()[..8]
-            ),
+            id: self.new_id(),
             game: game.into(),
             title: local.title.clone(),
             system: system.into(),
@@ -543,6 +772,20 @@ impl<'a> Engine<'a> {
             device_name: self.state.device_name.clone(),
             created_ms,
             chosen: self.state.folders.contains_key(game),
+            only_files: local
+                .locations
+                .iter()
+                .filter(|l| {
+                    self.state.folders.contains_key(game)
+                        && l.only.is_some()
+                        // the whole folder was picked too
+                        && !local
+                            .locations
+                            .iter()
+                            .any(|o| o.only.is_none() && o.portable == l.portable)
+                })
+                .map(|l| l.portable.clone())
+                .collect(),
             files: local.files.clone(),
         };
         let outbox = self.folder.join("outbox");
@@ -558,15 +801,23 @@ impl<'a> Engine<'a> {
             }
         }
         self.store.push(&blobs, BLOBS)?;
-        let versions = outbox.join(VERSIONS);
-        let name = format!("{game}/{system}/{}.json", version.id);
-        write_json(&versions.join(&name), &version)?;
-        self.store.push(&versions, VERSIONS)?;
-        write_json(&self.cloud_folder().join(&name), &version)?;
-        let _ = std::fs::remove_dir_all(&outbox);
+        self.publish(&version)?;
         self.state.base.insert(key.into(), version.id.clone());
         self.save_state()?;
         Ok(version)
+    }
+
+    /// Writes a version whose files are all in the cloud.
+    fn publish(&self, version: &Version) -> Result<()> {
+        let outbox = self.folder.join("outbox");
+        let _ = std::fs::remove_dir_all(&outbox);
+        let versions = outbox.join(VERSIONS);
+        let name = format!("{}/{}/{}.json", version.game, version.system, version.id);
+        write_json(&versions.join(&name), version)?;
+        self.store.push(&versions, VERSIONS)?;
+        write_json(&self.cloud_folder().join(&name), version)?;
+        let _ = std::fs::remove_dir_all(&outbox);
+        Ok(())
     }
 
     /// The environment a version's files go to when no save is here yet.
@@ -584,9 +835,22 @@ impl<'a> Engine<'a> {
                             .or_else(|| self.manifest.by_name(title))
                             == index
                 }
-                None => !e.is_prefix,
+                // the user's own name for a game the list doesn't have
+                None if e.is_prefix => index.is_some_and(|i| {
+                    let name = &self.manifest.games[i].name;
+                    let shortcuts = &self.machine.shortcuts;
+                    shortcuts
+                        .iter()
+                        .any(|(title, prefix)| title == name && e.prefix() == Some(prefix))
+                }),
+                None => true,
             })
             .collect();
+        if let Some(chosen) = self.state.copies.get(game)
+            && let Some(one) = owned.iter().find(|e| e.prefix() == Some(chosen))
+        {
+            return Ok(one);
+        }
         match owned.as_slice() {
             [one] => Ok(one),
             [] if system == "windows" => {
@@ -597,7 +861,35 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// The folder the user picked on this device for a version's place.
+    fn picked(&self, game: &str, version: &Version, place: &Place) -> Option<PathBuf> {
+        let paths = self.state.folders.get(game)?;
+        let installs = self.installs_of(game);
+        let folder = |path: &PathBuf| {
+            if path.is_file() {
+                path.parent().map(Path::to_path_buf)
+            } else {
+                Some(path.clone())
+            }
+        };
+        let same = paths
+            .iter()
+            .find(|p| chosen(self.machine, &installs, p).portable == place.portable);
+        if let Some(path) = same {
+            return folder(path);
+        }
+        // one here and one there: that is the one, whatever it is called
+        let one_place = version.files.iter().all(|f| f.place == *place);
+        match paths.as_slice() {
+            [only] if one_place => folder(only),
+            _ => None,
+        }
+    }
+
     fn restore(&mut self, key: &str, local: Option<&Local>, version: &Version) -> Result<()> {
+        if self.watch_processes {
+            self.processes = process::list()?;
+        }
         let (game, system) = key.split_once('/').ok_or("bad key")?;
         let index = self
             .index_of(game)
@@ -643,13 +935,11 @@ impl<'a> Engine<'a> {
             if places.contains_key(&file.place) {
                 continue;
             }
-            let picked = self.state.folders.get(game);
             let path = if let Some(path) = known.get(&file.place) {
                 path.to_path_buf()
-            } else if let Some(path) = picked {
-                // an empty folder the user just picked
-                path.clone()
-            } else if file.place.portable == "<custom>" {
+            } else if let Some(path) = self.picked(game, version, &file.place) {
+                path
+            } else if file.place.portable.starts_with("<custom>") {
                 return Err("choose-folder".into());
             } else {
                 match target(
@@ -674,12 +964,21 @@ impl<'a> Engine<'a> {
             places.insert(&file.place, path);
         }
 
-        if places.len() > 1 && self.state.folders.contains_key(game) {
-            return Err("this save has several folders; let the app find them".into());
-        }
-        let remember = (version.chosen && places.len() == 1)
-            .then(|| places.values().next().cloned())
-            .flatten();
+        // no rule names these places: this device has to know them too
+        let remember: Vec<PathBuf> = if version.chosen {
+            let mut all: BTreeSet<PathBuf> = BTreeSet::new();
+            for file in &version.files {
+                let folder = &places[&file.place];
+                all.insert(if version.only_files.contains(&file.place.portable) {
+                    folder.join(&file.relative)
+                } else {
+                    folder.clone()
+                });
+            }
+            all.into_iter().collect()
+        } else {
+            Vec::new()
+        };
 
         let staging = self.folder.join("inbox");
         let _ = std::fs::remove_dir_all(&staging);
@@ -727,16 +1026,36 @@ impl<'a> Engine<'a> {
             .join(format!("{}-{system}", now_ms()));
         place::replace(&files, &remove, &backup)?;
         let _ = std::fs::remove_dir_all(&staging);
-        if let Some(folder) = remember {
-            self.state.folders.insert(game.into(), folder);
+        if !remember.is_empty() {
+            self.state.folders.insert(game.into(), remember);
         }
         self.state.base.insert(key.into(), version.id.clone());
         self.save_state()
     }
 
+    fn tell(&self, live: &Live) {
+        // only a help to the page: a failure to write it is no failure
+        let _ = write_json(&self.folder.join(LIVE), live);
+        if let Some(on_live) = &self.on_live {
+            on_live(live);
+        }
+    }
+
     /// Looks, and with `act` also uploads and restores what is safe to.
     pub fn sync(&mut self, only: Option<&str>, act: bool) -> Result<Outcome> {
-        let mut outcome = Outcome::default();
+        let mut outcome = Outcome {
+            last_sync_ms: self.state.last_sync_ms,
+            ..Outcome::default()
+        };
+        let mut live = Live {
+            phase: Phase::Checking,
+            ..Live::default()
+        };
+        // one game before it starts is quick, and not the page's list
+        let shown = only.is_none();
+        if shown {
+            self.tell(&live);
+        }
         // before one game starts, only its own versions matter
         let pulled = match only {
             Some(game) if is_safe_id(game) => self.store.pull(
@@ -748,16 +1067,67 @@ impl<'a> Engine<'a> {
         if let Err(error) = pulled {
             outcome.offline = Some(error);
         }
+        if shown {
+            live.phase = Phase::Scanning;
+            self.tell(&live);
+        }
         let report = scan(self.machine, self.manifest);
+        // a shortcut whose prefix has a known game's save is that game under
+        // the user's own name
+        let explained: Vec<&str> = self
+            .machine
+            .shortcuts
+            .iter()
+            .filter(|(_, prefix)| {
+                report
+                    .detections
+                    .iter()
+                    .filter(|d| d.game_uuid.is_some())
+                    .flat_map(|d| &d.locations)
+                    .any(|l| {
+                        self.machine.environments[l.environment_index].prefix() == Some(prefix)
+                    })
+            })
+            .map(|(title, _)| title.as_str())
+            .collect();
+        outcome.unknown = report
+            .detections
+            .iter()
+            .filter(|d| d.game_uuid.is_none())
+            .flat_map(|d| d.locations.iter().map(move |l| (d, l)))
+            .filter(|(_, l)| {
+                !self
+                    .state
+                    .folders
+                    .values()
+                    .flatten()
+                    .any(|p| p.starts_with(&l.path) || l.path.starts_with(p))
+            })
+            .map(|(d, l)| Unknown {
+                path: l.path.clone(),
+                name: d.title.clone(),
+                files: l.saves().count(),
+                size: l.saves().map(|f| f.size).sum(),
+                modified_ms: l.saves().map(|f| f.modified_ms).max().unwrap_or(0),
+                maybe: l.alternatives.first().cloned(),
+            })
+            .filter(|u| u.files > 0)
+            .collect();
+        outcome
+            .unknown
+            .sort_by_key(|u| std::cmp::Reverse(u.modified_ms));
         outcome.without_saves = report
             .without_saves
             .iter()
             .map(|t| (t, false))
             .chain(report.registry_only.iter().map(|t| (t, true)))
+            .filter(|(title, _)| !explained.contains(&title.as_str()))
             .filter_map(|(title, in_registry)| {
                 let known = self.manifest.games.iter().find(|g| g.name == *title)?;
+                let game = game_uuid(known);
                 Some(Missing {
-                    game: game_uuid(known),
+                    suggested: self.state.suggested.get(&game).cloned().unwrap_or_default(),
+                    game,
                     title: title.clone(),
                     steam_id: known.steam,
                     in_registry,
@@ -771,13 +1141,14 @@ impl<'a> Engine<'a> {
         let mut all: Vec<&String> = local.keys().chain(histories.keys()).collect();
         all.sort();
         all.dedup();
+        let mut work: Vec<(usize, &String, Option<Version>)> = Vec::new();
         for key in all {
             if only.is_some_and(|o| !key.starts_with(&format!("{o}/"))) {
                 continue;
             }
             let here = local.get(key);
             let history = histories.get(key).unwrap_or(&empty);
-            let (mut status, mut message) = self.judge(key, here, history);
+            let (status, message) = self.judge(key, here, history);
             let head = history.heads().first().map(|v| (*v).clone());
             if status == Status::Synced
                 && let Some(head) = &head
@@ -786,39 +1157,86 @@ impl<'a> Engine<'a> {
                 self.state.base.insert(key.clone(), head.id.clone());
             }
             if act && outcome.offline.is_none() {
-                let done = match (status, here, &head) {
-                    (Status::LocalNewer, Some(here), _) => {
-                        let parents = head.iter().map(|h| h.id.clone()).collect();
-                        self.upload(key, here, parents)
-                            .map(|_| outcome.uploaded.push(here.title.clone()))
+                match (status, here, head) {
+                    (Status::LocalNewer, Some(_), head) => {
+                        work.push((outcome.games.len(), key, head));
                     }
-                    (Status::CloudNewer, _, Some(head)) => self
-                        .restore(key, here, head)
-                        .map(|()| outcome.restored.push(head.title.clone())),
-                    _ => {
-                        outcome
-                            .games
-                            .push(self.describe(key, here, history, status, message));
-                        continue;
+                    (Status::CloudNewer, _, Some(head)) => {
+                        work.push((outcome.games.len(), key, Some(head)));
                     }
-                };
-                match done {
-                    Ok(()) => status = Status::Synced,
-                    Err(error) => {
-                        status = Status::Blocked;
-                        message = Some(error);
-                    }
+                    _ => {}
                 }
             }
             outcome
                 .games
                 .push(self.describe(key, here, history, status, message));
         }
+        // all is known before the first byte moves
+        live.total = work.len();
+        let mut changed: Vec<(usize, &String)> = Vec::new();
+        for (done, (at, key, head)) in work.into_iter().enumerate() {
+            let here = local.get(key);
+            let up = outcome.games[at].status == Status::LocalNewer;
+            let files: Vec<u64> = match (&head, here) {
+                (_, Some(here)) if up => here.files.iter().map(|f| f.size).collect(),
+                (Some(head), _) => head.files.iter().map(|f| f.size).collect(),
+                _ => Vec::new(),
+            };
+            if shown {
+                live.phase = if up {
+                    Phase::Uploading
+                } else {
+                    Phase::Downloading
+                };
+                live.title.clone_from(&outcome.games[at].title);
+                (live.files, live.size) = (files.len(), files.iter().sum());
+                live.done = done;
+                live.outcome = outcome.clone();
+                self.tell(&live);
+            }
+            let result = match (up, here, head) {
+                (true, Some(here), head) => {
+                    let parents = head.map(|h| h.id).into_iter().collect();
+                    self.upload(key, here, parents)
+                        .map(|_| outcome.uploaded.push(here.title.clone()))
+                }
+                (_, here, Some(head)) => self
+                    .restore(key, here, &head)
+                    .map(|()| outcome.restored.push(head.title.clone())),
+                _ => Ok(()),
+            };
+            changed.push((at, key));
+            let game = &mut outcome.games[at];
+            match result {
+                Ok(()) => game.status = Status::Synced,
+                Err(error) => {
+                    game.status = Status::Blocked;
+                    game.message = Some(error);
+                }
+            }
+        }
+        if !changed.is_empty() {
+            // with the versions made just now
+            let histories = self.histories();
+            for (at, key) in changed {
+                let GameStatus {
+                    status, message, ..
+                } = outcome.games[at].clone();
+                let history = histories.get(key).unwrap_or(&empty);
+                outcome.games[at] = self.describe(key, local.get(key), history, status, message);
+            }
+        }
         if act && outcome.offline.is_none() && only.is_none() {
             self.state.last_sync_ms = now_ms();
         }
         self.save_state()?;
         outcome.last_sync_ms = self.state.last_sync_ms;
+        if shown {
+            live.phase = Phase::Done;
+            live.done = live.total;
+            live.outcome = outcome.clone();
+            self.tell(&live);
+        }
         Ok(outcome)
     }
 
