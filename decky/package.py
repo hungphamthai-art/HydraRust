@@ -28,6 +28,11 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--version")
     args = parser.parse_args()
+    # a package once went out with last week's pages in it
+    page = HERE / "dist/index.js"
+    newest = max(path.stat().st_mtime for path in (HERE / "src").iterdir())
+    if not page.is_file() or page.stat().st_mtime < newest:
+        parser.error("dist is older than src: run `npm run build` first")
     if args.version and not re.fullmatch(r"\d+\.\d+\.\d+", args.version):
         sys.exit(f"not a version: {args.version}")
     files = {
