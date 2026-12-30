@@ -50,6 +50,8 @@ use hub_sync::trace;
 use hub_sync::trophies;
 use serde_json::json;
 
+const LEARN_AFTER: Duration = Duration::from_secs(90);
+const LEARN_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// Entries of the history the page gets.
 const SHOWN: usize = 300;
@@ -152,8 +154,33 @@ impl App {
         played
     }
 
+    /// Every game's list of achievements, and what of it was reached, without
+    /// being asked.
+    fn learn(&self) {
+        let folder = self.session.folder.clone();
+        let home = self.session.home.clone();
+        std::thread::spawn(move || {
+            // the saves come first
+            std::thread::sleep(LEARN_AFTER);
+            loop {
+                let machine = match &home {
+                    Some(home) => Some(Machine::linux(home)),
+                    None => Machine::current(),
+                };
+                // without a network what is known does
+                let _ = trophies::learn_all(&folder, machine.as_ref());
+                for news in trophies::scan(&folder, machine.as_ref()).unwrap_or_default() {
+                    println!("{}", json!({ "reached": news }));
+                    let _ = std::io::stdout().flush();
+                }
+                std::thread::sleep(LEARN_EVERY);
+            }
+        });
+    }
+
     fn watch(&mut self) -> Result<()> {
         let played = self.track();
+        self.learn();
         let mut companion = Companion::default();
         let mut games = Games::default();
         let mut read: Option<Instant> = None;

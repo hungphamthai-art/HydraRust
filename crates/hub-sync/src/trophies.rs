@@ -38,6 +38,8 @@ pub const NUMBERS: &str = "numbers.json";
 const OWN_NUMBERS: &str = "own-numbers.json";
 /// How often the places are looked for again while a game runs.
 const PLACES_AGE: Duration = Duration::from_secs(60);
+/// As long as there is none: the first achievement makes the file.
+const NO_PLACES_AGE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -372,11 +374,20 @@ pub struct Watched {
     seen: HashMap<PathBuf, i64>,
     guessed: bool,
     cache: LocationsCache,
+    /// The game's own saves, which may say it too, and the names to look for.
+    saves: Option<(Vec<PathBuf>, Vec<String>)>,
+    /// It was written down that this game was looked at.
+    scanned: bool,
 }
 
 impl Watched {
     fn find(&mut self, place: &Place) {
-        if self.looked.is_some_and(|t| t.elapsed() < PLACES_AGE) {
+        let age = if self.files.is_empty() {
+            NO_PLACES_AGE
+        } else {
+            PLACES_AGE
+        };
+        if self.looked.is_some_and(|t| t.elapsed() < age) {
             return;
         }
         let nested = find_nested(&place.folders);
@@ -395,6 +406,56 @@ impl Watched {
             &mut self.cache,
         );
         self.looked = Some(Instant::now());
+    }
+
+    /// What the game's saves say that changed.
+    fn read_saves(&mut self, folder: &Path, place: &Place) -> BTreeMap<String, Unlock> {
+        let mut out = BTreeMap::new();
+        let first = self.saves.is_none();
+        let (files, list) = self.saves.get_or_insert_with(|| {
+            let list: Vec<String> = definitions(folder, place.steam)
+                .into_iter()
+                .map(|d| d.name)
+                .collect();
+            let games = crate::session::cached(folder).outcome.games;
+            let places: Vec<PathBuf> = games
+                .into_iter()
+                .filter(|g| {
+                    g.steam_id == Some(place.steam)
+                        || normalize(&g.title) == normalize(&place.title)
+                })
+                .flat_map(|g| g.places)
+                .collect();
+            let files = if list.is_empty() {
+                Vec::new()
+            } else {
+                crate::told::files(&places)
+            };
+            (files, list)
+        });
+        for file in files {
+            let modified = modified_ms(file);
+            if self.seen.insert(file.clone(), modified) == Some(modified) {
+                continue;
+            }
+            for name in crate::told::read(file, list) {
+                out.entry(name).or_insert(Unlock {
+                    // an older save doesn't say when
+                    at_ms: if first {
+                        0
+                    } else {
+                        u64::try_from(modified).unwrap_or(0)
+                    },
+                    found_ms: now_ms(),
+                    how: How::Detected,
+                    proof: file
+                        .file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().to_string()),
+                    undone: false,
+                });
+            }
+        }
+        out
     }
 
     /// What the files that changed say, by name.
@@ -470,7 +531,17 @@ pub fn check(folder: &Path, place: &Place, watched: &mut Watched) -> Result<Opti
         watched.guessed = !list.is_empty();
         watched.files = guess_files(place, &list);
     }
-    let found = watched.read();
+    let mut found = watched.read();
+    // the first look into the saves tells of the past
+    let past = watched.saves.is_none() && found.is_empty();
+    for (name, unlock) in watched.read_saves(folder, place) {
+        found.entry(name).or_insert(unlock);
+    }
+    // looked at every second while the game runs: most times there is nothing
+    if found.is_empty() && watched.scanned {
+        return Ok(None);
+    }
+    watched.scanned = true;
     let (_, base) = own_path(folder)?;
     let known: Cabinet = read_json(&base.join(FILE))?.unwrap_or_default();
     let id = key(&place.title, Some(place.steam));
@@ -486,8 +557,8 @@ pub fn check(folder: &Path, place: &Place, watched: &mut Watched) -> Result<Opti
         return Ok(None);
     }
     keep_local_definitions(folder, place)?;
-    if !new.is_empty() && definitions(folder, place.steam).is_empty() {
-        // so that the message can say its name
+    if (first || !new.is_empty()) && definitions(folder, place.steam).is_empty() {
+        // so that the message can say its name, and the game has its page
         let _ = fetch_definitions(folder, place.steam);
     }
     let names: Vec<String> = new.keys().cloned().collect();
@@ -519,7 +590,8 @@ pub fn check(folder: &Path, place: &Place, watched: &mut Watched) -> Result<Opti
     if trophies.is_empty() {
         return Ok(None);
     }
-    if !first {
+    let earlier = first || past;
+    if !earlier {
         for trophy in &trophies {
             note(folder, &place.title, Some(place.steam), trophy);
         }
@@ -527,7 +599,7 @@ pub fn check(folder: &Path, place: &Place, watched: &mut Watched) -> Result<Opti
     Ok(Some(News {
         game: place.title.clone(),
         steam: place.steam,
-        earlier: first,
+        earlier,
         trophies,
     }))
 }

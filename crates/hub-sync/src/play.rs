@@ -25,6 +25,7 @@ use crate::store::Store;
 use crate::trophies::{self, News, Place, Watched};
 
 pub const LOOK_EVERY: Duration = Duration::from_secs(5);
+const TROPHIES_EVERY: Duration = Duration::from_secs(1);
 /// Looks without the game before it counts as closed: games start again by
 /// themselves.
 const GONE_LOOKS: u32 = 3;
@@ -951,7 +952,12 @@ impl Tracker {
                     closed();
                 }
             }
-            std::thread::sleep(LOOK_EVERY);
+            // an achievement is news for a moment only
+            let until = Instant::now() + LOOK_EVERY;
+            while Instant::now() < until {
+                std::thread::sleep(TROPHIES_EVERY);
+                self.trophies(&games).into_iter().for_each(&reached);
+            }
         }
     }
 }

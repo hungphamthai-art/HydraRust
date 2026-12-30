@@ -1153,6 +1153,60 @@ function Medal({ trophy }: { trophy: Trophy }) {
 /** Asked for once while the plugin runs. */
 const learned = new Set<number>();
 
+/** Games that say nothing about achievements in a copy without Steam, and what
+ * players made for them. The files these write are ones Game Hub reads. */
+const MODS: Record<number, { name: string; url: string; needs: string }> = {
+  1174180: {
+    name: "Achievement Trigger for Red Dead Redemption 2",
+    url: "https://www.nexusmods.com/reddeadredemption2/mods/6054",
+    needs: "Cần ScriptHookRDR2. Bản thử nghiệm: trong game bấm F5 thì mod mới ghi thành tựu.",
+  },
+  2668510: {
+    name: "Achievement Trigger for Red Dead Redemption 1",
+    url: "https://www.nexusmods.com/reddeadredemption/mods/555",
+    needs: "Cần ScriptHookRDR. Không tính những thành tựu đạt trước khi cài mod.",
+  },
+  12200: {
+    name: "Achievements (Bully)",
+    url: "https://www.nexusmods.com/bullyscholarshipedition/mods/346",
+    needs: "Có ghi ra file mà Game Hub đọc được.",
+  },
+};
+/** Hydra reads these from the running game, on Windows. */
+const LIVE = [1174180, 271590, 3240220, 2668510, 12210, 204100];
+
+/** Why nothing shows up, and what helps. */
+function HowItCounts({ game, steam }: { game: GameTrophies; steam?: number | null }) {
+  const told = game.trophies.some((one) => one.unlock?.how === "detected");
+  const mod = steam ? MODS[steam] : undefined;
+  const live = !!steam && LIVE.includes(steam);
+  if (told || (!mod && !live)) return null;
+  return (
+    <Card>
+      <Text size={13} bold wrap>
+        Game này không tự ghi thành tựu
+      </Text>
+      <Text size={12} color={SUB} wrap>
+        {live ? "Trên PC, cứ mở Game Hub rồi chơi: app đọc thẳng từ game và đưa sang đây. " : ""}
+        {mod ? `Cộng đồng có mod ${mod.name}. ${mod.needs}` : ""}
+      </Text>
+      {mod && (
+        <>
+          <div style={{ height: "8px" }} />
+          <Button
+            open={() => {
+              Navigation.CloseSideMenus();
+              Navigation.NavigateToExternalWeb(mod.url);
+            }}
+          >
+            Xem mod trên Nexus Mods
+          </Button>
+        </>
+      )}
+    </Card>
+  );
+}
+
 export function GameTrophiesPage({ game }: { game: Whole }) {
   const [filter, setFilter] = useState<"all" | "done" | "left" | "rare">("all");
   const [asking, setAsking] = useState(false);
@@ -1259,6 +1313,7 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
         ]}
       />
       {(asking || problem) && <Empty>{asking ? "Đang lấy tên và danh sách đầy đủ" : problem}</Empty>}
+      <HowItCounts game={own} steam={steam} />
       {own.unlocked === 0 && (
         <Empty>
           Chưa thấy file nào của game ghi thành tựu đã đạt. Có bản game không ghi ra file, khi đó bạn bấm vào từng cái để tự

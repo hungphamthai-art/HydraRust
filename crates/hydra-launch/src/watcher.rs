@@ -579,6 +579,17 @@ impl Watcher {
                 },
             );
         log::info!("[ProcessWatcher] {key} opened ({matched})");
+        // started from the desktop: its achievements are read all the same
+        #[cfg(windows)]
+        {
+            let download: Option<Value> = self.db.get_in(hydra_db::keys::DOWNLOADS, key);
+            let download = download.as_ref().and_then(Value::as_object);
+            let roots = crate::overlay::detection_roots(matched, Some(game), download, None);
+            let root = crate::achievement_hook::eligible(key, Some(game), &roots, false, None);
+            if let Some(root) = root {
+                crate::achievement_hook::start(key, root);
+            }
+        }
         // The launcher window, hiding to the tray (`hideToTrayOnGameStart`),
         // the achievement files and screenshots follow in the app
         // (services/games.rs on_running).

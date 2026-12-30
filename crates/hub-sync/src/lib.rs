@@ -32,5 +32,6 @@ pub mod place;
 pub mod play;
 pub mod session;
 pub mod store;
+pub mod told;
 pub mod trace;
 pub mod trophies;
