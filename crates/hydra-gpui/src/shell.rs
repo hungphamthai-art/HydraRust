@@ -63,6 +63,8 @@ pub struct Shell {
     downloads: Option<Entity<crate::pages::downloads::DownloadsPage>>,
     saves: Option<Entity<crate::pages::saves::SavesPage>>,
     timeline: Option<Entity<crate::pages::timeline::TimelinePage>>,
+    patches: Option<Entity<crate::pages::patches::PatchesPage>>,
+    trophies: Option<Entity<crate::pages::trophies::TrophiesPage>>,
     settings: Option<Entity<crate::pages::settings::SettingsPage>>,
     notifications: Option<Entity<crate::pages::notifications::NotificationsPage>>,
     shop: Option<Entity<crate::pages::shop::ShopPage>>,
@@ -557,6 +559,8 @@ impl Shell {
             downloads: None,
             saves: None,
             timeline: None,
+            patches: None,
+            trophies: None,
             settings: None,
             notifications: None,
             shop: None,
@@ -892,6 +896,44 @@ impl Shell {
                     )
                     .detach();
                     self.timeline = Some(page.clone());
+                    page
+                }
+            };
+            page.update(cx, |p, _| p.on_enter());
+        }
+        if route == RouteName::Patches {
+            let page = match &self.patches {
+                Some(page) => page.clone(),
+                None => {
+                    let page = cx.new(crate::pages::patches::PatchesPage::new);
+                    cx.subscribe_in(
+                        &page,
+                        window,
+                        |this: &mut Shell, _, ev: &NavEvent, window, cx| {
+                            this.on_nav(ev.clone(), window, cx)
+                        },
+                    )
+                    .detach();
+                    self.patches = Some(page.clone());
+                    page
+                }
+            };
+            page.update(cx, |p, _| p.on_enter());
+        }
+        if route == RouteName::Trophies {
+            let page = match &self.trophies {
+                Some(page) => page.clone(),
+                None => {
+                    let page = cx.new(crate::pages::trophies::TrophiesPage::new);
+                    cx.subscribe_in(
+                        &page,
+                        window,
+                        |this: &mut Shell, _, ev: &NavEvent, window, cx| {
+                            this.on_nav(ev.clone(), window, cx)
+                        },
+                    )
+                    .detach();
+                    self.trophies = Some(page.clone());
                     page
                 }
             };
@@ -1385,6 +1427,12 @@ impl Render for Shell {
             }
             (RouteName::Timeline, _) if self.timeline.is_some() => {
                 self.timeline.clone().unwrap().into_any_element()
+            }
+            (RouteName::Patches, _) if self.patches.is_some() => {
+                self.patches.clone().unwrap().into_any_element()
+            }
+            (RouteName::Trophies, _) if self.trophies.is_some() => {
+                self.trophies.clone().unwrap().into_any_element()
             }
             (RouteName::Catalogue, _) if self.catalogue.is_some() => {
                 self.catalogue.clone().unwrap().into_any_element()

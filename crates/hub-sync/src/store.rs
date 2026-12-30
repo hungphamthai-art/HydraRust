@@ -28,6 +28,28 @@ pub trait Store {
     fn pull_changed(&self, from: &str, to: &Path, except: &str) -> Result<()>;
     /// As `push`, for files that change.
     fn push_changed(&self, from: &Path, to: &str) -> Result<()>;
+    /// Uploads only `names` below `from`, telling the bytes sent so far.
+    fn push_files(
+        &self,
+        from: &Path,
+        names: &[String],
+        to: &str,
+        on: &mut dyn FnMut(u64),
+    ) -> Result<()>;
+    /// As `fetch`, telling the bytes so far.
+    fn fetch_files(
+        &self,
+        from: &str,
+        names: &[String],
+        to: &Path,
+        on: &mut dyn FnMut(u64),
+    ) -> Result<()>;
+    /// Deletes a file or a folder for good. What isn't there is fine.
+    fn remove(&self, path: &str) -> Result<()>;
+    /// Bytes left; `None`: nobody knows.
+    fn free(&self) -> Result<Option<u64>>;
+    /// The same of a folder on this device.
+    fn free_here(&self, folder: &Path) -> Result<Option<u64>>;
 }
 
 /// A plain folder (a synced folder, or a test).
@@ -104,6 +126,60 @@ impl Store for Folder {
     fn push_changed(&self, from: &Path, to: &str) -> Result<()> {
         copy_changed(from, &self.0.join(to), "").map_err(|e| e.to_string())
     }
+
+    fn push_files(
+        &self,
+        from: &Path,
+        names: &[String],
+        to: &str,
+        on: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        copy_named(from, names, &self.0.join(to), on)
+    }
+
+    fn fetch_files(
+        &self,
+        from: &str,
+        names: &[String],
+        to: &Path,
+        on: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        copy_named(&self.0.join(from), names, to, on)
+    }
+
+    fn remove(&self, path: &str) -> Result<()> {
+        let path = self.0.join(path);
+        let done = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match done {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        }
+    }
+
+    fn free(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    fn free_here(&self, _folder: &Path) -> Result<Option<u64>> {
+        Ok(None)
+    }
+}
+
+fn copy_named(from: &Path, names: &[String], to: &Path, on: &mut dyn FnMut(u64)) -> Result<()> {
+    let mut done = 0;
+    for name in names {
+        let target = to.join(name);
+        if let Some(folder) = target.parent() {
+            std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        }
+        done += std::fs::copy(from.join(name), &target).map_err(|e| format!("{name}: {e}"))?;
+        on(done);
+    }
+    Ok(())
 }
 
 pub struct Rclone {
@@ -214,6 +290,69 @@ impl Rclone {
             Some(3) => format!("not-found: {last}"),
             _ => format!("rclone: {last}"),
         })
+    }
+
+    /// Copies `names`, some of them big, reading how far it is.
+    fn run_moving(
+        &self,
+        from: &str,
+        names: &[String],
+        to: &str,
+        on: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        use std::io::{BufRead, BufReader};
+        if names.is_empty() {
+            return Ok(());
+        }
+        let list = std::env::temp_dir().join(format!("gamehub-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&list, names.join("\n")).map_err(|e| e.to_string())?;
+        let mut command = self.command();
+        // eight big files at once are enough, and less memory
+        command
+            .env("RCLONE_TRANSFERS", "8")
+            .env("RCLONE_DRIVE_CHUNK_SIZE", "32M")
+            .args(["copy", "--files-from-raw"])
+            .arg(&list)
+            .args([from, to])
+            .args(["--retries", "5", "--low-level-retries", "20"])
+            .args(["--contimeout", "15s", "--timeout", "120s"])
+            .args(["--use-json-log", "--stats", "1s"])
+            .args(["--stats-log-level", "NOTICE"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|e| format!("rclone: {e}"))?;
+        let mut last = String::from("failed");
+        if let Some(errors) = child.stderr.take() {
+            for line in BufReader::new(errors)
+                .lines()
+                .map_while(std::result::Result::ok)
+            {
+                let Ok(line) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if let Some(bytes) = line.pointer("/stats/bytes").and_then(Value::as_u64) {
+                    on(bytes);
+                } else if line.get("level").and_then(Value::as_str) == Some("error")
+                    && let Some(text) = line.get("msg").and_then(Value::as_str)
+                {
+                    last = text.trim().to_string();
+                }
+            }
+        }
+        let done = child.wait();
+        let _ = std::fs::remove_file(&list);
+        match done {
+            Ok(status) if status.success() => Ok(()),
+            _ => Err(format!("rclone: {last}")),
+        }
+    }
+
+    fn about(&self, what: &str) -> Option<u64> {
+        let answer = self.run(&["about", "--json", what]).ok()?;
+        serde_json::from_slice::<Value>(&answer)
+            .ok()?
+            .get("free")?
+            .as_u64()
     }
 
     /// Forgets the sign-in on this device. What is in Drive stays.
@@ -354,6 +493,57 @@ impl Store for Rclone {
     fn push_changed(&self, from: &Path, to: &str) -> Result<()> {
         // compares contents: a file that changed is replaced
         self.push(from, to)
+    }
+
+    fn push_files(
+        &self,
+        from: &Path,
+        names: &[String],
+        to: &str,
+        on: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        let target = format!("{}/{to}", self.root);
+        self.run_moving(&from.to_string_lossy(), names, &target, on)
+    }
+
+    fn fetch_files(
+        &self,
+        from: &str,
+        names: &[String],
+        to: &Path,
+        on: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        let source = format!("{}/{from}", self.root);
+        self.run_moving(&source, names, &to.to_string_lossy(), on)
+    }
+
+    fn remove(&self, path: &str) -> Result<()> {
+        let target = format!("{}/{path}", self.root);
+        // Drive's bin would count against the user's space for a month
+        let kind = if Path::new(path).extension().is_some_and(|e| e == "json") {
+            "deletefile"
+        } else {
+            "purge"
+        };
+        match self.run(&[kind, "--drive-use-trash=false", &target]) {
+            Err(error)
+                if ["not-found", "not found", "no such file", "cannot find"]
+                    .iter()
+                    .any(|gone| error.contains(gone)) =>
+            {
+                Ok(())
+            }
+            other => other.map(|_| ()),
+        }
+    }
+
+    fn free(&self) -> Result<Option<u64>> {
+        // a plan without a limit has no number
+        Ok(self.about(&self.root))
+    }
+
+    fn free_here(&self, folder: &Path) -> Result<Option<u64>> {
+        Ok(self.about(&folder.to_string_lossy()))
     }
 }
 

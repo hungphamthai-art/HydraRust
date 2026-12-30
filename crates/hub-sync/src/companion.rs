@@ -72,7 +72,17 @@ struct Playing {
     found: bool,
     modified_ms: u64,
     looked: Instant,
+    /// When its known places were searched again, and what had been written
+    /// by then.
+    searched: Instant,
+    written: usize,
     gone: u32,
+}
+
+const SEARCH_EVERY: Duration = Duration::from_secs(25);
+
+fn has_files(status: &GameStatus) -> bool {
+    status.local_files > 0
 }
 
 /// Follows the games that run.
@@ -175,7 +185,7 @@ impl Companion {
             self.playing.push(opened);
         }
         for playing in &mut self.playing {
-            playing.follow(processes, tell);
+            playing.follow(session, processes, tell);
         }
         let mut closed = Vec::new();
         self.playing.retain_mut(|playing| {
@@ -207,6 +217,8 @@ impl Companion {
             game: None,
             modified_ms: 0,
             looked: Instant::now(),
+            searched: Instant::now(),
+            written: 0,
             gone: 0,
             event,
         };
@@ -218,16 +230,10 @@ impl Companion {
                 .game_id("steam", &steam.unwrap_or_default(), &playing.event.title)
                 .ok()
         });
-        let has_files = |s: &GameStatus| s.local_files > 0;
         if !playing.save.as_ref().is_some_and(has_files) {
             tell(&note(Step::Searching, &playing));
             // this game alone, everywhere it can have written
-            if let Some(game) = playing.game.clone()
-                && let Ok(outcome) = session.sync(Some(&game), false)
-            {
-                playing.save = of(&outcome, &playing.event).cloned();
-                playing.found = playing.save.as_ref().is_some_and(has_files);
-            }
+            playing.found = playing.search(session);
         }
         match &playing.save {
             Some(save) if has_files(save) => {
@@ -245,11 +251,11 @@ impl Companion {
                     && playing.game.is_some()
                     && let Ok(machine) = session.machine()
                 {
-                    playing.finder = Some(Finder::new(
+                    playing.finder = Some(Finder::of_shortcut(
                         machine,
                         &playing.event.title,
                         playing.event.steam,
-                        &[],
+                        playing.event.shortcut,
                     ));
                 }
             }
@@ -262,7 +268,26 @@ impl Companion {
 }
 
 impl Playing {
-    fn follow(&mut self, processes: &[Process], tell: &dyn Fn(&Note)) {
+    /// Looks in the places known for this game. True when its save is there.
+    fn search(&mut self, session: &mut Session) -> bool {
+        let Some(game) = self.game.clone() else {
+            return false;
+        };
+        let Ok(outcome) = session.sync(Some(&game), false) else {
+            return false;
+        };
+        let here = outcome
+            .games
+            .iter()
+            .filter(|g| g.game == game)
+            .max_by_key(|g| (has_files(g), g.local_modified_ms));
+        if let Some(save) = here.or_else(|| of(&outcome, &self.event)) {
+            self.save = Some(save.clone());
+        }
+        self.save.as_ref().is_some_and(has_files)
+    }
+
+    fn follow(&mut self, session: &mut Session, processes: &[Process], tell: &dyn Fn(&Note)) {
         if let Some(finder) = &mut self.finder {
             finder.note(processes, false);
         }
@@ -270,7 +295,7 @@ impl Playing {
             return;
         }
         self.looked = Instant::now();
-        if let Some(save) = &self.save {
+        if let Some(save) = self.save.as_ref().filter(|s| has_files(s)) {
             let now = newest(&save.places);
             if now > self.modified_ms && self.modified_ms > 0 {
                 let first = self.modified_ms < self.event.started_ms;
@@ -280,7 +305,22 @@ impl Playing {
                     tell(&note(Step::Written, self));
                 }
             }
-        } else if !self.found
+            return;
+        }
+        // the first save makes the folder that is known for this game
+        let written = self.finder.as_ref().map_or(0, Finder::writes);
+        if !self.found && written > self.written && self.searched.elapsed() > SEARCH_EVERY {
+            self.searched = Instant::now();
+            self.written = written;
+            if self.search(session) {
+                self.found = true;
+                self.finder = None;
+                self.modified_ms = self.save.as_ref().map_or(0, |s| s.local_modified_ms);
+                tell(&note(Step::Found, self));
+                return;
+            }
+        }
+        if !self.found
             && let Some(finder) = &mut self.finder
             && finder.has_read()
             && let Some(place) = finder.look().into_iter().find(|p| p.likely)
@@ -300,8 +340,18 @@ impl Playing {
             return;
         };
         let places = finder.look();
-        if !finder::keep(session, &game, &places).unwrap_or(false) {
-            tell(&note(Step::Missing, self));
+        let sure = places.iter().any(|p| p.sure);
+        if self.search(session) {
+            if !self.found {
+                tell(&note(Step::Found, self));
+            }
+            return;
+        }
+        match finder::keep(session, &game, &places) {
+            Ok(true) if sure && self.found => {}
+            Ok(true) if sure => tell(&note(Step::Found, self)),
+            Ok(true) => tell(&note(Step::NeedsYou, self)),
+            _ => tell(&note(Step::Missing, self)),
         }
     }
 }

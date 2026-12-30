@@ -1,5 +1,5 @@
 import { ConfirmModal, Focusable, Navigation, ToggleField, showModal } from "@decky/ui";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { FaCheck, FaExclamation, FaGoogleDrive } from "react-icons/fa";
 import {
@@ -56,6 +56,7 @@ import {
   grow,
   line,
 } from "./kit";
+import { GameViet, offers } from "./viet";
 import { FindCard, GameModal, MissingModal, UnknownModal } from "./places";
 import { Days, EntryRow, FILTERS, day, long } from "./play";
 import type { Entry } from "./play";
@@ -74,7 +75,7 @@ import {
   setAuto,
   size,
 } from "./shared";
-import { TrophyLine, markTrophy, scanTrophies } from "./trophies";
+import { TrophyLine, learnTrophies, markTrophy, scanTrophies } from "./trophies";
 import type { GameTrophies, Trophy } from "./trophies";
 import type { Updating } from "./update";
 
@@ -387,7 +388,7 @@ export function Home({ go, updates }: { go: Go; updates: Updating }) {
           open={press}
         />
         <Tile icon={<LuSave />} label="Save game" badge={waiting()} open={() => go({ name: "saves" })} />
-        <Tile icon={<LuLanguages />} label="Việt hoá" open={() => go({ name: "viet" })} />
+        <Tile icon={<LuLanguages />} label="Việt hoá" badge={offers().length} open={() => go({ name: "viet" })} />
       </Focusable>
       <List>
         <ListRow left={<LuHistory color={SUB} size={18} />} title="Timeline" open={() => go({ name: "timeline" })} />
@@ -579,6 +580,7 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
           open={() => go({ name: "game-timeline", key: game.key })}
         />
       </List>
+      <GameViet game={game} go={go} />
       {play && (
         <>
           <Head>Giờ chơi</Head>
@@ -982,15 +984,55 @@ function Medal({ trophy }: { trophy: Trophy }) {
   );
 }
 
+/** Asked for once while the plugin runs. */
+const learned = new Set<number>();
+
 export function GameTrophiesPage({ game }: { game: Whole }) {
   const [filter, setFilter] = useState<"all" | "done" | "left" | "rare">("all");
+  const [asking, setAsking] = useState(false);
+  const [problem, setProblem] = useState("");
   const own = game.trophies;
+  const steam = own?.steam ?? game.steam;
+  const whole = !!own?.complete && own.trophies.some((one) => one.percent !== undefined);
+  const learn = async () => {
+    if (!steam) return;
+    learned.add(steam);
+    setAsking(true);
+    const answer = await learnTrophies(own?.title ?? game.title, steam).catch((error) => ({
+      error: String(error),
+      count: undefined,
+    }));
+    await loadTrophies();
+    setAsking(false);
+    setProblem(
+      answer.error
+        ? `Chưa lấy được danh sách từ Steam: ${answer.error}`
+        : answer.count
+          ? ""
+          : "Steam không có danh sách thành tựu cho game này.",
+    );
+  };
+  useEffect(() => {
+    if (steam && !whole && !learned.has(steam)) learn();
+  }, [steam]);
   if (!own) {
     return (
       <>
-        <Empty>
-          Chưa đọc được thành tựu của {game.title}. App đọc file mà game ngoài Steam tự ghi, kể cả cái bạn đạt từ trước.
-        </Empty>
+        {asking ? (
+          <Empty>Đang lấy danh sách thành tựu của {game.title}</Empty>
+        ) : (
+          <Empty>
+            {problem ||
+              (steam
+                ? `Chưa có danh sách thành tựu của ${game.title}.`
+                : `Không biết ${game.title} là game nào trên Steam nên chưa lấy được danh sách.`)}
+          </Empty>
+        )}
+        {!!steam && (
+          <Button main disabled={asking} open={learn}>
+            Lấy danh sách thành tựu
+          </Button>
+        )}
         <ScanButton />
       </>
     );
@@ -1047,6 +1089,13 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
           ["rare", "Hiếm"],
         ]}
       />
+      {(asking || problem) && <Empty>{asking ? "Đang lấy tên và danh sách đầy đủ" : problem}</Empty>}
+      {own.unlocked === 0 && (
+        <Empty>
+          Chưa thấy file nào của game ghi thành tựu đã đạt. Có bản game không ghi ra file, khi đó bạn bấm vào từng cái để tự
+          đánh dấu.
+        </Empty>
+      )}
       {!list.length && <Empty>Không có thành tựu nào loại này.</Empty>}
       {list.length > 0 && (
         <Focusable style={{ background: "#171a21", border: `1px solid ${LINE}`, borderRadius: "14px", padding: "4px" }}>
@@ -1136,15 +1185,6 @@ export function Clean() {
         Xem có thể dọn gì
       </Button>
     </>
-  );
-}
-
-export function Viet() {
-  return (
-    <Empty>
-      Phần này chưa dùng được, đang làm cho bản sau. Khi xong: trên PC bạn bấm lưu Việt hoá lên Drive, ở đây hiện nút Cài
-      cho đúng game đó, cài xong thì bản trên Drive được xóa.
-    </Empty>
   );
 }
 

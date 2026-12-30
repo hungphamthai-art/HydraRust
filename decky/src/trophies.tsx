@@ -29,6 +29,9 @@ export interface GameTrophies {
 }
 
 export const scanTrophies = callable<[], { news?: { trophies: unknown[] }[]; error?: string }>("scan_trophies");
+export const learnTrophies = callable<[title: string, steam: number], { count?: number; error?: string }>(
+  "learn_trophies",
+);
 export const markTrophy = callable<
   [title: string, steam: number, name: string, done: boolean],
   { error?: string }

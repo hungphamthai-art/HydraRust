@@ -14,8 +14,11 @@ use hub_sync::companion::{Companion, Note, Step, sync_games};
 use hub_sync::engine::{Live, Outcome, Phase, Status};
 use hub_sync::finder::{self, Finding, Step as FindStep};
 use hub_sync::model::{read_json, write_json};
+use hub_sync::patches;
 use hub_sync::play::{self, Games};
 use hub_sync::session::{Session, cached, default_folder};
+use hub_sync::store::Store;
+use hub_sync::trophies;
 use hydra_db::{Db, keys};
 use serde_json::{Value, json};
 
@@ -242,6 +245,41 @@ pub fn sync_history() {
 
 pub fn folder() -> Option<PathBuf> {
     SHARED.get().map(|s| s.folder.clone())
+}
+
+/// The games of this computer with a folder a translation can be in.
+pub fn patch_targets() -> Vec<patches::Target> {
+    let Some(shared) = SHARED.get() else {
+        return Vec::new();
+    };
+    // the library may have changed since the last sync
+    let known = Session::new(shared.folder.clone())
+        .and_then(|session| session.set_library(&library(&shared.db)));
+    if let Err(error) = known {
+        log::warn!("[Save sync] library: {error}");
+    }
+    patches::targets(&shared.folder, &Machine::current().unwrap_or_default())
+}
+
+/// Works with Drive beside a running sync: a translation takes long.
+pub fn with_drive<T>(
+    work: impl FnOnce(&std::path::Path, &dyn Store) -> Result<T, String>,
+) -> Result<T, String> {
+    let folder = folder().ok_or("no folder")?;
+    let store = Session::new(folder.clone())?.open_store()?;
+    work(&folder, store.as_ref())
+}
+
+/// Reads every game's achievement files now; how many are new. Blocking.
+pub fn scan_trophies() -> Result<usize, String> {
+    let folder = folder().ok_or("no folder")?;
+    let machine = Machine::current();
+    let news = trophies::scan(&folder, machine.as_ref())?;
+    if let Err(error) = trophies::learn_all(&folder, machine.as_ref()) {
+        log::warn!("[Achievements] lists: {error}");
+    }
+    sync_history();
+    Ok(news.iter().map(|n| n.trophies.len()).sum())
 }
 
 /// Follows the games that run and syncs what has to be, one game at a time:

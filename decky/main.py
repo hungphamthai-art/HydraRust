@@ -6,6 +6,7 @@ uses too. This file only starts it, as the user, never as root.
 
 import asyncio
 import base64
+import contextlib
 import glob
 import hashlib
 import json
@@ -44,6 +45,9 @@ class Plugin:
         self.watch_task = None
         self.sign_in = None
         self.finder = None
+        # the translation being installed
+        self.patching = None
+        self.patcher = None
         # the last word about the game that runs
         self.playing = None
         self.bin = self._programs()
@@ -53,6 +57,7 @@ class Plugin:
         await self._stop_watch()
         await self.cancel_connect()
         await self._stop(self.finder)
+        await self._stop(self.patcher)
 
     # ---- the programs
 
@@ -206,8 +211,71 @@ class Plugin:
         return await self._run("timeline", seconds=60)
 
     async def steam_times(self, times: list):
-        """What Steam counted for the games added to it by hand."""
-        return await self._run("timeline", "steam", json.dumps(times), seconds=60)
+        """What was counted for the games added to Steam by hand: by Steam's
+        page, its own file, or the PlayTime plugin; the most of them."""
+        written = await asyncio.to_thread(self._counted_elsewhere)
+        names = {plain(time_["title"]) for time_ in times}
+        shown = {int(time_["shortcut"]) for time_ in times}
+        # added again, a game has a new number: its older hours are its own too
+        older = {}
+        for number, (minutes, title) in written.items():
+            if number not in shown and title and plain(title) in names:
+                older[plain(title)] = older.get(plain(title), 0) + minutes
+        told = []
+        for time_ in times:
+            minutes, _ = written.get(int(time_["shortcut"]), (0, ""))
+            minutes = max(float(time_.get("minutes") or 0), minutes)
+            minutes += older.pop(plain(time_["title"]), 0)
+            if minutes >= 1:
+                told.append({**time_, "minutes": minutes})
+        if not told:
+            return {"changed": False}
+        return await self._run("timeline", "steam", json.dumps(told), seconds=60)
+
+    @staticmethod
+    def _counted_elsewhere():
+        """{shortcut: (minutes, title)}, read only."""
+        found = {}
+
+        def add(number, minutes, title=""):
+            before = found.get(number, (0, ""))
+            found[number] = (max(before[0], minutes), title or before[1])
+
+        steam = os.path.join(decky.DECKY_USER_HOME, ".local/share/Steam/userdata")
+        for path in glob.glob(os.path.join(steam, "*", "config", "localconfig.vdf")):
+            try:
+                with open(path, encoding="utf-8", errors="replace") as file:
+                    text = file.read()
+            except OSError:
+                continue
+            for match in re.finditer(r'"(-?\d+)"\s*\{([^{}]*)\}', text):
+                minutes = re.search(r'"Playtime"\s+"(\d+)"', match[2], re.IGNORECASE)
+                number = int(match[1])
+                if number >= 2**32:
+                    # the long form of a shortcut's number
+                    number >>= 32
+                number &= 0xFFFFFFFF
+                if minutes and number >= 2**31:
+                    add(number, int(minutes[1]))
+        data = os.path.join(os.path.dirname(decky.DECKY_PLUGIN_RUNTIME_DIR.rstrip("/")), "*")
+        for path in glob.glob(os.path.join(data, "storage.db")):
+            try:
+                import sqlite3
+
+                with contextlib.closing(
+                    sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+                ) as base:
+                    rows = base.execute(
+                        "SELECT o.game_id, o.duration, d.name FROM overall_time o "
+                        "LEFT JOIN game_dict d ON d.game_id = o.game_id"
+                    ).fetchall()
+            except Exception as error:  # another plugin's file: whatever it is
+                decky.logger.info("no hours from %s: %s", path, error)
+                continue
+            for number, seconds, title in rows:
+                if str(number).isdigit() and int(number) >= 2**31:
+                    add(int(number), (seconds or 0) / 60, title or "")
+        return found
 
     async def cover(self, number: int, kind: str):
         """The user's own picture of a game added by hand, from Steam's
@@ -281,6 +349,59 @@ class Plugin:
         near = [item for item in items if len(key) >= 6 and plain(item["name"]).startswith(key)]
         return int((same or near or [{"id": 0}])[0]["id"])
 
+    # ---- translations
+
+    async def patches(self):
+        """{"installed", "offered", "moving"}: here, in Drive, on its way."""
+        if self.patching:
+            return {"moving": self.patching}
+        return {**await self._run("patches", seconds=300), "moving": None}
+
+    async def install_patch(self, id_: str, title: str, folder: str, keep: bool):
+        """Only starts it: several GB take long. "patch" tells how it goes."""
+        if self.patching:
+            return {"error": "busy: another one is being installed"}
+        self.patching = {"title": title, "step": "fetching", "done": 0, "total": 0}
+        self.patch_task = asyncio.create_task(self._install_patch(id_, title, folder, keep))
+        return {}
+
+    async def _install_patch(self, id_, title, folder, keep):
+        answer = {}
+        try:
+            self.patcher = await self._start(
+                "patches", "install", id_, folder, "keep" if keep else "replace"
+            )
+            async for line in self.patcher.stdout:
+                try:
+                    told = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if told.get("moving"):
+                    self.patching = {"title": title, **told["moving"]}
+                    await decky.emit("patch", self.patching)
+                else:
+                    answer = told
+            if await self.patcher.wait() != 0 and not answer.get("error"):
+                answer = {"error": "it was stopped"}
+        finally:
+            self.patching = None
+            self.patcher = None
+        await decky.emit("patch", {"title": title, "step": "done", **answer})
+
+    async def stop_patch(self):
+        """What came down so far stays: the next try goes on from there."""
+        if self.patching and self.patching["step"] == "fetching":
+            await self._stop(self.patcher)
+
+    async def switch_patch(self, folder: str, on: bool):
+        return await self._run("patches", "switch", folder, "on" if on else "off")
+
+    async def remove_patch(self, folder: str):
+        return await self._run("patches", "uninstall", folder)
+
+    async def delete_patch(self, id_: str):
+        return await self._run("patches", "delete", id_)
+
     # ---- messages
 
     def _notices_file(self):
@@ -306,6 +427,10 @@ class Plugin:
 
     async def scan_trophies(self):
         return await self._run("trophies", "scan")
+
+    async def learn_trophies(self, title: str, steam: int):
+        """The whole list of a game's achievements, from Steam's public page."""
+        return await self._run("trophies", "learn", title, str(int(steam)), seconds=120)
 
     async def mark_trophy(self, title: str, steam: int, name: str, done: bool):
         number = str(steam) if steam else "-"

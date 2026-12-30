@@ -18,7 +18,6 @@ import {
   TITLES,
   TimelinePage,
   Trophies,
-  Viet,
   find,
 } from "./pages";
 import type { Page } from "./pages";
@@ -27,6 +26,7 @@ import { CSS, describePlaying } from "./shared";
 import type { Finding, Playing, Synced } from "./shared";
 import { startSteamTime } from "./steamtime";
 import { useUpdate } from "./update";
+import { Viet, startViet } from "./viet";
 
 const HOME: Page = { name: "home" };
 /** Where the user was: closing the menu to look at something doesn't lose it. */
@@ -114,7 +114,7 @@ function Content() {
 export default definePlugin(() => {
   // the panel is closed most of the time: these are said from here
   let told = "";
-  let foundTold = "";
+  const foundTold = new Set<string>();
   const only = (titles: string[]) => (titles.length === 1 ? titles[0] : undefined);
   const synced = addEventListener<[Synced]>(
     "synced",
@@ -124,11 +124,11 @@ export default definePlugin(() => {
       const now = conflicts.join(", ");
       if (now && now !== told) notify("warn", "Save xung đột, cần bạn chọn", now);
       told = now;
-      const places = found.join(", ");
-      if (places && places !== foundTold) {
-        notify("warn", "Thấy chỗ có vẻ là save", `${places}. Mở Game Hub để xác nhận.`);
+      const fresh = found.filter((title) => !foundTold.has(title));
+      if (fresh.length) {
+        notify("warn", "Thấy chỗ có vẻ là save", `${fresh.join(", ")}. Mở Game Hub, mục Save game, để xác nhận.`);
       }
-      foundTold = places;
+      fresh.forEach((title) => foundTold.add(title));
     },
   );
   const finding = addEventListener<[Finding]>("finding", ({ step, title }) => {
@@ -149,6 +149,7 @@ export default definePlugin(() => {
     },
   );
   const stopData = startData();
+  const stopViet = startViet();
   const stopSteamTime = startSteamTime();
   const unpatch = patchGamePage();
   return {
@@ -163,6 +164,7 @@ export default definePlugin(() => {
       removeEventListener("game", playing);
       removeEventListener("reached", reached);
       stopData();
+      stopViet();
       stopSteamTime();
       unpatch();
     },

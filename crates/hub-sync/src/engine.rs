@@ -768,7 +768,11 @@ impl<'a> Engine<'a> {
                 .iter()
                 .map(|v| VersionInfo {
                     id: v.id.clone(),
-                    device: v.device_name.clone(),
+                    device: if v.device_id == self.state.device_id {
+                        crate::play::shown_name(&self.state.device_name, "linux")
+                    } else {
+                        crate::play::shown_name(&v.device_name, "linux")
+                    },
                     created_ms: v.created_ms,
                     files: v.files.len(),
                     size: v.files.iter().map(|f| f.size).sum(),
@@ -1167,6 +1171,23 @@ impl<'a> Engine<'a> {
             })
             .filter(|m| !self.state.folders.contains_key(&m.game))
             .collect();
+        // a game without an install folder has its question too
+        for (game, places) in &self.state.suggested {
+            if self.state.folders.contains_key(game)
+                || outcome.without_saves.iter().any(|m| m.game == *game)
+            {
+                continue;
+            }
+            if let Some(known) = self.manifest.games.iter().find(|g| game_uuid(g) == *game) {
+                outcome.without_saves.push(Missing {
+                    game: game.clone(),
+                    title: known.name.clone(),
+                    steam_id: known.steam,
+                    in_registry: false,
+                    suggested: places.clone(),
+                });
+            }
+        }
         let local = self.local(report.detections, only);
         let histories = self.histories();
         let empty = History::default();

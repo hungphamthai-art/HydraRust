@@ -1350,6 +1350,24 @@ impl Sidebar {
                 0.0,
                 cx,
             ))
+            .child(entry(
+                "trophies",
+                glyph_el("trophy", RouteName::Trophies),
+                tr("hub_trophies.title"),
+                "/trophies",
+                RouteName::Trophies,
+                0.0,
+                cx,
+            ))
+            .child(entry(
+                "patches",
+                glyph_el("languages", RouteName::Patches),
+                tr("hub_patches.title"),
+                "/patches",
+                RouteName::Patches,
+                0.0,
+                cx,
+            ))
             .when(self.leaderboards, |d| {
                 d.child(
                     entry(

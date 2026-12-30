@@ -34,9 +34,11 @@ const getSettings = callable<[], { steam?: boolean }>("play_settings");
 
 // outlives this plugin: after an update Steam still shows our number, and it
 // must not be taken for Steam's own
-const memory: { real: Record<number, number>; shown: Record<number, number> } = ((
-  window as any
-).__gamehubSteamTime ??= { real: {}, shown: {} });
+type Numbers = Record<string, number>;
+const memory: { real: Numbers; shown: Numbers } = ((window as any).__gamehubSteamTime ??= {
+  real: {},
+  shown: {},
+});
 
 export const plain = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 const minutes = (app: Overview) => Number(app.minutes_playtime_forever) || 0;
@@ -68,34 +70,155 @@ export function shortcuts(): Overview[] {
   return [...found.values()];
 }
 
+/** Steam keeps the hours in two places: the list of games, and what a game's
+ * page shows. Each may have a number the other lacks. */
+interface Box {
+  key: string;
+  get(): number;
+  set(minutes: number): void;
+}
+/** What a game's page was given, by number. */
+const pages = new Map<number, any>();
+
+function boxes(app: Overview): Box[] {
+  const out: Box[] = [
+    {
+      key: `${app.appid}`,
+      get: () => minutes(app),
+      set: (value) => {
+        app.minutes_playtime_forever = value.toFixed(1);
+      },
+    },
+  ];
+  const { appDetailsStore } = window as any;
+  const stored = [
+    () => pages.get(app.appid),
+    () => appDetailsStore?.GetAppDetails?.(app.appid),
+    () => appDetailsStore?.m_mapAppData?.get?.(app.appid)?.details,
+  ];
+  const known = new Set<any>();
+  for (const find of stored) {
+    try {
+      const details = find();
+      if (!details || typeof details !== "object" || known.has(details)) continue;
+      known.add(details);
+      out.push({
+        key: `${app.appid}d`,
+        get: () => Number(details.nPlaytimeForever) || 0,
+        set: (value) => {
+          details.nPlaytimeForever = Number(value.toFixed(1));
+        },
+      });
+    } catch {
+      // not in this Steam
+    }
+  }
+  return out;
+}
+
 let sendAgain: () => Promise<void> = async () => undefined;
+let showNow: () => void = () => undefined;
+const asked = new Set<number>();
 /** A game's page is open: its own hours are known for sure now. */
 export async function steamTimeOf(appid: number): Promise<void> {
-  if (seen.has(appid)) return;
   seen.add(appid);
+  if (asked.has(appid)) return;
+  asked.add(appid);
   await sendAgain();
+}
+
+/** Called while Steam draws a game's page, with what it draws. */
+export function pageOf(overview: any, details: any): void {
+  if (overview?.app_type !== SHORTCUT || !details) return;
+  pages.set(overview.appid, details);
+  showNow();
+}
+
+const WORDS = /^(play ?time|thời gian chơi|giờ chơi|đã chơi)$/i;
+/** The hours a game's page really shows, whoever wrote them there: the last
+ * word when Steam's own lists don't have them. */
+export function readPage(root: Document, appid: number): void {
+  try {
+    for (const one of Array.from(root.querySelectorAll("div, span"))) {
+      if (one.childElementCount || !WORDS.test((one.textContent ?? "").trim())) continue;
+      const text = (one.parentElement?.textContent ?? "").replace(one.textContent ?? "", " ");
+      const found = text.match(/([\d.,]+)\s*(hours?|hrs?|h\b|giờ|minutes?|mins?|phút)/i);
+      if (!found) continue;
+      const number = Number(found[1].replace(",", "."));
+      const total = /^(h|giờ)/i.test(found[2]) ? number * 60 : number;
+      const app = shortcuts().find((other) => other.appid === appid);
+      if (!app || !total) return;
+      const ours = Math.max(0, ...boxes(app).map((box) => memory.shown[box.key] ?? 0));
+      // it is written in tenths of an hour
+      if (total > Math.max(real(app), ours) + 6) {
+        memory.real[`${appid}p`] = total;
+        sendAgain();
+      }
+      return;
+    }
+  } catch (error) {
+    console.warn("[Game Hub] page time", error);
+  }
 }
 
 /** Steam's own number, also while ours is shown. */
 function real(app: Overview): number {
-  const now = minutes(app);
-  const shown = memory.shown[app.appid];
-  if (shown === undefined || Math.abs(now - shown) > 0.11) memory.real[app.appid] = now;
-  return memory.real[app.appid] ?? now;
+  let most = memory.real[`${app.appid}p`] ?? 0;
+  for (const box of boxes(app)) {
+    const now = box.get();
+    const shown = memory.shown[box.key];
+    if (shown === undefined || Math.abs(now - shown) > 0.11) memory.real[box.key] = now;
+    most = Math.max(most, memory.real[box.key] ?? 0);
+  }
+  return most;
 }
 
 function show(app: Overview, wanted: number) {
-  const value = wanted.toFixed(1);
-  if (Math.abs(minutes(app) - Number(value)) < 0.11) return;
-  app.minutes_playtime_forever = value;
-  memory.shown[app.appid] = Number(value);
+  const value = Number(wanted.toFixed(1));
+  for (const box of boxes(app)) {
+    if (Math.abs(box.get() - value) >= 0.11) box.set(value);
+    memory.shown[box.key] = value;
+  }
 }
 
 function restore() {
   for (const app of shortcuts()) {
-    const own = real(app);
-    if (memory.shown[app.appid] !== undefined) app.minutes_playtime_forever = own.toFixed(1);
-    delete memory.shown[app.appid];
+    real(app);
+    for (const box of boxes(app)) {
+      if (memory.shown[box.key] !== undefined) box.set(memory.real[box.key] ?? 0);
+      delete memory.shown[box.key];
+    }
+  }
+}
+
+/** Steam gives the numbers of a game's page when asked, one by one. */
+async function askDetails(): Promise<void> {
+  const register = (window as any).SteamClient?.Apps?.RegisterForAppDetails;
+  if (!register) return;
+  for (const app of shortcuts()) {
+    if (pages.has(app.appid)) continue;
+    await new Promise<void>((done) => {
+      let handle: any;
+      const end = () => {
+        clearTimeout(late);
+        // the first answer may come before the handle
+        setTimeout(() => handle?.unregister?.(), 0);
+        done();
+      };
+      const late = setTimeout(end, 1500);
+      try {
+        handle = (window as any).SteamClient.Apps.RegisterForAppDetails(app.appid, (details: any) => {
+          const own = Number(details?.nPlaytimeForever) || 0;
+          const shown = memory.shown[`${app.appid}d`];
+          if (own && (shown === undefined || Math.abs(own - shown) > 0.11)) {
+            memory.real[`${app.appid}p`] = Math.max(memory.real[`${app.appid}p`] ?? 0, own);
+          }
+          end();
+        });
+      } catch {
+        end();
+      }
+    });
   }
 }
 
@@ -134,7 +257,7 @@ export function startSteamTime(): () => void {
           minutes: real(app),
           lastMs: (app.rt_last_time_played || 0) * 1000,
         }))
-        .filter((one) => one.minutes >= 1);
+        .filter((one) => one.shortcut);
       if (times.length) await sendTimes(times);
     } catch (error) {
       console.warn("[Game Hub] Steam time", error);
@@ -142,10 +265,12 @@ export function startSteamTime(): () => void {
     await load();
   };
   sendAgain = send;
+  showNow = apply;
   // Steam fills its list a while after it starts
   const first = setTimeout(async () => {
     // the program's own numbers first, then what Steam has on them
     await load();
+    await askDetails();
     await send();
   }, 8000);
   const again = setInterval(apply, 20000);
@@ -158,6 +283,8 @@ export function startSteamTime(): () => void {
     removeEventListener("played", played);
     removeEventListener("synced", synced);
     removeEventListener("play-settings", settings);
+    showNow = () => undefined;
+    sendAgain = async () => undefined;
     restore();
   };
 }

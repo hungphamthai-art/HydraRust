@@ -16,6 +16,11 @@
 //! gamehub-sync timeline settings [on|off on|off]   count play time; note syncs
 //! gamehub-sync trophies [scan]                achievements; look for them now
 //! gamehub-sync trophies mark <title> <steam|-> <name> on|off   by hand
+//! gamehub-sync patches                        translations here and in Drive
+//! gamehub-sync patches before|found <dir>     what an installer changes
+//! gamehub-sync patches send <title> <steam|-> <dir>    the newest group
+//! gamehub-sync patches install <id> <dir> keep|replace
+//! gamehub-sync patches switch <dir> on|off; delete <id>; uninstall <dir>
 //! gamehub-sync track                          only count play time
 //! ```
 //!
@@ -36,6 +41,7 @@ use hub_sync::companion::{Companion, Note, sync_games};
 use hub_sync::engine::{Outcome, Phase, Status, live};
 use hub_sync::finder;
 use hub_sync::model::Result;
+use hub_sync::patches::{self, Moving};
 use hub_sync::play::{self, Games, Tracker};
 use hub_sync::session::{Session, cached, computer_name, default_folder};
 use hub_sync::trophies;
@@ -263,6 +269,62 @@ fn show(outcome: &Outcome) {
     }
 }
 
+/// A line a second at most: how a transfer goes on.
+fn tell_moving() -> impl FnMut(Moving) {
+    let mut last: Option<(&str, Instant)> = None;
+    move |moving| {
+        let same = last.is_some_and(|(step, time)| {
+            step == moving.step && time.elapsed() < Duration::from_millis(900)
+        });
+        if !same {
+            last = Some((moving.step, Instant::now()));
+            println!("{}", json!({ "moving": moving }));
+            let _ = std::io::stdout().flush();
+        }
+    }
+}
+
+/// What is in Drive with where it would go, and what is installed.
+fn patches_page(app: &mut App) -> Result<()> {
+    let folder = app.session.folder.clone();
+    let installed: Vec<_> = patches::installed(&folder)
+        .into_iter()
+        .map(|one| {
+            json!({ "title": one.title, "dir": one.dir, "on": one.on, "kept": one.kept,
+                    "busy": one.busy, "size": one.size, "files": one.files.len(),
+                    "installedMs": one.installed_ms })
+        })
+        .collect();
+    let offered = if app.session.is_connected() {
+        patches::offered(&folder, app.session.open_store()?.as_ref())
+    } else {
+        Ok(Vec::new())
+    };
+    let (offered, error) = match offered {
+        Ok(list) => (list, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let targets = if offered.is_empty() {
+        Vec::new()
+    } else {
+        let machine = app.session.machine()?;
+        patches::targets(&folder, &machine)
+    };
+    let offered: Vec<_> = offered
+        .iter()
+        .map(|p| {
+            json!({ "id": p.id, "title": p.title, "steam": p.steam, "device": p.device,
+                    "createdMs": p.created_ms, "size": p.size, "files": p.files.len(),
+                    "matches": patches::matches(p, &targets) })
+        })
+        .collect();
+    println!(
+        "{}",
+        json!({ "installed": installed, "offered": offered, "error": error })
+    );
+    Ok(())
+}
+
 fn run(app: &mut App) -> Result<()> {
     let words = app.options.words.clone();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -358,6 +420,63 @@ fn run(app: &mut App) -> Result<()> {
                 std::thread::park();
             }
         }
+        ["patches"] => patches_page(app),
+        ["patches", "before", dir] => {
+            let files = patches::remember(&app.session.folder, Path::new(dir))?;
+            println!("{}", json!({ "files": files }));
+            Ok(())
+        }
+        ["patches", "found", dir] => {
+            let found = patches::found(&app.session.folder, Path::new(dir))?;
+            println!("{}", json!(found));
+            Ok(())
+        }
+        ["patches", "send", title, steam, dir] => {
+            let target = patches::Target {
+                title: title.to_string(),
+                steam: steam.parse().ok(),
+                dir: dir.into(),
+            };
+            let folder = app.session.folder.clone();
+            let found = patches::found(&folder, &target.dir)?;
+            let group = found.groups.first().ok_or("nothing changed")?;
+            let paths: Vec<String> = group.files.iter().map(|f| f.0.clone()).collect();
+            let device = app.options.name.clone().unwrap_or_else(computer_name);
+            let store = app.session.open_store()?;
+            let done = patches::send(
+                &folder,
+                store.as_ref(),
+                &target,
+                &paths,
+                &group.removed,
+                &device,
+                &mut tell_moving(),
+            )?;
+            println!("{}", json!({ "id": done.id, "size": done.size }));
+            Ok(())
+        }
+        ["patches", "install", id, dir, keep] => {
+            let store = app.session.open_store()?;
+            let folder = app.session.folder.clone();
+            let list = patches::offered(&folder, store.as_ref())?;
+            let package = list
+                .iter()
+                .find(|p| p.id == *id)
+                .ok_or("this package is no longer in Drive")?;
+            let (one, left) = patches::install(
+                &folder,
+                store.as_ref(),
+                package,
+                Path::new(dir),
+                *keep == "keep",
+                &mut tell_moving(),
+            )?;
+            println!("{}", json!({ "installed": one.title, "left": left }));
+            Ok(())
+        }
+        ["patches", "switch", dir, on] => patches::switch(Path::new(dir), *on == "on").map(|_| ()),
+        ["patches", "delete", id] => patches::delete(app.session.open_store()?.as_ref(), id),
+        ["patches", "uninstall", dir] => patches::uninstall(&app.session.folder, Path::new(dir)),
         ["timeline"] => {
             let entries = play::history(&app.session.folder);
             let shown: Vec<_> = entries
@@ -383,7 +502,15 @@ fn run(app: &mut App) -> Result<()> {
                 None => Machine::current(),
             };
             let news = trophies::scan(&app.session.folder, machine.as_ref())?;
-            println!("{}", json!({ "news": news }));
+            let learned = trophies::learn_all(&app.session.folder, machine.as_ref());
+            println!("{}", json!({ "news": news, "lists": learned.err() }));
+            Ok(())
+        }
+        // the whole list of one game
+        ["trophies", "learn", title, steam] => {
+            let steam = steam.parse().map_err(|_| "not a Steam number")?;
+            let count = trophies::learn(&app.session.folder, title, steam)?;
+            println!("{}", json!({ "count": count }));
             Ok(())
         }
         ["trophies", "mark", title, steam, name, done] => trophies::mark(

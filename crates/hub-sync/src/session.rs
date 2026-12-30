@@ -110,7 +110,7 @@ impl Session {
         self.store.is_some() || self.drive().is_connected()
     }
 
-    fn open_store(&self) -> Result<Box<dyn Store>> {
+    pub fn open_store(&self) -> Result<Box<dyn Store>> {
         if let Some(folder) = &self.store {
             return Ok(Box::new(Folder(folder.clone())));
         }
@@ -311,6 +311,10 @@ impl Session {
             } else {
                 trophies::scan(&self.folder, machine.as_ref())
             };
+            if !self.quick && only.is_none() && self.store.is_none() {
+                // no network: the next look tries again
+                let _ = trophies::learn_all(&self.folder, machine.as_ref());
+            }
             let noted = scanned
                 .and_then(|_| play::note_sync(&self.folder, &outcome))
                 .and_then(|()| {

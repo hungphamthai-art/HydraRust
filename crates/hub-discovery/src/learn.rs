@@ -70,6 +70,13 @@ pub const NOISE: &[&str] = &[
     "logs",
 ];
 
+/// A folder nothing is looked for in; `name` in lowercase.
+pub fn is_noise(root: &Root, depth: usize, name: &str) -> bool {
+    NOISE.contains(&name)
+        // the drive of a prefix: Wine's own part
+        || root.portable == "<winDrive>" && depth == 1 && name == "windows"
+}
+
 /// A folder to watch and what it is called on every device.
 #[derive(Clone, Debug)]
 pub struct Root {
@@ -124,6 +131,8 @@ pub fn roots(environments: &[(&Environment, bool)], install: Option<&Path>) -> V
                 if *own {
                     add("winDrive", "Program Files (x86)");
                     add("winDrive", "Program Files");
+                    // and wherever else the game likes: nobody else is here
+                    add("winDrive", "");
                 }
             }
             Os::Linux => {
@@ -171,7 +180,11 @@ impl Snapshot {
                 .filter_entry(|e| {
                     e.depth() == 0
                         || !e.file_type().is_dir()
-                        || !NOISE.contains(&e.file_name().to_string_lossy().to_lowercase().as_str())
+                        || !is_noise(
+                            root,
+                            e.depth(),
+                            &e.file_name().to_string_lossy().to_lowercase(),
+                        )
                 });
             for entry in walk.flatten().filter(|e| e.file_type().is_file()) {
                 if out.files.len() >= MAX_WATCHED {
@@ -352,8 +365,8 @@ pub fn location(root: &Root, file: &Path) -> Option<PathBuf> {
             return Some(path);
         }
     }
-    if below.as_os_str().is_empty() && !root.own {
-        // a loose file in Documents or AppData: the file itself
+    if below.as_os_str().is_empty() {
+        // a loose file in Documents, or beside the game: the file itself
         return Some(file.to_path_buf());
     }
     Some(path)

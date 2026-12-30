@@ -187,6 +187,25 @@ pub fn places(folder: &Path, machine: Option<&Machine>) -> Vec<Place> {
             });
         }
     }
+    // added to Steam again, a game gets a new prefix: what was reached before
+    // is in the old one
+    for game in crate::session::cached(folder).outcome.games {
+        let Some(steam) = game.steam_id.or_else(|| number(&game.title)) else {
+            continue;
+        };
+        let Some(known) = out.iter().find(|p| p.steam == steam).cloned() else {
+            continue;
+        };
+        for copy in &game.copies {
+            let folders = Folders::wine(&copy.prefix, "");
+            if copy.prefix.join("drive_c").is_dir() {
+                out.push(Place {
+                    folders,
+                    ..known.clone()
+                });
+            }
+        }
+    }
     out
 }
 
@@ -306,6 +325,10 @@ pub fn check(folder: &Path, place: &Place, watched: &mut Watched) -> Result<Opti
         return Ok(None);
     }
     keep_local_definitions(folder, place)?;
+    if !new.is_empty() && definitions(folder, place.steam).is_empty() {
+        // so that the message can say its name
+        let _ = fetch_definitions(folder, place.steam);
+    }
     let names: Vec<String> = new.keys().cloned().collect();
     // another device may have had them already: no news then
     let elsewhere: Vec<String> = all(folder)
@@ -521,6 +544,259 @@ fn keep_local_definitions(folder: &Path, place: &Place) -> Result<()> {
     Ok(())
 }
 
+const STEAM_API: &str = "https://api.steampowered.com";
+const STEAM_PICTURES: &str =
+    "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps";
+const DEFINITIONS_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// A game without achievements is asked about again after this.
+const NONE_AGE_MS: u64 = 3 * 24 * 60 * 60 * 1000;
+const NONE: &str = "no-achievements.json";
+
+/// A public page, through rclone: it is there on every device anyway.
+fn get(folder: &Path, address: &str) -> Result<Vec<u8>> {
+    let to = folder.join(format!("page-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut command = std::process::Command::new(crate::store::rclone_program());
+    crate::store::without_window(&mut command);
+    let done = command
+        .args(["copyurl", address])
+        .arg(&to)
+        .args(["--contimeout", "10s", "--timeout", "20s"])
+        .args(["--retries", "2", "--low-level-retries", "2"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("rclone: {e}"));
+    let bytes = std::fs::read(&to);
+    let _ = std::fs::remove_file(&to);
+    let done = done?;
+    if !done.status.success() {
+        let text = String::from_utf8_lossy(&done.stderr);
+        let last = text.lines().rev().find(|l| !l.trim().is_empty());
+        return Err(format!("rclone: {}", last.unwrap_or("failed")));
+    }
+    bytes.map_err(|e| e.to_string())
+}
+
+/// `IPlayerService/GetGameAchievements`: what Steam's own library shows.
+fn from_player_service(text: &[u8], steam: u64) -> Vec<Definition> {
+    let answer: Value = serde_json::from_slice(text).unwrap_or_default();
+    let list = answer.pointer("/response/achievements");
+    list.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|one| {
+            let text = |name: &str| one.get(name).and_then(Value::as_str).unwrap_or_default();
+            let name = text("internal_name");
+            let icon = text("icon");
+            (!name.is_empty()).then(|| Definition {
+                name: name.into(),
+                title: Some(text("localized_name").trim())
+                    .filter(|t| !t.is_empty())
+                    .map_or_else(|| readable(name), str::to_string),
+                description: text("localized_desc").trim().into(),
+                icon: if icon.is_empty() || icon.starts_with("http") {
+                    icon.into()
+                } else {
+                    format!("{STEAM_PICTURES}/{steam}/{icon}")
+                },
+                hidden: one.get("hidden").and_then(Value::as_bool) == Some(true),
+                points: None,
+                percent: number(one.get("player_percent_unlocked")),
+            })
+        })
+        .collect()
+}
+
+/// Steam writes some numbers as text.
+fn number(value: Option<&Value>) -> Option<f64> {
+    let value = value?;
+    value.as_f64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn plain_text(html: &str) -> String {
+    [
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&#039;", "'"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&nbsp;", " "),
+        ("&amp;", "&"),
+    ]
+    .iter()
+    .fold(html.trim().to_string(), |text, (code, sign)| {
+        text.replace(code, sign)
+    })
+}
+
+/// The game's public achievement page, which has no internal names, with the
+/// public percentages, which have nothing else. Both go from common to rare:
+/// where two have the same share nobody can say which is which, and those
+/// keep a name no file of the game has.
+fn from_pages(page: &str, percentages: &[u8]) -> Vec<Definition> {
+    let between = |text: &str, from: &str, to: &str| -> Option<String> {
+        let start = text.find(from)? + from.len();
+        let end = text[start..].find(to)? + start;
+        Some(text[start..end].to_string())
+    };
+    let rows: Vec<(String, String, String, f64)> = page
+        .split("class=\"achieveRow")
+        .skip(1)
+        .filter_map(|row| {
+            let share = between(row, "class=\"achievePercent\">", "%")?;
+            Some((
+                plain_text(&between(row, "<h3>", "</h3>")?),
+                plain_text(&between(row, "<h5>", "</h5>").unwrap_or_default()),
+                between(row, "<img src=\"", "\"").unwrap_or_default(),
+                share.trim().replace(',', ".").parse().ok()?,
+            ))
+        })
+        .collect();
+    let answer: Value = serde_json::from_slice(percentages).unwrap_or_default();
+    let mut names: Vec<(String, f64)> = answer
+        .pointer("/achievementpercentages/achievements")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|one| {
+            Some((
+                one.get("name")?.as_str()?.to_string(),
+                number(one.get("percent"))?,
+            ))
+        })
+        .collect();
+    names.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let fits = names.len() == rows.len();
+    let near = |a: f64, b: f64| (a - b).abs() < 0.11;
+    rows.iter()
+        .enumerate()
+        .map(|(i, (title, description, icon, share))| {
+            let alone = rows.iter().filter(|r| near(r.3, *share)).count() == 1;
+            let name = names
+                .get(i)
+                .filter(|n| fits && alone && near(n.1, *share))
+                .map_or_else(|| format!("page-{i}-{title}"), |n| n.0.clone());
+            Definition {
+                name,
+                title: title.clone(),
+                hidden: description.is_empty(),
+                description: description.clone(),
+                icon: icon.clone(),
+                points: None,
+                percent: Some(*share),
+            }
+        })
+        .collect()
+}
+
+/// Asks Steam's public pages for a game's achievements: names, pictures, and
+/// how many players have them. Only the game's number is sent.
+pub fn fetch_definitions(folder: &Path, steam: u64) -> Result<usize> {
+    let known = definitions(folder, steam);
+    let first = get(
+        folder,
+        &format!(
+            "{STEAM_API}/IPlayerService/GetGameAchievements/v1/?appid={steam}&language=vietnamese"
+        ),
+    );
+    let mut list = first
+        .as_deref()
+        .map(|text| from_player_service(text, steam))
+        .unwrap_or_default();
+    if list.is_empty() {
+        let page = get(
+            folder,
+            &format!("https://steamcommunity.com/stats/{steam}/achievements/?l=vietnamese"),
+        );
+        let shares = get(
+            folder,
+            &format!(
+                "{STEAM_API}/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/?gameid={steam}"
+            ),
+        );
+        if let (Ok(page), Ok(shares)) = (&page, &shares) {
+            list = from_pages(&String::from_utf8_lossy(page), shares);
+        }
+        if list.is_empty() && first.is_err() {
+            // nobody answered: that says nothing about the game
+            return first.map(|_| 0);
+        }
+    }
+    if list.is_empty() {
+        let mut none: BTreeMap<u64, u64> = read_json(&folder.join(NONE))?.unwrap_or_default();
+        none.insert(steam, now_ms());
+        write_json(&folder.join(NONE), &none)?;
+        return Ok(known.len());
+    }
+    for one in &mut list {
+        // Hydra's list has points
+        one.points = known
+            .iter()
+            .find(|k| k.name.eq_ignore_ascii_case(&one.name))
+            .and_then(|k| k.points);
+    }
+    let count = list.len();
+    if count >= known.len() {
+        let (_, base) = own_path(folder)?;
+        play::writing(folder, |_| {
+            write_json(&base.join(DEFINITIONS).join(format!("{steam}.json")), &list)
+        })?;
+    }
+    Ok(count)
+}
+
+/// Makes sure the game is on the page, with its whole list, also when
+/// nothing of it was reached or no file says so.
+pub fn learn(folder: &Path, title: &str, steam: u64) -> Result<usize> {
+    let count = fetch_definitions(folder, steam)?;
+    let id = key(title, Some(steam));
+    if count > 0 && !all(folder).iter().any(|g| g.key == id) {
+        change(folder, |cabinet| {
+            let game = cabinet.games.entry(id.clone()).or_default();
+            game.title = title.into();
+            game.steam = Some(steam);
+        })?;
+    }
+    Ok(count)
+}
+
+/// Gets the lists that are missing or old, of every game here. Stops at the
+/// first one nobody answers for: there is no network then.
+pub fn learn_all(folder: &Path, machine: Option<&Machine>) -> Result<()> {
+    let none: BTreeMap<u64, u64> = read_json(&folder.join(NONE))?.unwrap_or_default();
+    let (_, base) = own_path(folder)?;
+    let mut games: BTreeMap<u64, String> = places(folder, machine)
+        .into_iter()
+        .map(|p| (p.steam, p.title))
+        .collect();
+    for path in play::device_folders(folder) {
+        let cabinet: Cabinet = read_json(&path.join(FILE))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        for game in cabinet.games.into_values() {
+            if let Some(steam) = game.steam {
+                games.entry(steam).or_insert(game.title);
+            }
+        }
+    }
+    for (steam, title) in games {
+        let fresh = std::fs::metadata(base.join(DEFINITIONS).join(format!("{steam}.json")))
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < DEFINITIONS_AGE));
+        let has_none = none
+            .get(&steam)
+            .is_some_and(|at| now_ms().saturating_sub(*at) < NONE_AGE_MS);
+        // a list from the game's own folder has neither pictures nor shares
+        let rich = definitions(folder, steam)
+            .iter()
+            .any(|d| d.percent.is_some());
+        if (!fresh || !rich) && !has_none {
+            learn(folder, &title, steam)?;
+        }
+    }
+    Ok(())
+}
+
 fn definitions(folder: &Path, steam: u64) -> Vec<Definition> {
     play::device_folders(folder)
         .iter()
@@ -533,6 +809,7 @@ fn definitions(folder: &Path, steam: u64) -> Vec<Definition> {
             (
                 list.len(),
                 list.iter().filter(|d| !d.icon.is_empty()).count(),
+                list.iter().filter(|d| d.percent.is_some()).count(),
             )
         })
         .unwrap_or_default()
@@ -580,6 +857,42 @@ fn better(new: &Unlock, old: &Unlock) -> bool {
     }
 }
 
+/// How far the user has come: 20 for an hour played, 10 to 50 for an
+/// achievement by how rare it is. The plugin's `level` counts the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Level {
+    pub at: u64,
+    pub have: u64,
+    pub need: u64,
+}
+
+pub fn level(games: &[GameTrophies], played_ms: u64) -> Level {
+    let worth = |percent: Option<f64>| match percent {
+        None => 15,
+        Some(p) if p < 5. => 50,
+        Some(p) if p < 15. => 30,
+        Some(p) if p < 40. => 20,
+        Some(_) => 10,
+    };
+    let reached: u64 = games
+        .iter()
+        .flat_map(|g| &g.trophies)
+        .filter(|t| t.unlock.is_some())
+        .map(|t| worth(t.definition.percent))
+        .sum();
+    let mut have = (played_ms + 90_000) / 180_000 + reached;
+    let mut at = 1;
+    while have >= 100 + at * 50 {
+        have -= 100 + at * 50;
+        at += 1;
+    }
+    Level {
+        at,
+        have,
+        need: 100 + at * 50,
+    }
+}
+
 /// Every game's achievements, of every device; the games with the most
 /// reached first.
 pub fn all(folder: &Path) -> Vec<GameTrophies> {
@@ -612,7 +925,8 @@ pub fn all(folder: &Path) -> Vec<GameTrophies> {
                     .unwrap_or(name);
                 let old = merged.file.unlocked.get(&name);
                 if old.is_none_or(|old| better(&unlock, old)) {
-                    merged.by.insert(name.clone(), cabinet.device.name.clone());
+                    let device = play::shown_name(&cabinet.device.name, &cabinet.device.system);
+                    merged.by.insert(name.clone(), device);
                     merged.file.unlocked.insert(name, unlock);
                 }
             }
@@ -725,6 +1039,43 @@ mod tests {
             .unwrap()
             .set_modified(later)
             .unwrap();
+    }
+
+    #[test]
+    fn steams_lists_are_read() {
+        let text = br#"{"response":{"achievements":[
+            {"internal_name":"new_achievement_1_48","localized_name":"First Contact","localized_desc":"Meet it","icon":"ab.jpg","hidden":false,"player_percent_unlocked":"61.3"},
+            {"internal_name":"B","localized_name":"","localized_desc":"","icon":"","hidden":true}]}}"#;
+        let list = from_player_service(text, 7);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].title, "First Contact");
+        assert_eq!(list[0].percent, Some(61.3));
+        assert!(list[0].icon.ends_with("/7/ab.jpg"));
+        assert!(list[1].hidden && list[1].title == "B");
+        assert!(from_player_service(b"<html>", 7).is_empty());
+
+        let row = |icon: &str, share: &str, title: &str, text: &str| {
+            format!(
+                "<div class=\"achieveRow \"><div class=\"achieveImgHolder\"><img src=\"{icon}\" \
+                 width=\"64\"></div><div class=\"achievePercent\">{share}%</div>\
+                 <div class=\"achieveTxt\"><h3>{title}</h3><h5>{text}</h5></div></div>"
+            )
+        };
+        let page = [
+            row("https://a/1.jpg", "72.2", "Tom &amp; Co", "Do it"),
+            row("https://a/2.jpg", "10.0", "Twin", "One"),
+            row("https://a/3.jpg", "10.0", "Other twin", "Two"),
+            row("https://a/4.jpg", "1.5", "Last", ""),
+        ]
+        .concat();
+        let shares = br#"{"achievementpercentages":{"achievements":[
+            {"name":"A1","percent":"72.2"},{"name":"T1","percent":"10.0"},
+            {"name":"T2","percent":"10.0"},{"name":"Z","percent":1.5}]}}"#;
+        let list = from_pages(&page, shares);
+        assert_eq!(list[0].name, "A1");
+        assert_eq!(list[0].title, "Tom & Co");
+        assert!(list[1].name.starts_with("page-") && list[2].name.starts_with("page-"));
+        assert_eq!((list[3].name.as_str(), list[3].hidden), ("Z", true));
     }
 
     #[test]

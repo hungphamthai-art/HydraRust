@@ -9,7 +9,7 @@ import {
   useParams,
 } from "@decky/ui";
 import { addEventListener, callable, removeEventListener, routerHook } from "@decky/api";
-import { Component, useCallback, useEffect, useState } from "react";
+import { Component, useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   FaCloudDownloadAlt,
@@ -21,7 +21,7 @@ import {
   FaWindows,
 } from "react-icons/fa";
 
-import { steamTimeOf } from "./steamtime";
+import { pageOf, readPage, steamTimeOf } from "./steamtime";
 import {
   AMBER,
   BLUE,
@@ -268,6 +268,7 @@ function Badge() {
   const [settings, setSettings] = useState<Settings>();
   const { timeline, load } = useTimeline();
   const [save, setSave] = useState("");
+  const place = useRef<HTMLSpanElement & HTMLDivElement>(null);
   const id = toNumber(appid);
   const title = (window as any).appStore?.GetAppOverviewByAppID?.(id)?.display_name ?? "";
   useEffect(() => {
@@ -295,10 +296,16 @@ function Badge() {
   const game = timeline?.summary?.games.find(
     (one) => one.shortcuts.includes(id) || one.steam === id || (title && plain(one.title) === plain(title)),
   );
-  if (!settings || !shows(settings, "show") || !game) return null;
+  useEffect(() => {
+    // Steam fills its page a while after it opens
+    const timer = setTimeout(() => id && place.current && readPage(place.current.ownerDocument, id), 2500);
+    return () => clearTimeout(timer);
+  }, [id]);
+  if (!settings || !shows(settings, "show") || !game) return <span ref={place} />;
   const devices = game.devices.map((one) => one.name).join(", ");
   return (
     <div
+      ref={place}
       style={{
         position: "absolute",
         top: "48px",
@@ -358,8 +365,12 @@ export function patchGamePage(): () => void {
       if (!route) return tree;
       const handler = createReactTreePatcher(
         [
-          (node: any) =>
-            findInReactTree(node, (one: any) => one?.props?.children?.props?.overview)?.props?.children,
+          (node: any) => {
+            const found = findInReactTree(node, (one: any) => one?.props?.children?.props?.overview)?.props
+              ?.children;
+            pageOf(found?.props?.overview, found?.props?.details);
+            return found;
+          },
         ],
         (_: unknown, page: any) => {
           try {

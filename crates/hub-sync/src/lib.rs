@@ -12,6 +12,7 @@
 //! [`trophies`] reads the achievements Steam doesn't keep,
 //! [`play`] remembers when what was played, on which device,
 //! [`companion`] tells the user how it stands while a game runs,
+//! [`patches`] takes a translation from one device to another,
 //! [`clean`] frees the space old Proton folders take, and
 //! [`place`] puts files on disk so that a crash can be undone.
 
@@ -20,6 +21,7 @@ pub mod companion;
 pub mod engine;
 pub mod finder;
 pub mod model;
+pub mod patches;
 pub mod place;
 pub mod play;
 pub mod session;

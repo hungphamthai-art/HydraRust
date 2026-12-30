@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use hub_discovery::classify::{Tags, classify, looks_like_save};
 use hub_discovery::learn::{
-    Candidate, NOISE, Reason, Root, Snapshot, analyze, changes, location, roots,
+    Candidate, Reason, Root, Snapshot, analyze, changes, is_noise, location, roots,
 };
-use hub_discovery::machine::{Machine, prefix_environments};
+use hub_discovery::machine::{Machine, install_root, is_shared, prefix_environments};
+use hub_discovery::manifest::{Os, normalize};
 use hub_discovery::process::{self, Process, Role};
 use hub_discovery::reads::Reads;
 use hub_discovery::scan::Confidence;
@@ -75,6 +76,8 @@ pub struct Finder {
     title: String,
     folders: Vec<PathBuf>,
     steam: Option<u64>,
+    /// Its number, when the user added it to Steam by hand.
+    shortcut: Option<u32>,
     prefix: Option<PathBuf>,
     machine: Machine,
     before: Snapshot,
@@ -98,6 +101,28 @@ impl Finder {
         out
     }
 
+    /// The same for a game that runs, by its number: two may have one name.
+    pub fn of_shortcut(
+        machine: Machine,
+        title: &str,
+        steam: Option<u64>,
+        shortcut: Option<u32>,
+    ) -> Finder {
+        let (mut out, mut prefix) = Finder::bare(machine, title, steam, &[]);
+        if let Some(id) = shortcut {
+            out.shortcut = shortcut;
+            let own = out.machine.steam_roots.iter().find_map(|root| {
+                let path = root.join(format!("steamapps/compatdata/{id}/pfx"));
+                path.join("drive_c").is_dir().then_some(path)
+            });
+            // without one it is an emulator or a Linux game, whatever else
+            // has its name
+            prefix = own;
+        }
+        out.watch(prefix);
+        out
+    }
+
     /// Whether one of `running` is the game.
     pub fn runs(machine: Machine, title: &str, steam: Option<u64>, running: &[Process]) -> bool {
         let (mut game, prefix) = Finder::bare(machine, title, steam, &[]);
@@ -111,17 +136,20 @@ impl Finder {
         steam: Option<u64>,
         running: &[Process],
     ) -> (Finder, Option<PathBuf>) {
+        // the list writes a name in its way, the user in another
+        let wanted = normalize(title);
+        let same = |name: &str| name == title || normalize(name) == wanted;
         let folders: Vec<PathBuf> = machine
             .installs
             .iter()
-            .filter(|i| i.title == title || steam.is_some() && i.id == steam.map(|s| s.to_string()))
+            .filter(|i| same(&i.title) || steam.is_some() && i.id == steam.map(|s| s.to_string()))
             .map(|i| i.dir.clone())
             .filter(|d| d.is_dir())
             .collect();
         let prefix = machine
             .shortcuts
             .iter()
-            .find(|(name, _)| name == title)
+            .find(|(name, _)| same(name))
             .map(|(_, prefix)| prefix.clone())
             .or_else(|| {
                 let id = steam?.to_string();
@@ -136,6 +164,7 @@ impl Finder {
             title: title.into(),
             folders,
             steam,
+            shortcut: None,
             prefix: None,
             machine,
             before: Snapshot::default(),
@@ -157,7 +186,7 @@ impl Finder {
         if let Some(reads) = &mut self.reads {
             // the user's own folders are read by everything
             for root in list.iter().filter(|r| r.own) {
-                reads.watch(&root.path, &|name| NOISE.contains(&name));
+                reads.watch(&root.path, &|depth, name| is_noise(root, depth, name));
             }
         }
         self.roots.extend(list);
@@ -175,6 +204,25 @@ impl Finder {
             .chain(own.iter().map(|e| (e, true)))
             .collect();
         let mut list = roots(&places, self.folders.first().map(PathBuf::as_path));
+        if prefix.is_none() && self.shortcut.is_some() {
+            // emulators, mostly as Flatpaks
+            for environment in self.machine.environments.iter().filter(|e| !e.is_prefix) {
+                let Some(home) = environment.places.get("home") else {
+                    continue;
+                };
+                for below in [".var/app", "Emulation/saves", "Emulation/storage"] {
+                    let path = home.join(below);
+                    if environment.os == Os::Linux && path.is_dir() {
+                        list.push(Root {
+                            path,
+                            portable: format!("<home>/{below}"),
+                            os: Os::Linux,
+                            own: false,
+                        });
+                    }
+                }
+            }
+        }
         // what was looked at before keeps its first look
         list.retain(|r| !self.roots.iter().any(|known| known.path == r.path));
         list
@@ -183,6 +231,9 @@ impl Finder {
     fn is_the_game(&self, process: &Process, guess: bool) -> bool {
         if process::role(&process.name) != Role::Other {
             return false;
+        }
+        if self.shortcut.is_some() && process.shortcut == self.shortcut {
+            return true;
         }
         // in another game's prefix
         if let (Some(own), Some(prefix)) = (&self.prefix, &process.prefix)
@@ -238,6 +289,19 @@ impl Finder {
             self.written
                 .extend(process::open_for_writing(process.pid).into_iter().flatten());
         }
+        if self.folders.is_empty() {
+            // where it is installed, from where it runs
+            let found = game
+                .iter()
+                .filter_map(|p| p.executable.as_deref())
+                .filter(|e| !e.to_string_lossy().contains("/drive_c/windows/"))
+                .filter_map(|e| install_root(e, &[]))
+                .find(|d| d.is_dir() && d.components().count() > 3 && !is_shared(d));
+            if let Some(folder) = found {
+                self.folders.push(folder);
+                self.watch(self.prefix.clone());
+            }
+        }
         for process in &game {
             self.names
                 .insert(process.name.trim_end_matches(".exe").to_string());
@@ -252,6 +316,11 @@ impl Finder {
         }
         self.seen |= !game.is_empty();
         !game.is_empty()
+    }
+
+    /// How many files it wrote so far.
+    pub fn writes(&self) -> usize {
+        self.written.len()
     }
 
     /// It opened something that looks like a save, or wrote anything.
@@ -368,6 +437,12 @@ pub fn keep(session: &mut Session, game: &str, places: &[Found]) -> Result<bool>
         .filter(|p| p.likely)
         .map(|p| p.path.clone())
         .collect();
+    // better a question than "not found": what changed while it ran
+    let likely = if likely.is_empty() {
+        places.iter().take(4).map(|p| p.path.clone()).collect()
+    } else {
+        likely
+    };
     if likely.is_empty() {
         return Ok(false);
     }

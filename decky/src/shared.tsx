@@ -243,6 +243,12 @@ export function explain(error: string): string {
   if (error.includes("in use")) return "Đang được dùng.";
   if (error.includes("personal files")) return "Có quá nhiều file cá nhân bên trong, bạn xem lại trước.";
   if (error.includes("list of games can't be read")) return "Không đọc được danh sách game của Steam nên chưa dám dọn.";
+  if (error.startsWith("disk-full:")) return "Máy không đủ chỗ trống để cài.";
+  if (error.includes("the game is running")) return "Game đang chạy. Đóng game rồi thử lại.";
+  if (error.startsWith("damaged download")) return "File tải về bị hỏng. Thử lại lần nữa.";
+  if (error.includes("no longer in Drive")) return "Bản này không còn trên Drive.";
+  if (error.includes("it was stopped")) return "Đã dừng. Bấm Cài lại thì tải tiếp từ chỗ cũ.";
+  if (error.includes("leads out of the game")) return "Thư mục game có liên kết ra ngoài nên app không dám ghi.";
   if (error.includes("two saves")) return "Có hai chỗ save giống nhau, hãy chọn một.";
   if (error.startsWith("rclone:")) return "Không vào được Google Drive.";
   if (error.startsWith("busy:")) return "Đang đồng bộ, thử lại sau.";

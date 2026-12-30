@@ -375,6 +375,14 @@ impl Machine {
                 path.join("pfx/drive_c").is_dir().then(|| path.join("pfx"))
             });
             let Some(prefix) = folder else {
+                // an emulator, a Linux game, or not played yet: still a game
+                // that can be asked about by its name
+                if manifest.by_name(&shortcut.title).is_none() {
+                    manifest.add(Game {
+                        name: shortcut.title.clone(),
+                        ..Game::default()
+                    });
+                }
                 continue;
             };
             self.shortcuts

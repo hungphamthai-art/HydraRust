@@ -203,6 +203,16 @@ pub(crate) fn device(folder: &Path) -> Result<Device> {
     })
 }
 
+/// A device's name for the user. An early version didn't find the names of
+/// Linux devices and wrote "?".
+pub(crate) fn shown_name(name: &str, system: &str) -> String {
+    match name {
+        "" | "?" if system == "windows" => "Windows".into(),
+        "" | "?" => "Bazzite".into(),
+        name => name.into(),
+    }
+}
+
 /// The id a device gave itself before it was signed in.
 pub(crate) fn early_device_id(folder: &Path) -> Option<String> {
     std::fs::read_to_string(folder.join(FOLDER).join("device"))
@@ -324,7 +334,7 @@ pub fn history(folder: &Path) -> Vec<Entry> {
             event.id.clone(),
             Entry {
                 event,
-                device: device.name.clone(),
+                device: shown_name(&device.name, &device.system),
                 device_id: device.id.clone(),
                 system: device.system.clone(),
                 own: device.id == own.id,
