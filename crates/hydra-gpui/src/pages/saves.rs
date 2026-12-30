@@ -157,14 +157,16 @@ fn card() -> gpui::Div {
 
 /// Picks folders or files, and adds them to the game's save.
 fn pick_places(game: String, known: Vec<PathBuf>, files: bool) {
+    // the texts are the UI thread's
+    let title = app::tr_string(if files {
+        "hub_saves.choose_files"
+    } else {
+        "hub_saves.choose_folder"
+    });
     ui_thread::spawn(
         "save-places",
         move || {
-            let dialog = FileDialog::new().set_title(app::tr_string(if files {
-                "hub_saves.choose_files"
-            } else {
-                "hub_saves.choose_folder"
-            }));
+            let dialog = FileDialog::new().set_title(title);
             if files {
                 dialog.pick_files()
             } else {
@@ -185,12 +187,13 @@ fn pick_places(game: String, known: Vec<PathBuf>, files: bool) {
 
 /// The client file from Downloads, or the one the user picks.
 fn sign_in() {
+    let title = app::tr_string("hub_saves.choose_client");
     ui_thread::spawn(
         "google-client",
-        || {
+        move || {
             Session::find_client().or_else(|| {
                 FileDialog::new()
-                    .set_title(app::tr_string("hub_saves.choose_client"))
+                    .set_title(title)
                     .add_filter("JSON", &["json"])
                     .pick_file()
             })

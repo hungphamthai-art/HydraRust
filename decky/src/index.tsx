@@ -32,6 +32,7 @@ import {
   sync,
   confirm,
   checkUpdate,
+  downloadUpdate,
   connect,
   ORDER,
   size,
@@ -55,12 +56,12 @@ import {
 // Decky Loader's own installer: it asks the user, checks the hash, and
 // replaces the plugin
 const INSTALL_AS_UPDATE = 2;
-function installUpdate(update: Update): Promise<void> {
+function installUpdate(update: Update, path: string): Promise<void> {
   const backend = (window as any).DeckyBackend;
   if (!backend?.call) return Promise.reject(new Error("no installer"));
   return backend.call(
     "utilities/install_plugin",
-    update.url,
+    `file://${path}`,
     "Game Hub",
     update.version,
     update.sha256,
@@ -70,6 +71,14 @@ function installUpdate(update: Update): Promise<void> {
 
 function useUpdate() {
   const [update, setUpdate] = useState<Update>();
+  /** 0 to 1 while the new version comes down. */
+  const [part, setPart] = useState<number>();
+  useEffect(() => {
+    const listener = addEventListener<[{ done: number; total: number }]>("updating", ({ done, total }) =>
+      setPart(total ? done / total : 0),
+    );
+    return () => removeEventListener("updating", listener);
+  }, []);
   const check = useCallback(async () => {
     setUpdate(undefined);
     setUpdate(await checkUpdate().catch((error) => ({ error: String(error) })));
@@ -79,18 +88,43 @@ function useUpdate() {
   }, [check]);
   const press = async () => {
     if (!update?.newer) return check();
+    if (part !== undefined) return;
+    setPart(0);
+    const answer = await downloadUpdate().catch((error) => ({ error: String(error), path: undefined }));
+    setPart(undefined);
+    if (!answer.path) {
+      say("Game Hub", "Chưa tải xong bản mới. Bấm lại để tải tiếp.");
+      return;
+    }
     try {
-      await installUpdate(update);
+      await installUpdate(update, answer.path);
     } catch {
       say("Game Hub", "Không mở được trình cài của Decky. Hãy cài lại từ file zip.");
     }
   };
-  return { update, press };
+  return { update, press, part };
 }
 
 /** A new version, first on the page. */
-function NewVersion({ update, press }: ReturnType<typeof useUpdate>) {
+function NewVersion({ update, press, part }: ReturnType<typeof useUpdate>) {
   if (!update?.newer) return null;
+  if (part !== undefined) {
+    return (
+      <PanelSection>
+        <PanelSectionRow>
+          <Hero
+            color={BLUE}
+            icon={<FaSync />}
+            spin
+            title={`Đang tải bản ${update.version}`}
+            text={`${Math.round(part * 100)}%. Xong thì Decky hỏi cài.`}
+          >
+            <Bar part={part} color={BLUE} />
+          </Hero>
+        </PanelSectionRow>
+      </PanelSection>
+    );
+  }
   return (
     <PanelSection>
       <PanelSectionRow>
@@ -102,7 +136,7 @@ function NewVersion({ update, press }: ReturnType<typeof useUpdate>) {
   );
 }
 
-function Updates({ update, press }: ReturnType<typeof useUpdate>) {
+function Updates({ update, press, part }: ReturnType<typeof useUpdate>) {
   const words = !update
     ? "Đang kiểm tra…"
     : update.error
@@ -116,7 +150,7 @@ function Updates({ update, press }: ReturnType<typeof useUpdate>) {
         <Field label={`Phiên bản ${update?.current ?? ""}`} description={words} />
       </PanelSectionRow>
       <PanelSectionRow>
-        <ButtonItem layout="below" disabled={!update} onClick={press}>
+        <ButtonItem layout="below" disabled={!update || part !== undefined} onClick={press}>
           {update?.newer ? `Cập nhật lên ${update.version}` : "Kiểm tra cập nhật"}
         </ButtonItem>
       </PanelSectionRow>

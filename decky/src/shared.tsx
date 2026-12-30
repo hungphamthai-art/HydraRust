@@ -158,6 +158,7 @@ export const stopFinding = callable<[], void>("stop_finding");
 export const listJunk = callable<[inUse: string[]], { junk?: Junk[]; error?: string }>("list_junk");
 export const deleteJunk = callable<[paths: string[], inUse: string[]], Cleaned>("delete_junk");
 export const checkUpdate = callable<[], Update>("check_update");
+export const downloadUpdate = callable<[], { path?: string; error?: string }>("download_update");
 export const connect = callable<[], { open?: string; error?: string }>("connect");
 
 export const WORDS: Record<Status, string> = {

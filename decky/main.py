@@ -5,13 +5,16 @@ uses too. This file only starts it, as the user, never as root.
 """
 
 import asyncio
+import hashlib
 import json
 import os
-import shutil
 import re
+import shutil
 import signal
 import ssl
 import stat
+import time
+import urllib.error
 import urllib.request
 
 import decky
@@ -23,6 +26,7 @@ COMMAND_SECONDS = 900
 # the first one sends every save
 SYNC_SECONDS = 6 * 60 * 60
 BUSY_RETRIES = 20
+UPDATE_TRIES = 8
 
 
 class Plugin:
@@ -323,6 +327,74 @@ class Plugin:
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             decky.logger.warning("update check: %s", error)
             return {"error": "offline", "current": decky.DECKY_PLUGIN_VERSION}
+
+    async def download_update(self):
+        """The new version's zip on this device: {"path"} or {"error"}.
+
+        Decky's own download gives up after five minutes, says nothing on the
+        way, and starts again from nothing."""
+        answer = await self.check_update()
+        if answer.get("error") or not answer.get("newer"):
+            return {"error": answer.get("error", "nothing newer")}
+        os.makedirs(decky.DECKY_PLUGIN_RUNTIME_DIR, exist_ok=True)
+        path = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "update.zip")
+        part = f"{path}.{answer['version']}.part"
+        for entry in os.scandir(decky.DECKY_PLUGIN_RUNTIME_DIR):
+            if entry.name.startswith("update.zip") and entry.path != part:
+                os.remove(entry.path)
+        loop = asyncio.get_running_loop()
+
+        def tell(done, total):
+            asyncio.run_coroutine_threadsafe(decky.emit("updating", {"done": done, "total": total}), loop)
+
+        error = "offline"
+        for attempt in range(UPDATE_TRIES):
+            try:
+                await asyncio.to_thread(self._download, answer["url"], part, tell)
+                if await asyncio.to_thread(self._hash, part) == answer["sha256"]:
+                    os.replace(part, path)
+                    return {"path": path}
+                # half of an older file, or a damaged one
+                os.remove(part)
+                error = "damaged"
+            except OSError as problem:
+                error = f"offline: {problem}"
+                decky.logger.warning("update download: %s", problem)
+                await asyncio.sleep(min(20, 2**attempt))
+        return {"error": error}
+
+    @staticmethod
+    def _download(url, part, tell):
+        """Goes on where an earlier try stopped."""
+        have = os.path.getsize(part) if os.path.exists(part) else 0
+        request = urllib.request.Request(url, headers={"Range": f"bytes={have}-"} if have else {})
+        try:
+            answer = urllib.request.urlopen(request, timeout=30, context=Plugin._certificates())
+        except urllib.error.HTTPError as problem:
+            # nothing is left to get
+            if problem.code == 416:
+                return
+            raise
+        with answer:
+            if answer.status != 206:
+                have = 0
+            total = have + int(answer.headers.get("Content-Length") or 0)
+            told = 0.0
+            with open(part, "ab" if have else "wb") as file:
+                while chunk := answer.read(256 * 1024):
+                    file.write(chunk)
+                    have += len(chunk)
+                    if time.monotonic() - told > 0.5:
+                        told = time.monotonic()
+                        tell(have, total)
+        if have < total:
+            raise OSError("the connection was cut")
+        tell(have, total)
+
+    @staticmethod
+    def _hash(path):
+        with open(path, "rb") as file:
+            return hashlib.file_digest(file, "sha256").hexdigest()
 
     @staticmethod
     def _feed():

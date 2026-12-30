@@ -255,11 +255,12 @@ fn ask_time(entry: &Entry, cx: &mut App) {
 }
 
 fn export() {
+    let title = app::tr_string("hub_timeline.export");
     ui_thread::spawn(
         "timeline-export",
-        || {
+        move || {
             let path = FileDialog::new()
-                .set_title(app::tr_string("hub_timeline.export"))
+                .set_title(title)
                 .set_file_name("GameHub-timeline.csv")
                 .add_filter("CSV", &["csv"])
                 .add_filter("JSON", &["json"])
