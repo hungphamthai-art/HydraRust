@@ -510,6 +510,7 @@ fn launchers_are_not_games() {
         parent,
         name: name.into(),
         executable: exe.map(PathBuf::from),
+        shortcut: None,
         steam_app: None,
         prefix: None,
     };

@@ -18,6 +18,8 @@ pub struct Process {
     pub executable: Option<PathBuf>,
     /// Steam puts it in the environment of everything it starts.
     pub steam_app: Option<u64>,
+    /// The game the user added to Steam by hand that it belongs to.
+    pub shortcut: Option<u32>,
     /// The Wine prefix it runs in: the folder that holds `drive_c`.
     pub prefix: Option<PathBuf>,
 }
@@ -209,6 +211,11 @@ pub fn list() -> Result<Vec<Process>, String> {
                 executable,
                 steam_app: variable("SteamAppId")
                     .and_then(|v| v.parse().ok())
+                    .filter(|id| *id != 0),
+                // such a game's number is above 32 bits; an app's is below
+                shortcut: variable("SteamGameId")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .and_then(|id| u32::try_from(id >> 32).ok())
                     .filter(|id| *id != 0),
                 prefix: prefix.map(PathBuf::from).map(|p| {
                     let inner = p.join("pfx");

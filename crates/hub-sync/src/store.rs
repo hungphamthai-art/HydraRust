@@ -23,6 +23,11 @@ pub trait Store {
     /// Uploads everything in the folder `from` below `to`; what is there
     /// already stays.
     fn push(&self, from: &Path, to: &str) -> Result<()>;
+    /// As `pull`, for files that change: a different one is replaced. The
+    /// folder `except` below `from` is left out.
+    fn pull_changed(&self, from: &str, to: &Path, except: &str) -> Result<()>;
+    /// As `push`, for files that change.
+    fn push_changed(&self, from: &Path, to: &str) -> Result<()>;
 }
 
 /// A plain folder (a synced folder, or a test).
@@ -43,6 +48,26 @@ fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
             part.push(".part");
             std::fs::copy(entry.path(), &part)?;
             std::fs::rename(&part, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_changed(from: &Path, to: &Path, except: &str) -> std::io::Result<()> {
+    if !from.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_name().to_string_lossy() == except {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            copy_changed(&entry.path(), &target, "")?;
+        } else if std::fs::read(entry.path())? != std::fs::read(&target).unwrap_or_default() {
+            std::fs::copy(entry.path(), &target)?;
         }
     }
     Ok(())
@@ -70,6 +95,14 @@ impl Store for Folder {
 
     fn push(&self, from: &Path, to: &str) -> Result<()> {
         copy_new(from, &self.0.join(to)).map_err(|e| e.to_string())
+    }
+
+    fn pull_changed(&self, from: &str, to: &Path, except: &str) -> Result<()> {
+        copy_changed(&self.0.join(from), to, except).map_err(|e| e.to_string())
+    }
+
+    fn push_changed(&self, from: &Path, to: &str) -> Result<()> {
+        copy_changed(from, &self.0.join(to), "").map_err(|e| e.to_string())
     }
 }
 
@@ -300,6 +333,27 @@ impl Store for Rclone {
         let target = format!("{}/{to}", self.root);
         self.run(&["copy", "--checksum", &from.to_string_lossy(), &target])
             .map(|_| ())
+    }
+
+    fn pull_changed(&self, from: &str, to: &Path, except: &str) -> Result<()> {
+        let source = format!("{}/{from}", self.root);
+        let skip = format!("/{except}/**");
+        match self.run(&[
+            "copy",
+            "--checksum",
+            "--exclude",
+            &skip,
+            &source,
+            &to.to_string_lossy(),
+        ]) {
+            Err(error) if error.starts_with("not-found") => Ok(()),
+            other => other.map(|_| ()),
+        }
+    }
+
+    fn push_changed(&self, from: &Path, to: &str) -> Result<()> {
+        // compares contents: a file that changed is replaced
+        self.push(from, to)
     }
 }
 

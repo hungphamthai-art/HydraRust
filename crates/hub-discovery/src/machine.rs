@@ -241,7 +241,7 @@ pub struct LibraryGame {
 
 /// The install folder of an executable: the one the manifest names, else the
 /// first above the folders engines put executables in.
-fn install_root(executable: &Path, names: &[String]) -> Option<PathBuf> {
+pub fn install_root(executable: &Path, names: &[String]) -> Option<PathBuf> {
     const INNER: &[&str] = &[
         "bin", "bin32", "bin64", "binaries", "win32", "win64", "wingdk", "x64", "x86", "retail",
         "game", "release", "system",

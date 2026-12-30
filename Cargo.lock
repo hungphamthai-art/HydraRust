@@ -3654,6 +3654,7 @@ dependencies = [
 name = "hub-sync"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "dirs 7.0.0",
  "hub-discovery",
  "serde",

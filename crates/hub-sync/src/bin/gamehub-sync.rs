@@ -12,6 +12,9 @@
 //! gamehub-sync clean [path]...                list old prefixes and shaders; delete
 //! gamehub-sync live                           how the running sync goes on
 //! gamehub-sync watch                          sync when games close
+//! gamehub-sync timeline [delete <id>...]      what was played, on every device
+//! gamehub-sync timeline settings [on|off on|off]   count play time; note syncs
+//! gamehub-sync track                          only count play time
 //! ```
 //!
 //! Options: `--json`, `--home DIR`, `--state DIR`, `--store DIR` (a folder
@@ -20,6 +23,8 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hub_discovery::machine::Machine;
@@ -28,10 +33,13 @@ use hub_sync::clean;
 use hub_sync::engine::{Missing, Outcome, Status, live};
 use hub_sync::finder::{self, Finder};
 use hub_sync::model::Result;
+use hub_sync::play::{self, Tracker};
 use hub_sync::session::{Session, computer_name, default_folder};
 use serde_json::json;
 
 const LOOK_EVERY: Duration = Duration::from_secs(5);
+/// Entries of the history the page gets.
+const SHOWN: usize = 300;
 const SYNC_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Steam's own cloud and the game's last writes come first.
 const AFTER_GAME: Duration = Duration::from_secs(8);
@@ -108,7 +116,31 @@ impl App {
         Some((game.game.clone(), finder))
     }
 
+    /// Counts how long games are played, on a thread of its own: a sync takes
+    /// minutes.
+    fn track(&self) -> Arc<AtomicBool> {
+        let played = Arc::new(AtomicBool::new(false));
+        let tell = played.clone();
+        let folder = self.session.folder.clone();
+        let home = self.session.home.clone();
+        std::thread::spawn(move || {
+            Tracker::new(&folder).follow(
+                || match &home {
+                    Some(home) => Some(Machine::linux(home)),
+                    None => Machine::current(),
+                },
+                || {
+                    tell.store(true, Ordering::Relaxed);
+                    println!("{}", json!({ "played": true }));
+                    let _ = std::io::stdout().flush();
+                },
+            );
+        });
+        played
+    }
+
     fn watch(&mut self) -> Result<()> {
+        let played = self.track();
         let mut playing = false;
         let mut next = Instant::now();
         let mut following: Option<(String, Finder)> = None;
@@ -136,6 +168,12 @@ impl App {
                 }
             }
             playing = now;
+            // the next sync tries again
+            if played.swap(false, Ordering::Relaxed)
+                && let Err(error) = self.session.sync_history()
+            {
+                println!("{}", json!({ "error": error }));
+            }
             if !playing && Instant::now() >= next {
                 match self.session.sync(None, true) {
                     Ok(outcome) => {
@@ -176,6 +214,14 @@ fn is_playing(all: &[Process], machine: &Machine) -> bool {
     all.iter().any(|p| {
         process::role(&p.name) == Role::Other
             && (p.steam_app.is_some()
+                || p.shortcut.is_some()
+                || p.prefix
+                    .as_ref()
+                    .is_some_and(|prefix| machine.shortcuts.iter().any(|(_, s)| s == prefix))
+                    && !p
+                        .executable
+                        .as_deref()
+                        .is_some_and(|e| e.to_string_lossy().contains("/drive_c/windows/"))
                 || p.executable.as_deref().is_some_and(|e| {
                     machine
                         .installs
@@ -255,10 +301,8 @@ fn run(app: &mut App) -> Result<()> {
             let outcome = app.session.sync(Some(game), true)?;
             print(app, outcome)
         }
-        ["choose", game, system] => app.session.with_engine(|e| e.choose(game, system, None)),
-        ["choose", game, system, id] => app
-            .session
-            .with_engine(|e| e.choose(game, system, Some(id))),
+        ["choose", game, system] => app.session.choose(game, system, None),
+        ["choose", game, system, id] => app.session.choose(game, system, Some(id)),
         ["confirm", games @ ..] if !games.is_empty() => games
             .iter()
             .try_for_each(|game| app.session.link(game, true)),
@@ -296,6 +340,41 @@ fn run(app: &mut App) -> Result<()> {
         ["connect"] => app.connect(None),
         ["connect", file] => app.connect(Some(file)),
         ["watch"] => app.watch(),
+        // only the history: the user turned the sync off
+        ["track"] => {
+            app.track();
+            loop {
+                std::thread::park();
+            }
+        }
+        ["timeline"] => {
+            let entries = play::history(&app.session.folder);
+            let shown: Vec<_> = entries
+                .iter()
+                .filter(|e| e.event.kind != play::Kind::Earlier)
+                .take(SHOWN)
+                .collect();
+            println!(
+                "{}",
+                json!({ "summary": play::summary(&entries), "entries": shown })
+            );
+            Ok(())
+        }
+        ["timeline", "delete", ids @ ..] => {
+            let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+            play::edit(&app.session.folder, &ids, |e| e.deleted = true)
+        }
+        ["timeline", "settings"] => {
+            println!("{}", json!(play::settings(&app.session.folder)));
+            Ok(())
+        }
+        ["timeline", "settings", play, saves] => play::set_settings(
+            &app.session.folder,
+            play::Settings {
+                play: *play == "on",
+                saves: *saves == "on",
+            },
+        ),
         _ => Err("unknown command".into()),
     }
 }

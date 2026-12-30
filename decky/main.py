@@ -32,8 +32,7 @@ class Plugin:
         self.sign_in = None
         self.finder = None
         self.bin = self._programs()
-        if self._settings().get("auto", True):
-            self._start_watch()
+        self._start_watch()
 
     async def _unload(self):
         await self._stop_watch()
@@ -147,15 +146,16 @@ class Plugin:
 
     async def _watch(self):
         while True:
-            info = await self._run("info")
-            if not info.get("connected"):
-                await asyncio.sleep(15)
-                continue
-            self.watcher = await self._start("watch")
+            # counts play time in both cases, also before the sign-in
+            auto = self._settings().get("auto", True)
+            self.watcher = await self._start("watch" if auto else "track")
             async for line in self.watcher.stdout:
                 try:
                     event = json.loads(line)
                 except json.JSONDecodeError:
+                    continue
+                if event.get("played"):
+                    await decky.emit("played")
                     continue
                 if event.get("error"):
                     decky.logger.warning("sync: %s", event["error"])
@@ -174,10 +174,30 @@ class Plugin:
         os.makedirs(decky.DECKY_PLUGIN_SETTINGS_DIR, exist_ok=True)
         with open(self._settings_file(), "w", encoding="utf-8") as file:
             json.dump({**self._settings(), "auto": bool(on)}, file)
-        if on:
-            self._start_watch()
-        else:
-            await self._stop_watch()
+        await self._stop_watch()
+        self._start_watch()
+
+    # ---- the history
+
+    async def timeline(self):
+        """{"summary", "entries"} of every device, without the network."""
+        return await self._run("timeline", seconds=60)
+
+    async def delete_entries(self, ids: list):
+        return await self._run("timeline", "delete", *ids, seconds=60) if ids else {}
+
+    async def play_settings(self):
+        """What is counted, and how the library shows it."""
+        counted = await self._run("timeline", "settings", seconds=20)
+        return {**self._settings().get("badge", {}), **counted}
+
+    async def set_play_settings(self, wanted: dict):
+        os.makedirs(decky.DECKY_PLUGIN_SETTINGS_DIR, exist_ok=True)
+        badge = {k: v for k, v in wanted.items() if k not in ("play", "saves")}
+        with open(self._settings_file(), "w", encoding="utf-8") as file:
+            json.dump({**self._settings(), "badge": badge}, file)
+        words = ["on" if wanted.get(name, True) else "off" for name in ("play", "saves")]
+        return await self._run("timeline", "settings", *words, seconds=20)
 
     async def live(self):
         """How a sync goes on, whoever started it: {"running", "live"}."""

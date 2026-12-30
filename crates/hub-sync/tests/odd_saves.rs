@@ -162,6 +162,7 @@ fn a_save_is_found_while_playing_whatever_its_name() {
         name: exe.file_name().unwrap().to_string_lossy().into(),
         executable: Some(exe.into()),
         steam_app: None,
+        shortcut: None,
         prefix,
     };
     let before = process(1, Path::new("/usr/bin/other"), None);

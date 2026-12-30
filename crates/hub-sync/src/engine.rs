@@ -236,7 +236,8 @@ impl<'a> Engine<'a> {
         place::recover(&folder.join("backups"))?;
         let mut state: State = read_json(&folder.join("state.json"))?.unwrap_or_default();
         if state.device_id.is_empty() {
-            state.device_id = uuid::Uuid::new_v4().simple().to_string();
+            state.device_id = crate::play::early_device_id(folder)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
             write_json(&folder.join("state.json"), &state)?;
         }
         Ok(Engine {

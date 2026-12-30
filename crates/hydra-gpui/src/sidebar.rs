@@ -1341,6 +1341,15 @@ impl Sidebar {
                 0.0,
                 cx,
             ))
+            .child(entry(
+                "timeline",
+                glyph_el("clock", RouteName::Timeline),
+                tr("hub_timeline.title"),
+                "/timeline",
+                RouteName::Timeline,
+                0.0,
+                cx,
+            ))
             .when(self.leaderboards, |d| {
                 d.child(
                     entry(

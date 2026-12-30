@@ -16,6 +16,7 @@ import type { ReactNode } from "react";
 
 import { CleanModal } from "./clean";
 import { FindCard, GameModal, MissingModal, PathRow, UnknownModal } from "./places";
+import { PlaySection, PlaySettings, patchGamePage } from "./play";
 import {
   Finding,
   Game,
@@ -205,6 +206,8 @@ function Content() {
             </ButtonItem>
           </PanelSectionRow>
         </PanelSection>
+        <PlaySection />
+        <PlaySettings />
         <Updates {...updates} />
       </>
     );
@@ -312,6 +315,7 @@ function Content() {
           />
         </PanelSectionRow>
       </PanelSection>
+      <PlaySection />
       {waiting.length > 0 && (
         <PanelSection title={`Cần bạn xem (${waiting.length})`}>
           {sure.length > 1 && (
@@ -369,6 +373,7 @@ function Content() {
           </ButtonItem>
         </PanelSectionRow>
       </PanelSection>
+      <PlaySettings />
       <Updates {...updates} />
     </>
   );
@@ -396,6 +401,7 @@ export default definePlugin(() => {
     if (step === "found") say(title, "Đã tìm thấy save. Bạn có thể đóng game.");
     if (step === "nothing") say(title, "Chưa thấy save. Mở Game Hub để tự chọn.");
   });
+  const unpatch = patchGamePage();
   return {
     name: "Game Hub",
     titleView: <div className={staticClasses.Title}>Game Hub</div>,
@@ -404,6 +410,7 @@ export default definePlugin(() => {
     onDismount: () => {
       removeEventListener("synced", synced);
       removeEventListener("finding", finding);
+      unpatch();
     },
   };
 });

@@ -3,10 +3,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use ::hub_sync::engine::{GameStatus, Live, Missing, Outcome, Phase, Status, VersionInfo};
+use ::hub_sync::engine::{GameStatus, Live, Missing, Outcome, Phase, Status, Unknown, VersionInfo};
+use ::hub_sync::finder::{Finding, Step};
 use ::hub_sync::session::Session;
 use gpui::{
     AnyElement, App, Context, EventEmitter, FontWeight, InteractiveElement, IntoElement,
@@ -31,6 +33,7 @@ use crate::ui_thread;
 const GUIDE: &str = "https://rclone.org/drive/#making-your-own-client-id";
 const CONSOLE: &str = "https://console.cloud.google.com/auth/clients";
 const ICON: f32 = 44.0;
+const UNKNOWN: &str = "?";
 /// Versions listed in a game's window.
 const VERSIONS: usize = 30;
 
@@ -47,6 +50,8 @@ pub fn changed(cx: &mut App) {
 
 struct Details {
     game: String,
+    /// Empty for a game without a known save; [`UNKNOWN`] for a save without
+    /// a known game, whose path `game` is then.
     system: String,
     anim: ModalAnim,
 }
@@ -117,7 +122,7 @@ fn order(status: Status) -> u8 {
 }
 
 /// The library's own icon, else Steam's small capsule.
-fn icon_url(title: &str, steam: Option<u64>) -> Option<String> {
+pub(super) fn icon_url(title: &str, steam: Option<u64>) -> Option<String> {
     let library = app::library();
     let own = library.iter().flat_map(|g| &g.members).find_map(|m| {
         let text = |key: &str| m.0.get(key).and_then(Value::as_str).unwrap_or_default();
@@ -150,19 +155,30 @@ fn card() -> gpui::Div {
         .bg(hex(theme::DARK_BACKGROUND))
 }
 
-/// Picks a folder, then uses it as the game's save folder.
-fn pick_folder(game: String) {
+/// Picks folders or files, and adds them to the game's save.
+fn pick_places(game: String, known: Vec<PathBuf>, files: bool) {
     ui_thread::spawn(
-        "save-folder",
-        || {
-            FileDialog::new()
-                .set_title(app::tr_string("hub_saves.choose_folder"))
-                .pick_folder()
-        },
-        move |folder, _| {
-            if folder.is_some() {
-                hub_sync::set_folder(game, folder);
+        "save-places",
+        move || {
+            let dialog = FileDialog::new().set_title(app::tr_string(if files {
+                "hub_saves.choose_files"
+            } else {
+                "hub_saves.choose_folder"
+            }));
+            if files {
+                dialog.pick_files()
+            } else {
+                dialog.pick_folders()
             }
+        },
+        move |picked, _| {
+            let Some(picked) = picked.filter(|p| !p.is_empty()) else {
+                return;
+            };
+            let mut all = known;
+            all.extend(picked);
+            all.dedup();
+            hub_sync::set_folders(game, all);
         },
     );
 }
@@ -242,9 +258,13 @@ impl SavesPage {
     }
 
     fn open_details(&mut self, game: &GameStatus, cx: &mut Context<Self>) {
+        self.open(game.game.clone(), game.system.clone(), cx);
+    }
+
+    fn open(&mut self, game: String, system: String, cx: &mut Context<Self>) {
         self.details = Some(Details {
-            game: game.game.clone(),
-            system: game.system.clone(),
+            game,
+            system,
             anim: ModalAnim::opening(),
         });
         cx.notify();
@@ -454,7 +474,12 @@ impl SavesPage {
         };
         let count =
             |f: &dyn Fn(Status) -> bool| outcome.games.iter().filter(|g| f(g.status)).count();
-        let waiting = count(&needs_user);
+        let waiting = count(&needs_user)
+            + outcome
+                .without_saves
+                .iter()
+                .filter(|g| !g.suggested.is_empty())
+                .count();
         let plain = hex(theme::MUTED);
         div()
             .flex()
@@ -645,15 +670,29 @@ impl SavesPage {
                     )
                     .child(small(t(if game.in_registry {
                         "in_registry"
+                    } else if !game.suggested.is_empty() {
+                        "suggested"
                     } else {
                         "no_save_found"
                     }))),
             )
             .child(
-                button(("saves-pick", index), ButtonTheme::Outline)
-                    .glyph("file-directory", 16.)
-                    .label(t("choose_folder"))
-                    .on_click(cx.listener(move |_, _, _, _| pick_folder(id.clone()))),
+                button(
+                    ("saves-pick", index),
+                    if game.suggested.is_empty() {
+                        ButtonTheme::Outline
+                    } else {
+                        ButtonTheme::Primary
+                    },
+                )
+                .label(t(if game.suggested.is_empty() {
+                    "find_place"
+                } else {
+                    "check"
+                }))
+                .on_click(cx.listener(move |page: &mut SavesPage, _, _, cx| {
+                    page.open(id.clone(), String::new(), cx)
+                })),
             )
             .into_any_element()
     }
@@ -760,6 +799,416 @@ impl SavesPage {
             .into_any_element()
     }
 
+    /// Where a game's save is: any number of folders and files.
+    fn places_editor(
+        &self,
+        game: &str,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut rows = vec![
+            div()
+                .pt(px(12.))
+                .font_weight(FontWeight::BOLD)
+                .child(t("places"))
+                .into_any_element(),
+        ];
+        for (i, path) in paths.iter().enumerate() {
+            let rest: Vec<PathBuf> = paths.iter().filter(|p| *p != path).cloned().collect();
+            let (opened, id) = (path.clone(), game.to_string());
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        svg()
+                            .path(icon(if path.is_file() {
+                                "file"
+                            } else {
+                                "file-directory"
+                            }))
+                            .size(px(16.))
+                            .flex_none()
+                            .text_color(hex(theme::SUBTLE)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(small(path.display().to_string()).truncate()),
+                    )
+                    .child(
+                        button(("saves-place-open", i), ButtonTheme::Outline)
+                            .label(t("open"))
+                            .on_click(cx.listener(move |_, _, _, _| {
+                                let folder = if opened.is_file() {
+                                    opened.parent().unwrap_or(&opened)
+                                } else {
+                                    &opened
+                                };
+                                hydra_launch::open_folder(&folder.to_string_lossy());
+                            })),
+                    )
+                    .child(
+                        button(("saves-place-remove", i), ButtonTheme::Outline)
+                            .label(t("remove"))
+                            .on_click(cx.listener(move |_, _, _, _| {
+                                hub_sync::set_folders(id.clone(), rest.clone())
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let (folder_id, file_id) = (game.to_string(), game.to_string());
+        let (find_id, auto_id) = (game.to_string(), game.to_string());
+        let (folder_known, file_known) = (paths.to_vec(), paths.to_vec());
+        rows.push(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    button("saves-add-folder", ButtonTheme::Outline)
+                        .glyph("file-directory", 16.)
+                        .label(t("add_folder"))
+                        .on_click(cx.listener(move |_, _, _, _| {
+                            pick_places(folder_id.clone(), folder_known.clone(), false)
+                        })),
+                )
+                .child(
+                    button("saves-add-file", ButtonTheme::Outline)
+                        .glyph("file", 16.)
+                        .label(t("add_file"))
+                        .on_click(cx.listener(move |_, _, _, _| {
+                            pick_places(file_id.clone(), file_known.clone(), true)
+                        })),
+                )
+                .child(
+                    button("saves-find", ButtonTheme::Outline)
+                        .glyph("search", 16.)
+                        .label(t("find_playing"))
+                        .on_click(cx.listener(move |page: &mut SavesPage, _, _, cx| {
+                            hub_sync::find(find_id.clone());
+                            page.close_details(cx);
+                        })),
+                )
+                .when(!paths.is_empty(), |d| {
+                    d.child(
+                        button("saves-reset", ButtonTheme::Outline)
+                            .glyph("sync", 16.)
+                            .label(t("find_again"))
+                            .on_click(cx.listener(move |_, _, _, _| {
+                                hub_sync::set_folders(auto_id.clone(), Vec::new())
+                            })),
+                    )
+                })
+                .into_any_element(),
+        );
+        rows
+    }
+
+    /// The search while playing: what to do now, and what was found.
+    fn finding(&self, now: &Finding, cx: &mut Context<Self>) -> AnyElement {
+        let (title, text, color) = match now.step {
+            Step::Preparing => ("find_preparing", "find_preparing_text", theme::BRAND_TEAL),
+            Step::Waiting => ("find_waiting_title", "find_waiting_text", theme::BRAND_TEAL),
+            Step::Playing => ("find_playing_title", "find_playing_text", theme::BRAND_TEAL),
+            Step::Found if now.running => ("find_found_title", "find_found_text", theme::SUCCESS),
+            Step::Found => ("find_found_title", "find_closed_text", theme::SUCCESS),
+            Step::Nothing => ("find_nothing_title", "find_nothing_text", theme::WARNING),
+            Step::Stopped => ("find_stopped", "find_nothing_text", theme::SUBTLE),
+        };
+        let mut rows = Vec::new();
+        for (i, place) in now.places.iter().enumerate() {
+            let (game, path) = (now.game.clone(), place.path.clone());
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(place.path.display().to_string()))
+                            .child(small(place.files.join(", ")).truncate()),
+                    )
+                    .child(
+                        button(
+                            ("saves-found", i),
+                            if place.likely {
+                                ButtonTheme::Primary
+                            } else {
+                                ButtonTheme::Outline
+                            },
+                        )
+                        .label(t("use_place"))
+                        .on_click(cx.listener(move |_, _, _, _| {
+                            hub_sync::set_folders(game.clone(), vec![path.clone()]);
+                            hub_sync::stop_finding();
+                        })),
+                    ),
+            );
+        }
+        let ended = matches!(now.step, Step::Nothing | Step::Stopped);
+        let id = now.game.clone();
+        card()
+            .border_color(hex(color))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(hex(color))
+                                    .child(if now.title.is_empty() {
+                                        t(title)
+                                    } else {
+                                        format!("{}: {}", now.title, t(title)).into()
+                                    }),
+                            )
+                            .child(div().text_color(hex(theme::BODY)).child(t(text))),
+                    )
+                    .when(ended && !id.is_empty(), |d| {
+                        d.child(
+                            button("saves-find-manual", ButtonTheme::Primary)
+                                .label(t("choose_self"))
+                                .on_click(cx.listener(move |page: &mut SavesPage, _, _, cx| {
+                                    page.open(id.clone(), String::new(), cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        button("saves-find-stop", ButtonTheme::Outline)
+                            .label(t(if ended || now.step == Step::Found {
+                                "close"
+                            } else {
+                                "stop"
+                            }))
+                            .on_click(cx.listener(|_, _, _, _| hub_sync::stop_finding())),
+                    ),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn unknown_row(&self, index: usize, save: &Unknown, cx: &mut Context<Self>) -> AnyElement {
+        let id = save.path.display().to_string();
+        let title = match &save.maybe {
+            Some(game) => tr_with(
+                "hub_saves.maybe",
+                &[
+                    ("name", save.name.clone().into()),
+                    ("game", game.clone().into()),
+                ],
+            ),
+            None => save.name.clone().into(),
+        };
+        card()
+            .p(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().font_weight(FontWeight::BOLD).child(title))
+                    .child(small(id.clone()).truncate()),
+            )
+            .child(
+                small(format!(
+                    "{} · {}",
+                    ago(save.modified_ms),
+                    crate::data::format_bytes(save.size as f64)
+                ))
+                .flex_none(),
+            )
+            .child(
+                button(("saves-unknown", index), ButtonTheme::Outline)
+                    .label(t("which_game"))
+                    .on_click(cx.listener(move |page: &mut SavesPage, _, _, cx| {
+                        page.open(id.clone(), UNKNOWN.into(), cx)
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Of which game a save is: the user says.
+    fn unknown_body(
+        &self,
+        save: &Unknown,
+        outcome: &Outcome,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut games: Vec<(String, String, Vec<PathBuf>)> = outcome
+            .without_saves
+            .iter()
+            .map(|g| (g.title.clone(), g.game.clone(), Vec::new()))
+            .chain(
+                outcome
+                    .games
+                    .iter()
+                    .map(|g| (g.title.clone(), g.game.clone(), g.places.clone())),
+            )
+            .collect();
+        games.sort_by_key(|g| (save.maybe.as_ref() != Some(&g.0), g.0.to_lowercase()));
+        games.dedup_by(|a, b| a.1 == b.1);
+        let mut rows = vec![
+            small(save.path.display().to_string()).into_any_element(),
+            div()
+                .text_color(hex(theme::BODY))
+                .child(t("which_game_text"))
+                .into_any_element(),
+        ];
+        for (i, (title, game, mut paths)) in games.into_iter().enumerate() {
+            paths.push(save.path.clone());
+            rows.push(
+                button(("saves-assign", i), ButtonTheme::Outline)
+                    .label(title)
+                    .on_click(cx.listener(move |page: &mut SavesPage, _, _, cx| {
+                        hub_sync::set_folders(game.clone(), paths.clone());
+                        page.close_details(cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    /// A game without a known save: what changed while it ran, and the ways
+    /// to say where it is.
+    fn missing_body(&self, game: &Missing, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = vec![
+            div()
+                .text_color(hex(theme::BODY))
+                .child(t(if game.in_registry {
+                    "in_registry"
+                } else if game.suggested.is_empty() {
+                    "find_help"
+                } else {
+                    "suggested_text"
+                }))
+                .into_any_element(),
+        ];
+        for (i, path) in game.suggested.iter().enumerate() {
+            let (id, chosen) = (game.game.clone(), path.clone());
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(path.display().to_string()),
+                    )
+                    .child(
+                        button(("saves-suggested", i), ButtonTheme::Primary)
+                            .label(t("use_place"))
+                            .on_click(cx.listener(move |page: &mut SavesPage, _, _, cx| {
+                                hub_sync::set_folders(id.clone(), vec![chosen.clone()]);
+                                page.close_details(cx);
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        rows.extend(self.places_editor(&game.game, &[], cx));
+        rows
+    }
+
+    /// The saves of one game in several Wine prefixes.
+    fn copy_rows(&self, game: &GameStatus, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if game.copies.len() < 2 {
+            return Vec::new();
+        }
+        let mut rows = vec![
+            div()
+                .pt(px(12.))
+                .font_weight(FontWeight::BOLD)
+                .child(tr_with(
+                    "hub_saves.copies",
+                    &[("count", game.copies.len().to_string().into())],
+                ))
+                .into_any_element(),
+        ];
+        for (i, copy) in game.copies.iter().enumerate() {
+            let (id, prefix) = (game.game.clone(), copy.prefix.clone());
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(small(copy.prefix.display().to_string()).truncate())
+                            .child(small(format!(
+                                "{} · {}",
+                                ago(copy.modified_ms),
+                                crate::data::format_bytes(copy.size as f64)
+                            ))),
+                    )
+                    .child(
+                        button(("saves-copy", i), ButtonTheme::Outline)
+                            .disabled(copy.used)
+                            .label(t(if copy.used { "in_use" } else { "use_this" }))
+                            .on_click(cx.listener(move |_, _, _, _| {
+                                hub_sync::use_copy(id.clone(), prefix.clone())
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    fn details_frame(
+        &self,
+        title: SharedString,
+        body: AnyElement,
+        now: Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let details = self.details.as_ref()?;
+        let weak = cx.entity().downgrade();
+        Some(crate::overlay::window_layer(
+            window,
+            crate::overlay::priority::MODAL,
+            modal_frame(
+                "save-details",
+                ModalSpec {
+                    title,
+                    description: None,
+                    large: false,
+                    no_padding: false,
+                    count: None,
+                },
+                &details.anim,
+                now,
+                body,
+                move |_, cx| {
+                    let _ = weak.update(cx, |page, cx| page.close_details(cx));
+                },
+            ),
+        ))
+    }
+
     fn render_details(
         &mut self,
         view: &View,
@@ -775,10 +1224,35 @@ impl SavesPage {
             window.request_animation_frame();
         }
         let outcome = view.outcome.clone()?;
-        let game = outcome
-            .games
+        let column = |rows: Vec<AnyElement>| {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(rows)
+                .into_any_element()
+        };
+        if details.system == UNKNOWN {
+            let save = outcome
+                .unknown
+                .iter()
+                .find(|u| u.path.display().to_string() == details.game)?;
+            let body = column(self.unknown_body(save, &outcome, cx));
+            return self.details_frame(save.name.clone().into(), body, now, window, cx);
+        }
+        if let Some(game) = outcome
+            .without_saves
             .iter()
-            .find(|g| g.game == details.game && g.system == details.system)?;
+            .find(|g| g.game == details.game)
+        {
+            let body = column(self.missing_body(game, cx));
+            return self.details_frame(game.title.clone().into(), body, now, window, cx);
+        }
+        // a game just given its folder is among the others now
+        let game = outcome.games.iter().find(|g| {
+            g.game == details.game && (details.system.is_empty() || g.system == details.system)
+        })?;
         let (status, color) = status_text(game.status);
         let unlinked = matches!(game.status, Status::NeedsConfirmation | Status::Ignored);
         let mut rows = Vec::new();
@@ -791,8 +1265,8 @@ impl SavesPage {
             }
         }
         let (confirm_id, ignore_id) = (game.game.clone(), game.game.clone());
-        let (folder_id, reset_id) = (game.game.clone(), game.game.clone());
-        let folder = game.places.first().cloned();
+        let places = self.places_editor(&game.game, &game.places, cx);
+        let copies = self.copy_rows(game, cx);
         let actions = div()
             .pt(px(16.))
             .flex()
@@ -809,28 +1283,6 @@ impl SavesPage {
                         })),
                 )
             })
-            .children(folder.map(|folder| {
-                button("saves-folder", ButtonTheme::Outline)
-                    .glyph("folder-open", 16.)
-                    .label(t("open_folder"))
-                    .on_click(cx.listener(move |_, _, _, _| {
-                        hydra_launch::open_folder(&folder.to_string_lossy());
-                    }))
-            }))
-            .child(
-                button("saves-change", ButtonTheme::Outline)
-                    .glyph("file-directory", 16.)
-                    .label(t("change_folder"))
-                    .on_click(cx.listener(move |_, _, _, _| pick_folder(folder_id.clone()))),
-            )
-            .child(
-                button("saves-reset", ButtonTheme::Outline)
-                    .glyph("search", 16.)
-                    .label(t("find_again"))
-                    .on_click(
-                        cx.listener(move |_, _, _, _| hub_sync::set_folder(reset_id.clone(), None)),
-                    ),
-            )
             .when(game.status != Status::Ignored, |d| {
                 d.child(
                     button("saves-ignore", ButtonTheme::Outline)
@@ -842,10 +1294,6 @@ impl SavesPage {
                         })),
                 )
             });
-        let places = game
-            .places
-            .iter()
-            .map(|p| small(p.display().to_string()).into_any_element());
         let alternatives = (game.status == Status::Conflict).then(|| {
             div()
                 .text_color(hex(theme::BODY))
@@ -868,31 +1316,12 @@ impl SavesPage {
                     }),
             )
             .children(alternatives)
-            .children(places)
             .children(rows)
+            .children(copies)
+            .children(places)
             .child(actions)
             .into_any_element();
-        let weak = cx.entity().downgrade();
-        Some(crate::overlay::window_layer(
-            window,
-            crate::overlay::priority::MODAL,
-            modal_frame(
-                "save-details",
-                ModalSpec {
-                    title: game.title.clone().into(),
-                    description: None,
-                    large: false,
-                    no_padding: false,
-                    count: None,
-                },
-                &details.anim,
-                now,
-                body,
-                move |_, cx| {
-                    let _ = weak.update(cx, |page, cx| page.close_details(cx));
-                },
-            ),
-        ))
+        self.details_frame(game.title.clone().into(), body, now, window, cx)
     }
 }
 
@@ -913,6 +1342,9 @@ impl Render for SavesPage {
             if let Some(live) = &view.live {
                 content = content.child(self.progress(live));
             }
+            if let Some(finding) = &view.finding {
+                content = content.child(self.finding(finding, cx));
+            }
             if let Some(error) = view.error.as_ref().filter(|_| view.live.is_none()) {
                 content = content.child(
                     div()
@@ -926,7 +1358,12 @@ impl Render for SavesPage {
             };
             content = content.child(div().flex().child(segmented(
                 "saves-filter",
-                vec![option("all"), option("waiting"), option("missing")],
+                vec![
+                    option("all"),
+                    option("waiting"),
+                    option("missing"),
+                    option("unknown"),
+                ],
                 &self.filter,
                 |page: &mut SavesPage, value, cx| {
                     page.filter = value.to_string().into();
@@ -965,6 +1402,17 @@ impl Render for SavesPage {
                 for (i, game) in games.into_iter().enumerate() {
                     rows.push(self.row(i, game, cx));
                 }
+                if matches!(self.filter.as_ref(), "waiting") {
+                    let suggested = outcome.without_saves.iter().enumerate();
+                    for (i, game) in suggested.filter(|(_, g)| !g.suggested.is_empty()) {
+                        rows.push(self.missing_row(i, game, cx));
+                    }
+                }
+                if self.filter.as_ref() == "unknown" {
+                    for (i, save) in outcome.unknown.iter().take(200).enumerate() {
+                        rows.push(self.unknown_row(i, save, cx));
+                    }
+                }
                 if self.filter.as_ref() == "missing" {
                     for (i, game) in outcome.without_saves.iter().enumerate() {
                         rows.push(self.missing_row(i, game, cx));
@@ -976,6 +1424,7 @@ impl Render for SavesPage {
                     (None, _) => "scanning",
                     (_, "waiting") => "empty_waiting",
                     (_, "missing") => "empty_missing",
+                    (_, "unknown") => "empty_unknown",
                     _ => "empty_all",
                 };
                 rows.push(

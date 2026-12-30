@@ -12,6 +12,7 @@ use hub_discovery::shortcuts;
 
 use crate::engine::{Engine, OnLive, Outcome};
 use crate::model::{Result, read_json, write_json};
+use crate::play::{self, Event};
 use crate::store::{Client, Folder, Rclone, Store, rclone_program};
 
 const MANIFEST_URL: &str =
@@ -33,6 +34,7 @@ pub struct Session {
     manifest: Option<Manifest>,
 }
 
+/// What this device is called, for the user.
 pub fn computer_name() -> String {
     std::env::var("COMPUTERNAME")
         .ok()
@@ -205,7 +207,48 @@ impl Session {
     }
 
     pub fn sync(&mut self, only: Option<&str>, act: bool) -> Result<Outcome> {
-        self.with_engine(|engine| engine.sync(only, act))
+        let outcome = self.with_engine(|engine| engine.sync(only, act))?;
+        if act {
+            // the history is worth less than the saves: it never fails a sync
+            let noted = play::note_sync(&self.folder, &outcome).and_then(|()| {
+                if outcome.offline.is_some() || self.quick {
+                    return Ok(());
+                }
+                play::sync(&self.folder, self.open_store()?.as_ref())
+            });
+            if let Err(error) = noted {
+                let _ = std::fs::write(self.folder.join("timeline.error"), error);
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Only what was played: right after a game.
+    pub fn sync_history(&self) -> Result<()> {
+        play::sync(&self.folder, self.open_store()?.as_ref())
+    }
+
+    /// The user settles a conflict, or brings a version back.
+    pub fn choose(&mut self, game: &str, system: &str, version: Option<&str>) -> Result<()> {
+        self.with_engine(|engine| engine.choose(game, system, version))?;
+        if let Some((title, steam)) = self.game(game) {
+            let _ = play::note(
+                &self.folder,
+                Event {
+                    kind: play::Kind::Chosen,
+                    title,
+                    steam,
+                    detail: if version.is_some() {
+                        "version"
+                    } else {
+                        "local"
+                    }
+                    .into(),
+                    ..Event::now()
+                },
+            );
+        }
+        Ok(())
     }
 
     /// The user says what a found save is: this game's, or not to be synced.

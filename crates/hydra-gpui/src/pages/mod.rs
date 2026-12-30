@@ -13,3 +13,4 @@ pub mod recompilation;
 pub mod saves;
 pub mod settings;
 pub mod shop;
+pub mod timeline;

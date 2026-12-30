@@ -363,7 +363,7 @@ export function Stat({ value, label, color }: { value: number; label: string; co
 }
 
 /** The store's picture of a game, or a gamepad. */
-export function Cover({ game }: { game: Game }) {
+export function Cover({ game }: { game: Pick<Game, "steamId"> }) {
   const [failed, setFailed] = useState(false);
   const box: CSSProperties = {
     width: "72px",

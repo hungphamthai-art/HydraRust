@@ -57,6 +57,9 @@ pub struct Found {
     pub files: Vec<String>,
     /// Sure enough to say so without the user looking for it.
     pub likely: bool,
+    /// Its files are named like a save's.
+    #[serde(default)]
+    pub looks: bool,
     /// The game was seen writing it: no question left.
     pub sure: bool,
 }
@@ -244,6 +247,7 @@ impl Finder {
             .take(8)
             .map(|c| Found {
                 likely: likely(&c),
+                looks: c.reasons.contains(&Reason::LooksLikeSave),
                 sure: likely(&c) && c.confidence == Confidence::High,
                 files: c
                     .files
@@ -359,6 +363,14 @@ pub fn find(session: &mut Session, game: &str, tell: impl Fn(&Finding)) -> Resul
         // many files: the game needs the disk more
         let looking = Instant::now();
         out.places = finder.look();
+        // the user saved because the page said so: what looks like a save
+        // now is it, also in a folder no rule ties to the game
+        if !out.places.iter().any(|p| p.likely)
+            && let Some(first) = out.places.iter_mut().find(|p| p.looks)
+        {
+            first.likely = true;
+        }
+        out.places.sort_by_key(|p| !p.likely);
         pause = LOOK_EVERY.max(looking.elapsed() * 4);
         out.running = running;
         let sure = out.places.iter().any(|p| p.likely);
