@@ -424,6 +424,7 @@ impl HttpDownloader {
                         let mut crew = shared.crew.lock().unwrap();
                         let running = crew.running.len();
                         let before = crew.connections.wanted();
+                        crate::connections::note(&shared.url, crew.receiving);
                         crew.connections.update(Instant::now(), bytes, running, has_work);
                         let wanted = crew.connections.wanted();
                         if wanted != before {

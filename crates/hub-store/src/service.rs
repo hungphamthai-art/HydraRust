@@ -741,6 +741,8 @@ impl Service {
                     "speed": live.map(|p| p.download_speed),
                     "speeds": live.map(|_| &now.speeds),
                     "peak": live.map(|_| now.peak),
+                    "server": live.and_then(|_| hydra_downloads::connections::now()).map(|n| n.0),
+                    "links": live.and_then(|_| hydra_downloads::connections::now()).map(|n| n.1),
                     "seeds": live.map(|p| p.num_seeds),
                     "peers": live.map(|p| p.num_peers),
                     "note": live.and_then(|p| {

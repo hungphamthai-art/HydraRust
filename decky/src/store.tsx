@@ -43,6 +43,8 @@ interface Loading extends StoreGame {
   /** Of the one that loads now. */
   speeds: number[] | null;
   peak: number | null;
+  server: string | null;
+  links: number | null;
   seeds: number | null;
   peers: number | null;
   note: "reconnecting" | "checking" | "metadata" | null;
@@ -492,6 +494,12 @@ function Downloads() {
                     one.way === "Torrent"
                       ? [`${one.seeds ?? 0} / ${one.peers ?? 0}`, "Nguồn chia sẻ / máy nối"]
                       : [size(state?.free ?? 0), "Ổ còn trống"],
+                    ...(one.way !== "Torrent" && one.server
+                      ? ([
+                          [String(one.links ?? 0), "Số kết nối"],
+                          [one.server, "Máy chủ"],
+                        ] as [string, string][])
+                      : []),
                   ]}
                 />
                 <div style={{ height: "11px" }} />

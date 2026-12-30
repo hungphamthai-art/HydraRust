@@ -15,7 +15,7 @@ use hydra_core::repacks::Downloader;
 /// A download starts with its server's limit divided by this.
 const START_DIVISOR: usize = 2;
 /// It never starts with more than this.
-const MOST_AT_FIRST: usize = 8;
+const MOST_AT_FIRST: usize = 4;
 /// Connections to a server whose limit is not known.
 pub const MOST_BY_DEFAULT: usize = 4;
 const MOST_FOR_DEBRID: usize = 12;
@@ -34,7 +34,9 @@ const MAX_TRIES: u32 = 10;
 /// The end of a host name that all servers of a hoster share: `example.com`.
 const SHARED_HOST_LABELS: usize = 2;
 /// How long a server's refusal counts.
-const REFUSAL_LASTS: Duration = Duration::from_secs(10 * 60);
+/// One refused connection at the start once left a whole game to the only one
+/// that got through.
+const REFUSAL_LASTS: Duration = Duration::from_secs(60);
 
 /// The most connections for a file of `downloader`, below what the service
 /// allows or other download managers use with it. Real-Debrid names its own
@@ -96,6 +98,22 @@ fn learn(server: &str, change: impl FnOnce(&mut Known)) {
             .entry(server.to_string())
             .or_default(),
     );
+}
+
+/// The running download's server and how many connections it has, for the
+/// page that shows it.
+static NOW: Mutex<Option<(String, usize)>> = Mutex::new(None);
+
+pub fn note(url: &str, running: usize) {
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    *NOW.lock().unwrap_or_else(PoisonError::into_inner) = Some((host, running));
+}
+
+pub fn now() -> Option<(String, usize)> {
+    NOW.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 // ---- one download
@@ -262,7 +280,7 @@ mod tests {
     fn grows_while_the_server_limits_each_connection() {
         let now = Instant::now();
         let mut c = Connections::new("https://a.capped.test/f", 12, now);
-        assert_eq!(c.wanted(), 6);
+        assert_eq!(c.wanted(), 4);
         run(&mut c, now, 30, 10e6, 1e9);
         assert_eq!(c.wanted(), 12);
         // the next file starts there
@@ -287,13 +305,30 @@ mod tests {
         let now = Instant::now();
         let mut c = Connections::new("https://s1.strict.test/f", 12, now);
         run(&mut c, now, 4, 10e6, 1e9);
-        assert_eq!(c.wanted(), 12);
+        assert_eq!(c.wanted(), 8);
         c.refused(3, true, now);
         assert_eq!(c.wanted(), 3);
-        run(&mut c, now, 300, 10e6, 1e9);
+        run(&mut c, now, 50, 10e6, 1e9);
         assert_eq!(c.wanted(), 3);
         let mut next = Connections::new("https://s2.strict.test/g", 12, now);
         assert_eq!(run(&mut next, now, 30, 10e6, 1e9), 3);
+    }
+
+    #[test]
+    fn a_refusal_at_the_start_does_not_slow_the_whole_download() {
+        let now = Instant::now();
+        let mut c = Connections::new("https://s1.busy.test/f", 16, now);
+        c.refused(1, true, now);
+        assert_eq!(c.wanted(), 1);
+        // the server's answer is a minute old: it is asked again
+        servers()
+            .as_mut()
+            .unwrap()
+            .get_mut("busy.test")
+            .unwrap()
+            .limit = None;
+        run(&mut c, now + REFUSAL_LASTS, 60, 10e6, 1e9);
+        assert_eq!(c.wanted(), 16);
     }
 
     #[test]
