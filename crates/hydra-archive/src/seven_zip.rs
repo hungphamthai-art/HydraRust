@@ -60,6 +60,21 @@ fn failure_message(file: &Path, code: Option<i32>, stderr: &str) -> String {
 /// Ok(true) when 7-Zip finished, else Err.
 /// `on_progress` gets the percentage (0..100).
 pub fn extract(file: &Path, output: &Path, on_progress: &dyn Fn(f64)) -> Result<bool, String> {
+    extract_while(file, output, &|percent| {
+        on_progress(percent);
+        true
+    })
+}
+
+/// What a stopped run ends with.
+pub const STOPPED: &str = "stopped";
+
+/// As [`extract`], until `on_progress` answers false.
+pub fn extract_while(
+    file: &Path,
+    output: &Path,
+    on_progress: &dyn Fn(f64) -> bool,
+) -> Result<bool, String> {
     std::fs::create_dir_all(output).map_err(|e| e.to_string())?;
     log::info!("Extracting {}", file.display());
     let mut command = Command::new(binary());
@@ -74,8 +89,51 @@ pub fn extract(file: &Path, output: &Path, on_progress: &dyn Fn(f64)) -> Result<
         .arg("-spd");
     // 7-Zip asks for a password on stdin otherwise; an empty -p never prompts.
     command.arg("-p");
+    command.current_dir(output);
+    match run(command, on_progress) {
+        Ok(files) => {
+            log::info!("Successfully extracted {} ({files} files)", file.display());
+            Ok(true)
+        }
+        Err((_, text)) if text == STOPPED => Err(text),
+        Err((code, text)) => {
+            log::error!("Extraction error for {}: {}", file.display(), text.trim());
+            Err(failure_message(file, code, &text))
+        }
+    }
+}
+
+/// Packs files and folders that lie in `folder` into `archive`, whose
+/// ending says the format.
+pub fn pack_while(
+    folder: &Path,
+    names: &[String],
+    archive: &Path,
+    on_progress: &dyn Fn(f64) -> bool,
+) -> Result<(), String> {
+    let mut command = Command::new(binary());
     command
-        .current_dir(output)
+        .arg("a")
+        .args(["-y", "-bsp1", "-bb1", "-spd", "-mx=3"])
+        .arg(archive)
+        // no name is taken for an option or a list
+        .args(names.iter().map(|n| format!("./{n}")))
+        .current_dir(folder);
+    run(command, on_progress)
+        .map(|_| ())
+        .map_err(|(code, text)| match text.as_str() {
+            STOPPED => text,
+            _ => format!("7-Zip exit code {code:?}: {}", text.trim()),
+        })
+}
+
+/// Runs 7-Zip to its end: how many files it named, or its exit code and
+/// what it said.
+fn run(
+    mut command: Command,
+    on_progress: &dyn Fn(f64) -> bool,
+) -> Result<usize, (Option<i32>, String)> {
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -87,7 +145,7 @@ pub fn extract(file: &Path, output: &Path, on_progress: &dyn Fn(f64)) -> Result<
     }
     let mut child = command
         .spawn()
-        .map_err(|e| format!("Failed to start 7-Zip: {e}"))?;
+        .map_err(|e| (None, format!("Failed to start 7-Zip: {e}")))?;
     let mut stdout = child.stdout.take().expect("stdout");
     let mut stderr = child.stderr.take().expect("stderr");
     let errors = std::thread::spawn(move || {
@@ -116,24 +174,22 @@ pub fn extract(file: &Path, output: &Path, on_progress: &dyn Fn(f64)) -> Result<
                 .split_once('%')
                 .and_then(|(p, _)| p.trim().parse::<f64>().ok());
             if let Some(value) = percent {
-                on_progress(value);
+                if !on_progress(value) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err((None, STOPPED.into()));
+                }
             } else if line.starts_with("- ") {
                 files += 1;
             }
         }
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let status = child.wait().map_err(|e| (None, e.to_string()))?;
     let error_text = errors.join().unwrap_or_default();
     if status.success() {
-        log::info!("Successfully extracted {} ({files} files)", file.display());
-        return Ok(true);
+        return Ok(files);
     }
-    log::error!(
-        "Extraction error for {}: {}",
-        file.display(),
-        error_text.trim()
-    );
-    Err(failure_message(file, status.code(), &error_text))
+    Err((status.code(), error_text))
 }
 
 fn command() -> Command {

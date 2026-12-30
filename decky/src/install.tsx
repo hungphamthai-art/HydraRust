@@ -38,6 +38,9 @@ const steam = () => (window as any).SteamClient;
 
 // ---- the installers that run: also known after Steam restarted
 
+/** A game no store knows: it only has a name. */
+export const OWN = "own";
+
 const JOBS = "gamehub-installers";
 export function jobs(): Job[] {
   try {
@@ -61,10 +64,23 @@ const gameId = (id: number) => ((BigInt(id >>> 0) << 32n) | 0x02000000n).toStrin
 /** Newest first: GE-Proton10-4 before GE-Proton9-27. */
 const newer = (a: string, b: string) => b.localeCompare(a, undefined, { numeric: true });
 
+export interface Tool {
+  strToolName: string;
+  strDisplayName?: string;
+}
+/** The Protons there are. Steam wants a game's number to answer. */
+export async function protons(id: number): Promise<Tool[]> {
+  try {
+    return ((await steam().Apps.GetAvailableCompatTools(id)) ?? []) as Tool[];
+  } catch {
+    return [];
+  }
+}
+
 async function useProton(id: number): Promise<void> {
   const { Apps } = steam();
   try {
-    const tools: { strToolName: string }[] = (await Apps.GetAvailableCompatTools(id)) ?? [];
+    const tools = await protons(id);
     const names = tools.map((tool) => tool.strToolName);
     const pick =
       names.filter((name) => /^GE-Proton/i.test(name)).sort(newer)[0] ??
@@ -120,10 +136,35 @@ function placeOf(game: StoreGame): number | undefined {
   return app && (window as any).appStore?.GetAppOverviewByAppID?.(app) ? app : undefined;
 }
 
+/** What the user set themselves. */
+export interface Extra {
+  /** The shortcut to change, instead of a new one. */
+  id?: number;
+  /** "": without Proton. */
+  proton?: string;
+  options?: string;
+}
+
+const inSteam = (id: number) => !!(window as any).appStore?.GetAppOverviewByAppID?.(id);
+/** The shortcut that runs this very file. */
+async function sameProgram(program: string): Promise<number | undefined> {
+  const answer = await ask("shortcuts", { path: program }).catch(() => undefined);
+  const runner = shortcutOf(RUNNER_NAME);
+  return (answer?.shortcuts ?? []).map((one: { id: number }) => one.id).find((id: number) => id !== runner && inSteam(id));
+}
+
 /** The game is there: Steam starts it from now on, and what it came in goes. */
-export async function addGame(game: StoreGame, program: string): Promise<void> {
-  const id = await shortcut(game.title, program, placeOf(game));
+export async function addGame(game: StoreGame, program: string, more?: Extra): Promise<void> {
+  // one game, one place in Steam: also when it has another name there
+  const known = more?.id ?? placeOf(game) ?? shortcutOf(game.title) ?? (await sameProgram(program));
+  const id = await shortcut(game.title, program, known, more?.options);
+  if (known && more) steam().Apps.SetShortcutName(id, game.title);
+  if (more?.proton !== undefined) steam().Apps.SpecifyCompatTool(id, more.proton);
   if (game.shop === "steam") await addPictures(id, Number(game.objectId));
+  if (game.shop === OWN) {
+    notify("done", game.title, "Đã lưu vào Steam, chơi được rồi.", game.title);
+    return;
+  }
   setJobs(jobs().filter((one) => one.objectId !== game.objectId));
   const cleaned: Plan = await ask("clean", game).catch((error) => ({ error: String(error) }));
   notify(
@@ -134,34 +175,8 @@ export async function addGame(game: StoreGame, program: string): Promise<void> {
   );
 }
 
-function Programs(props: { game: StoreGame; list: string[]; closeModal?: () => void }) {
-  return (
-    <ModalRoot closeModal={props.closeModal}>
-      <div className={staticClasses.Title}>File nào mở {props.game.title}?</div>
-      <div style={{ fontSize: "13px", margin: "4px 0 10px" }}>File lớn nhất ở trên cùng, thường là đúng.</div>
-      <Rows>
-        {props.list.map((path) => (
-          <DialogButton
-            key={path}
-            style={{ textAlign: "left" }}
-            onClick={async () => {
-              props.closeModal?.();
-              const answer: Plan = await ask("choose", { ...props.game, program: path });
-              if (answer.error) say(props.game.title, explain(answer.error));
-              else await addGame(props.game, path);
-            }}
-          >
-            <div>{path.slice(path.lastIndexOf("/") + 1)}</div>
-            <div style={{ fontSize: "11px", opacity: 0.7, overflowWrap: "anywhere" }}>{folder(path)}</div>
-          </DialogButton>
-        ))}
-      </Rows>
-    </ModalRoot>
-  );
-}
-
 /** A long list goes along with what the stick or the D-pad is on. */
-function Rows({ children, style }: { children: ReactNode; style?: CSSProperties }) {
+export function Rows({ children, style }: { children: ReactNode; style?: CSSProperties }) {
   return (
     <Focusable
       style={{ display: "flex", flexDirection: "column", gap: "6px", maxHeight: "52vh", overflowY: "auto", ...style }}
@@ -172,7 +187,11 @@ function Rows({ children, style }: { children: ReactNode; style?: CSSProperties 
   );
 }
 
-const pick = (game: StoreGame, list: string[]) => showModal(<Programs game={game} list={list} />);
+/** The user says which file is the game: see game.tsx. */
+let pick: (game: StoreGame, list: string[]) => void = () => undefined;
+export function setPicker(own: typeof pick): void {
+  pick = own;
+}
 
 async function runInstaller(game: StoreGame, installer: string, alone?: { to: string; args: string }): Promise<void> {
   const app = await shortcut(game.title, installer, undefined, alone?.args ?? "");
@@ -262,6 +281,11 @@ function Setup(props: { game: StoreGame; installer: string; closeModal?: () => v
   );
 }
 
+export function playShortcut(id: number): void {
+  Navigation.CloseSideMenus();
+  steam().Apps.RunGame(gameId(id), "", -1, 100);
+}
+
 export const openInstaller = (game: StoreGame, installer: string) =>
   showModal(<Setup game={game} installer={installer} />);
 
@@ -270,51 +294,6 @@ export async function runProgram(program: string): Promise<void> {
   const id = await shortcut(RUNNER_NAME, program);
   Navigation.CloseSideMenus();
   steam().Apps.RunGame(gameId(id), "", -1, 100);
-}
-
-interface File {
-  path: string;
-  installer: boolean;
-}
-function Files(props: { game: StoreGame; list: File[]; closeModal?: () => void }) {
-  const run = async ({ path, installer }: File) => {
-    props.closeModal?.();
-    try {
-      if (installer) {
-        openInstaller(props.game, path);
-        return;
-      }
-      const answer: Plan = await ask("choose", { ...props.game, program: path });
-      if (answer.error) say(props.game.title, explain(answer.error));
-      else await addGame(props.game, path);
-    } catch (error) {
-      say(props.game.title, `Không mở được: ${error}`);
-    }
-  };
-  return (
-    <ModalRoot closeModal={props.closeModal}>
-      <div className={staticClasses.Title}>Chọn file của {props.game.title}</div>
-      <Rows style={{ marginTop: "8px" }}>
-        {props.list.map((file) => (
-          <DialogButton key={file.path} style={{ textAlign: "left" }} onClick={() => run(file)}>
-            <div>
-              {file.installer ? "Cài: " : "Chơi luôn: "}
-              {file.path.slice(file.path.lastIndexOf("/") + 1)}
-            </div>
-            <div style={{ fontSize: "11px", opacity: 0.7, overflowWrap: "anywhere" }}>{folder(file.path)}</div>
-          </DialogButton>
-        ))}
-      </Rows>
-    </ModalRoot>
-  );
-}
-
-/** The user picks which file to install from, or to play. */
-export async function chooseFile(game: StoreGame): Promise<void> {
-  const answer: { files?: File[]; error?: string } = await ask("files", game);
-  if (answer.error) say(game.title, explain(answer.error));
-  else if (answer.files?.length) showModal(<Files game={game} list={answer.files} />);
-  else say(game.title, "Bản tải này không có file .exe nào.");
 }
 
 /** Installs a finished download. */

@@ -1,7 +1,8 @@
-import { Focusable } from "@decky/ui";
+import { Focusable, GamepadButton } from "@decky/ui";
+import type { GamepadEvent } from "@decky/ui";
 import { callable } from "@decky/api";
 import { useEffect, useState } from "react";
-import type { CSSProperties, ReactNode } from "react";
+import type { CSSProperties, ReactNode, RefObject } from "react";
 
 import { AMBER, BLUE, GREEN, RED, oneLine } from "./shared";
 import { plain, shortcuts } from "./steamtime";
@@ -30,8 +31,42 @@ export const KIT_CSS = `
 .gh-glow { box-shadow: 0 0 24px -8px var(--gh-accent); }
 `;
 
+// ---- the pad, the same on every page
+
+/** What B, LB and RB do on the page that shows now, where it isn't the usual. */
+export const pad: {
+  /** One step back inside the page; false: there is none, leave it. */
+  back?: () => boolean;
+  tab?: (by: 1 | -1) => void;
+} = {};
+
+/** Rows that LT and RT pass at once. */
+const JUMP = 8;
+
+/** Fast scrolling, and the tabs. */
+export function onPad(event: GamepadEvent, page: RefObject<HTMLDivElement | null>): void {
+  const { button } = event.detail;
+  if (button === GamepadButton.BUMPER_LEFT || button === GamepadButton.BUMPER_RIGHT) {
+    if (!pad.tab) return;
+    pad.tab(button === GamepadButton.BUMPER_RIGHT ? 1 : -1);
+  } else if (button === GamepadButton.TRIGGER_LEFT || button === GamepadButton.TRIGGER_RIGHT) {
+    const rows = [...(page.current?.querySelectorAll<HTMLElement>(".gh-row,.gh-press") ?? [])];
+    const at = rows.findIndex((row) => row.matches(".gh-on,.gpfocus") || row === row.ownerDocument.activeElement);
+    const next = rows[Math.max(0, Math.min(rows.length - 1, at + (button === GamepadButton.TRIGGER_RIGHT ? JUMP : -JUMP)))];
+    next?.focus();
+    next?.scrollIntoView({ block: "center" });
+  } else {
+    return;
+  }
+  event.stopPropagation();
+  event.preventDefault();
+}
+
 export function Press(props: {
   open?: () => void;
+  /** X and Y, with what the foot of the screen says about them. */
+  more?: [run: () => void, name: string];
+  mark?: [run: () => void, name: string];
   className?: string;
   style?: CSSProperties;
   disabled?: boolean;
@@ -48,6 +83,8 @@ export function Press(props: {
       {...(props.first ? { autoFocus: true, preferredFocus: true } : {})}
       onActivate={open ?? (() => undefined)}
       onClick={open}
+      {...(props.more ? { onSecondaryButton: props.more[0], onSecondaryActionDescription: props.more[1] } : {})}
+      {...(props.mark ? { onOptionsButton: props.mark[0], onOptionsActionDescription: props.mark[1] } : {})}
       style={{ opacity: props.disabled ? 0.5 : 1, ...props.style }}
     >
       {props.children}
@@ -114,6 +151,17 @@ export function Button(props: {
 
 /** A choice between a few views. */
 export function Tabs<T extends string>(props: { value: T; options: [T, string][]; change: (value: T) => void }) {
+  useEffect(() => {
+    const own = (by: 1 | -1) => {
+      const at = props.options.findIndex(([value]) => value === props.value) + by;
+      const next = props.options[(at + props.options.length) % props.options.length];
+      props.change(next[0]);
+    };
+    pad.tab = own;
+    return () => {
+      if (pad.tab === own) pad.tab = undefined;
+    };
+  }, [props.value, props.options.length]);
   return (
     <Focusable style={{ display: "flex", gap: "5px" }}>
       {props.options.map(([value, label]) => (
@@ -153,12 +201,19 @@ export function ListRow(props: {
   text?: ReactNode;
   color?: string;
   right?: ReactNode;
+  first?: boolean;
+  chosen?: boolean;
+  more?: [run: () => void, name: string];
+  mark?: [run: () => void, name: string];
 }) {
   return (
     <Press
       className="gh-row"
       open={props.open}
-      style={{ ...line, padding: "10px 12px", borderBottom: `1px solid ${LINE}`, cursor: props.open ? "pointer" : undefined }}
+      first={props.first}
+      more={props.more}
+      mark={props.mark}
+      style={{ ...line, padding: "10px 12px", borderBottom: `1px solid ${LINE}`, ...(props.chosen ? { background: "var(--gh-soft)" } : {}), cursor: props.open ? "pointer" : undefined }}
     >
       {props.left}
       <div style={grow}>

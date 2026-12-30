@@ -4,9 +4,9 @@ import { useEffect, useRef, useState } from "react";
 import { FaArrowLeft, FaCloudUploadAlt } from "react-icons/fa";
 
 import { notify, setNotices, startData, state, useData, useWatch } from "./data";
-import { Press, Text, grow, line } from "./kit";
+import { Press, Text, grow, line, onPad, pad } from "./kit";
+import { Clean } from "./clean";
 import {
-  Clean,
   GamePage,
   GameTrophiesPage,
   Home,
@@ -40,6 +40,7 @@ function Content() {
   const [, setCount] = useState(0);
   const updates = useUpdate();
   const top = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
   const unread = useRef(new Set<number>());
   useData();
   useWatch();
@@ -54,6 +55,8 @@ function Content() {
     }
     show([...trail, page]);
   };
+  // B goes up a folder first, where there is one
+  const step = () => void (pad.back?.() || back());
   const back = () => show(trail.length > 1 ? trail.slice(0, -1) : [HOME]);
   const page = trail[trail.length - 1];
   const at = trail.length + JSON.stringify(page);
@@ -102,7 +105,13 @@ function Content() {
     <div style={{ position: "relative" }}>
       <Behind game={game} />
       <div ref={top} />
-      <Focusable key={at} className="gh" {...(inside ? { onCancelButton: back } : {})}>
+      <Focusable
+        key={at}
+        ref={content}
+        className="gh"
+        onButtonDown={(event) => onPad(event, content)}
+        {...(inside ? { onCancelButton: step } : {})}
+      >
         {inside && (
           <Press first open={back} className="gh-press" style={{ ...line, padding: "8px 12px", background: "transparent" }}>
             <FaArrowLeft style={{ flex: "none" }} />

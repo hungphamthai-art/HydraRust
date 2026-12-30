@@ -20,7 +20,6 @@ import {
   LuTrophy,
 } from "react-icons/lu";
 
-import { CleanModal } from "./clean";
 import { COLORS as LOOKS, lookOf } from "./theme";
 import { removeGame } from "./remove";
 import { plain } from "./steamtime";
@@ -1346,25 +1345,6 @@ export function Stats({ go }: { go: Go }) {
 }
 
 // ---- the rest
-
-export function Clean() {
-  return (
-    <>
-      <Card>
-        <Text size={14} bold wrap>
-          Lấy lại dung lượng từ game đã gỡ
-        </Text>
-        <Text size={12} color={SUB} wrap>
-          Compatdata và shader cache không game nào còn dùng. Save bên trong được đưa lên Drive trước, và bạn chọn từng mục
-          trước khi xóa.
-        </Text>
-      </Card>
-      <Button main icon={<LuBrush />} open={() => showModal(<CleanModal />)}>
-        Xem có thể dọn gì
-      </Button>
-    </>
-  );
-}
 
 const NOTICE: Record<Notice["kind"], [ReactNode, string]> = {
   save: [<LuCloud />, BLUE],

@@ -71,9 +71,8 @@ jobs:
       - name: Cache the dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: hub-windows-${{ hashFiles('Cargo.toml') }}
+          shared-key: hub-windows-v2-${{ hashFiles('Cargo.toml') }}
           cache-bin: false
-          cache-on-failure: true
       - name: Install cargo-about
         env:
           CARGO_ABOUT_SHA256: 9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02
@@ -123,9 +122,8 @@ jobs:
       - name: Cache the dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: hub-linux-${{ hashFiles('Cargo.toml') }}
+          shared-key: hub-linux-v2-${{ hashFiles('Cargo.toml') }}
           cache-bin: false
-          cache-on-failure: true
       - name: Install packaging tools
         env:
           LINUXDEPLOY_SHA256: c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
@@ -167,7 +165,7 @@ jobs:
       - name: Cache the dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: hub-decky-${{ hashFiles('Cargo.toml') }}
+          shared-key: hub-decky-v2-${{ hashFiles('Cargo.toml') }}
           cache-bin: false
       - run: cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.31 -p hub-sync
       - name: The store (built on this Ubuntu, Bazzite's libraries are newer)

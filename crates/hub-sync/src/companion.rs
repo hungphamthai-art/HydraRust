@@ -18,6 +18,7 @@ use walkdir::WalkDir;
 
 use crate::engine::{GameStatus, Outcome, Status, now_ms};
 use crate::finder::{self, Finder};
+use crate::guard;
 use crate::model::{Result, alike, kind_of, read_json, write_json};
 use crate::play::{Event, Games};
 use crate::session::{Session, cached};
@@ -139,7 +140,7 @@ fn names_in(folder: &std::path::Path) -> Vec<String> {
 }
 
 /// A game that saves all the time is sent this often while it runs.
-const SEND_EVERY: Duration = Duration::from_secs(60);
+const SEND_EVERY: Duration = Duration::from_secs(30);
 /// It is done writing.
 const STILL_MS: u64 = 6_000;
 const SEARCH_EVERY: Duration = Duration::from_secs(25);
@@ -255,6 +256,11 @@ impl Companion {
         out
     }
 
+    /// One of them may have closed just now: worth a look soon.
+    pub fn is_closing(&self) -> bool {
+        self.playing.iter().any(|p| p.gone > 0)
+    }
+
     pub fn is_playing(&self) -> bool {
         !self.playing.is_empty()
     }
@@ -335,12 +341,21 @@ impl Companion {
                 .game_id("steam", &steam.unwrap_or_default(), &playing.event.title)
                 .ok()
         });
+        if let Some(game) = &playing.game {
+            guard::expect(&session.folder, game);
+        }
         if playing.is_fresh() {
             tell(&note(Step::Fresh, &playing));
             return playing;
         }
         if !playing.save.as_ref().is_some_and(has_files) {
-            tell(&note(Step::Searching, &playing));
+            // the cloud has one, and this device none
+            let waits = playing
+                .save
+                .as_ref()
+                .is_some_and(|s| s.local_files == 0 && !s.versions.is_empty());
+            let step = if waits { Step::Fresh } else { Step::Searching };
+            tell(&note(step, &playing));
             // this game alone, everywhere it can have written
             playing.found = playing.search(session);
         }

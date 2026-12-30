@@ -211,7 +211,12 @@ fn saves_in_strange_places_are_offered() {
         "x",
     );
     // and one nobody knows
-    put(&user.join("AppData/Local/Zorp/Profiles/Saves/one.sav"), "y");
+    let zorp = user.join("AppData/Local/Zorp/Profiles/Saves/one.sav");
+    put(&zorp, "y");
+    // not the one written last, which would be the shortcut's own
+    let file = fs::File::options().write(true).open(&zorp).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(900))
+        .unwrap();
     put(&user.join("AppData/Local/Microsoft/Saves/one.sav"), "no");
     let seen = deck.sync(cloud.path());
     let known = seen.games.iter().find(|g| g.title == "Known Game");

@@ -13,7 +13,9 @@ use hub_discovery::process;
 use hub_sync::companion::{Arrivals, Companion, Note, Step, sync_games};
 use hub_sync::engine::{Live, Outcome, Phase, Status};
 use hub_sync::finder::{self, Finding, Step as FindStep};
+use hub_sync::guard;
 use hub_sync::model::{read_json, write_json};
+use hub_sync::near::Near;
 use hub_sync::patches;
 use hub_sync::play::{self, Games};
 use hub_sync::session::{Session, cached, default_folder};
@@ -30,6 +32,10 @@ use crate::ui_thread;
 
 const SYNC_EVERY: Duration = Duration::from_secs(10 * 60);
 /// The game's own last writes come first.
+/// A game that seems to be closed is looked at again this soon.
+const SOON: Duration = Duration::from_millis(1_200);
+/// What came from the other device at home is put in place this soon.
+const NEAR_LOOK: Duration = Duration::from_secs(1);
 const AFTER_GAME: Duration = Duration::from_secs(3);
 /// What the other devices sent is looked for this often: it should be here
 /// before the user is.
@@ -69,6 +75,7 @@ struct Shared {
     /// The conflicts already told, so that each is said once.
     told: Mutex<Vec<String>>,
     arrivals: Mutex<Arrivals>,
+    near: Mutex<Option<Arc<Near>>>,
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
@@ -156,11 +163,13 @@ pub fn start(db: Arc<Db>) {
         view: Mutex::new(first),
         told: Mutex::default(),
         arrivals: Mutex::default(),
+        near: Mutex::default(),
     };
     if SHARED.set(shared).is_err() {
         return;
     }
     if let Some(shared) = SHARED.get() {
+        lock(&shared.session).hours_later = true;
         lock(&shared.session).on_live = Some(Arc::new(|live| {
             let live = live.clone();
             change(shared, |v| {
@@ -360,20 +369,33 @@ pub fn scan_trophies() -> Result<usize, String> {
     Ok(news.iter().map(|n| n.trophies.len()).sum())
 }
 
-/// Follows the games that run and syncs what has to be, one game at a time:
-/// see [`Companion`]. Every game is looked at once a day.
-fn keep_watch() {
+/// What the watch has for the thread that syncs.
+enum Todo {
+    Games(Vec<String>),
+    /// Every game: once a day.
+    Everything,
+}
+
+/// Follows the games that run: see [`Companion`]. It has a session of its own,
+/// since a sync of many games takes minutes and a game that starts meanwhile
+/// has to be seen.
+fn watch_games(todo: &std::sync::mpsc::Sender<Todo>) {
     let Some(shared) = SHARED.get() else {
+        return;
+    };
+    let Ok(mut session) = Session::new(shared.folder.clone()) else {
         return;
     };
     let mut companion = Companion::default();
     let mut games = Games::default();
     let mut read: Option<Instant> = None;
-    let mut next = Instant::now();
-    let mut news_next = Instant::now();
     let mut told = trace::News::from_now();
     loop {
-        std::thread::sleep(play::LOOK_EVERY);
+        std::thread::sleep(if companion.is_closing() {
+            SOON
+        } else {
+            play::LOOK_EVERY
+        });
         for entry in told.next(&shared.folder) {
             log::info!(
                 "[Save sync] {}: {:?} {} > {}",
@@ -391,10 +413,10 @@ fn keep_watch() {
         if !now.connected {
             continue;
         }
+        session.near = lock(&shared.near).clone();
         let fresh = read.is_none_or(|t| t.elapsed() > GAMES_AGE);
         if fresh {
-            let list = library(&shared.db);
-            if let Err(error) = lock(&shared.session).set_library(&list) {
+            if let Err(error) = session.set_library(&library(&shared.db)) {
                 log::warn!("[Save sync] library: {error}");
             }
             games = Games::of(&shared.folder, Machine::current());
@@ -404,9 +426,9 @@ fn keep_watch() {
         let Ok(processes) = process::list() else {
             continue;
         };
-        let closed = companion.look(&mut lock(&shared.session), &processes, &games, &tell_game);
+        let closed = companion.look(&mut session, &processes, &games, &tell_game);
         if now.auto {
-            for sent in companion.send(&mut lock(&shared.session)) {
+            for sent in companion.send(&mut session) {
                 match sent {
                     Ok(title) => log::info!("[Save sync] sent while playing: {title}"),
                     Err(error) => log::warn!("[Save sync] while playing: {error}"),
@@ -417,14 +439,74 @@ fn keep_watch() {
         if !due.is_empty() {
             std::thread::sleep(AFTER_GAME);
         }
-        let mut everything = false;
-        if !companion.is_playing() {
-            if fresh {
-                let more = companion.due(&mut lock(&shared.session), &games);
-                everything = more.all;
-                due.extend(more.games);
+        if fresh && !companion.is_playing() {
+            let more = companion.due(&mut session, &games);
+            if more.all {
+                let _ = todo.send(Todo::Everything);
             }
-            if !everything && Instant::now() >= next {
+            due.extend(more.games);
+        }
+        if !due.is_empty() {
+            let _ = todo.send(Todo::Games(due));
+        }
+    }
+}
+
+/// Syncs what the watch says, what other devices sent, and the rest every
+/// ten minutes.
+fn keep_watch() {
+    let Some(shared) = SHARED.get() else {
+        return;
+    };
+    let (tell, todo) = std::sync::mpsc::channel();
+    let watch = std::thread::Builder::new()
+        .name("save-watch".into())
+        .spawn(move || watch_games(&tell));
+    if let Err(error) = watch {
+        log::error!("[Save sync] watch: {error}");
+    }
+    super::power_down::watch(
+        || view().auto && !guard::unsent(&shared_folder()).is_empty(),
+        send_before_off,
+    );
+    // it went off without a word the last time
+    let mut due = guard::unsent(&shared.folder);
+    let mut next = Instant::now();
+    let mut news_next = Instant::now();
+    let mut near_next = Instant::now();
+    loop {
+        let mut everything = false;
+        match todo.recv_timeout(NEAR_LOOK) {
+            Ok(Todo::Games(games)) => due.extend(games),
+            Ok(Todo::Everything) => everything = true,
+            Err(_) => {}
+        }
+        while let Ok(more) = todo.try_recv() {
+            match more {
+                Todo::Games(games) => due.extend(games),
+                Todo::Everything => everything = true,
+            }
+        }
+        let now = view();
+        if !now.connected {
+            continue;
+        }
+        let near = lock(&shared.near).clone();
+        if let Some(near) = &near {
+            due.extend(near.arrived());
+        }
+        if now.auto && near.is_none() && Instant::now() >= near_next {
+            near_next = Instant::now() + SYNC_EVERY;
+            // Windows would ask about a program that others connect to: there
+            // it is the one that connects
+            match lock(&shared.session).meet(cfg!(target_os = "linux")) {
+                Ok(near) => *lock(&shared.near) = Some(near),
+                Err(error) => log::warn!("[Save sync] at home: {error}"),
+            }
+        }
+        // what the game closed with goes first
+        if due.is_empty() && !everything {
+            if Instant::now() >= next {
                 next = Instant::now() + SYNC_EVERY;
                 take_setup(shared);
                 if now.auto {
@@ -433,24 +515,45 @@ fn keep_watch() {
                     share_lists(shared);
                 }
             }
-            if !everything && now.auto && Instant::now() >= news_next {
+            if now.auto && Instant::now() >= news_next {
                 news_next = Instant::now() + NEWS_EVERY;
-                {
-                    match in_session(shared, |s| s.news()) {
-                        Ok(news) => due.extend(news),
-                        Err(error) => log::warn!("[Save sync] {error}"),
-                    }
+                match in_session(shared, |s| s.news()) {
+                    Ok(news) => due.extend(news),
+                    Err(error) => log::warn!("[Save sync] {error}"),
                 }
             }
         }
         due.sort();
         due.dedup();
         if everything {
+            due.clear();
             run(now.auto, None);
         } else if !due.is_empty() {
-            run_some(shared, due, now.auto, None);
+            run_some(shared, std::mem::take(&mut due), now.auto, None);
+            sync_history();
         }
     }
+}
+
+fn shared_folder() -> PathBuf {
+    folder().unwrap_or_default()
+}
+
+/// The computer goes off: what was played goes to the device at home and to
+/// Drive.
+fn send_before_off() {
+    let Some(shared) = SHARED.get() else {
+        return;
+    };
+    let Ok(mut session) = Session::new(shared.folder.clone()) else {
+        return;
+    };
+    session.near = lock(&shared.near).clone();
+    let sent = session.send_unsent();
+    log::info!(
+        "[Save sync] before the computer goes off: {}",
+        sent.join(", ")
+    );
 }
 
 /// What the user should know about the game that runs: over the game, as a
@@ -928,8 +1031,12 @@ pub fn set_auto(auto: bool) {
 }
 
 /// Takes the saves of a Ludusavi backup, a .zip, for the games that have
-/// none, and syncs them. Blocking.
-pub fn import(file: &std::path::Path) -> Result<hub_sync::import::Imported, String> {
+/// none, and syncs them; or the save of the game `only`, beside what it has.
+/// Blocking.
+pub fn import(
+    file: &std::path::Path,
+    only: Option<&str>,
+) -> Result<hub_sync::import::Imported, String> {
     let shared = SHARED.get().ok_or("no folder")?;
     let folder = shared.folder.join("import-backup");
     let _ = std::fs::remove_dir_all(&folder);
@@ -939,7 +1046,18 @@ pub fn import(file: &std::path::Path) -> Result<hub_sync::import::Imported, Stri
         .and_then(|f| zip::ZipArchive::new(f).map_err(|e| e.to_string()))
         // names that lead out of the folder are refused
         .and_then(|mut zip| zip.extract(&folder).map_err(|e| e.to_string()));
-    let done = unpacked.and_then(|()| in_session(shared, |s| s.import(&folder)));
+    let done = unpacked.and_then(|()| {
+        let mut session = Session::new(shared.folder.clone())?;
+        for _ in 0..BUSY_RETRIES * 6 {
+            match session.import(&folder, only) {
+                Err(error) if error.starts_with("busy:") => {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                done => return done,
+            }
+        }
+        Err("busy:".into())
+    });
     let _ = std::fs::remove_dir_all(&folder);
     let done = done?;
     if !done.added.is_empty() {
@@ -997,6 +1115,8 @@ pub fn disconnect() {
 pub fn explain(error: &str) -> gpui::SharedString {
     let key = if error.starts_with("not-connected") {
         "error_not_connected"
+    } else if error == "broken-save" {
+        "error_broken"
     } else if error.starts_with("no-backup") {
         "error_no_backup"
     } else if error.contains("choose-folder") {

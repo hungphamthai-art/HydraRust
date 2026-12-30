@@ -3681,14 +3681,19 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
+ "flate2",
  "hub-discovery",
  "hydra-achievement-files",
+ "if-addrs",
+ "ring",
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha2 0.10.9",
  "tempfile",
  "uuid",
  "walkdir",
+ "zbus 5.19.0",
 ]
 
 [[package]]

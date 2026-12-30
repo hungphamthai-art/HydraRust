@@ -16,16 +16,21 @@ use hub_discovery::scan::{
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    FORMAT, History, Own, Place, Result, SavedFile, State, Version, account_in, accounts, fit,
-    for_accounts, is_account, is_safe_id, is_safe_relative, keys, read_json, same_files,
+    FORMAT, History, Own, PACKED, Place, Result, SavedFile, State, Version, account_in, accounts,
+    fit, for_accounts, is_account, is_safe_id, is_safe_relative, keys, read_json, same_files,
     write_json,
 };
+use crate::near;
+use crate::pack;
 use crate::place::{self, NewFile};
 use crate::store::Store;
 use crate::trace::{self, What};
 
-const VERSIONS: &str = "versions";
-const BLOBS: &str = "blobs";
+pub(crate) const VERSIONS: &str = "versions";
+pub(crate) const BLOBS: &str = "blobs";
+/// Old versions wait this long to be cleared away: it is no part of a save
+/// that is on its way.
+const THIN_EVERY_MS: u64 = 60 * 60 * 1000;
 /// How long a save must stay as it is before it is read.
 const QUIET: Duration = Duration::from_millis(1_500);
 
@@ -216,6 +221,8 @@ pub struct Engine<'a> {
     /// The game runs, and its save is sent all the same: nothing is put in
     /// its place.
     pub while_playing: bool,
+    /// The other devices at home.
+    pub near: Option<std::sync::Arc<near::Near>>,
     /// Old versions are somebody else's to clear away.
     pub keep_all: bool,
     /// When a version was made, if not now: it comes from a backup.
@@ -243,6 +250,37 @@ fn system_of(os: Os) -> &'static str {
 
 fn key(game: &str, system: &str) -> String {
     format!("{game}/{system}")
+}
+
+/// A file of the save that had something in it and now is empty, or nothing
+/// but zeros: the computer went off while it was written. It is never sent
+/// over a good one.
+fn looks_broken(local: &Local, before: &[SavedFile]) -> bool {
+    use std::io::Read;
+    let is_nothing = |path: &Path| -> bool {
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut part = vec![0; 64 * 1024];
+        loop {
+            match file.read(&mut part) {
+                Ok(0) => return true,
+                Ok(read) if part[..read].iter().all(|b| *b == 0) => {}
+                _ => return false,
+            }
+        }
+    };
+    local.files.iter().any(|file| {
+        before.iter().any(|old| {
+            old.place == file.place
+                && old.relative == file.relative
+                && old.hash != file.hash
+                && old.size > 0
+        }) && local
+            .paths
+            .get(&(file.place.clone(), file.relative.clone()))
+            .is_some_and(|path| is_nothing(path))
+    })
 }
 
 /// Steam's own files, which an earlier version took for saves.
@@ -281,6 +319,7 @@ impl<'a> Engine<'a> {
             on_live: None,
             watch_processes: false,
             while_playing: false,
+            near: None,
             keep_all: false,
             made_ms: None,
             new_for: Duration::from_secs(3 * 60 * 60),
@@ -1027,16 +1066,10 @@ impl<'a> Engine<'a> {
                         .path()
                         .file_stem()
                         .map(|s| s.to_string_lossy().to_string());
-                    let valid = version.format == FORMAT
+                    let valid = version.is_valid()
                         && version.game == game
                         && version.system == folder
-                        && is_safe_id(&version.id)
-                        && named.as_deref() == Some(&version.id)
-                        && version.files.iter().all(|f| {
-                            is_safe_relative(&f.relative)
-                                && f.hash.len() == 64
-                                && f.hash.bytes().all(|b| b.is_ascii_hexdigit())
-                        });
+                        && named.as_deref() == Some(&version.id);
                     if valid {
                         out.entry(key(&game, &folder))
                             .or_default()
@@ -1100,6 +1133,9 @@ impl<'a> Engine<'a> {
             };
         }
         let base_files = base.map_or_else(Vec::new, |b| fit(&b.files, files));
+        if local.is_some_and(|l| looks_broken(l, &base_files)) {
+            return (Status::Conflict, Some("broken-save".into()));
+        }
         // it saves somewhere else since another copy of it is installed
         if self.state.moved_now.contains(game) {
             return (Status::Conflict, Some("new-install".into()));
@@ -1244,21 +1280,56 @@ impl<'a> Engine<'a> {
                 })
                 .map(|l| l.portable.clone())
                 .collect(),
+            packed: true,
             files: local.files.clone(),
         };
         let outbox = self.folder.join("outbox");
         let _ = std::fs::remove_dir_all(&outbox);
         let blobs = outbox.join(BLOBS);
         std::fs::create_dir_all(&blobs).map_err(|e| e.to_string())?;
+        // what a version in the cloud has is there already
+        let there: BTreeSet<String> = self
+            .histories()
+            .get(key)
+            .map(|history| {
+                let kept = history.kept();
+                history
+                    .versions
+                    .values()
+                    .filter(|v| kept.contains(v.id.as_str()))
+                    .filter(|v| !self.state.thinned.contains(&v.id))
+                    .flat_map(Version::stored)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let new = outbox.join("new");
+        std::fs::create_dir_all(&new).map_err(|e| e.to_string())?;
         for file in &local.files {
             let path = &local.paths[&(file.place.clone(), file.relative.clone())];
-            let copy = blobs.join(&file.hash);
-            std::fs::copy(path, &copy).map_err(|e| format!("{}: {e}", path.display()))?;
-            if hash_file(&copy).map_err(|e| e.to_string())? != file.hash {
+            let name = format!("{}{PACKED}", file.hash);
+            let copy = blobs.join(&name);
+            if copy.exists() {
+                continue;
+            }
+            // hashed again as it is read: the game may be writing
+            if pack::pack(path, &copy).map_err(|e| format!("{}: {e}", path.display()))? != file.hash
+            {
                 return Err(format!("{} changed during the upload", path.display()));
             }
+            if !there.contains(&name) {
+                std::fs::copy(&copy, new.join(&name)).map_err(|e| e.to_string())?;
+            }
         }
-        self.store.push(&blobs, BLOBS)?;
+        let sent = std::thread::scope(|scope| {
+            // to the other device at home at the same time: it goes on with
+            // it if this one is switched off now
+            if let Some(near) = &self.near {
+                let (version, blobs) = (&version, &blobs);
+                scope.spawn(move || near.offer(version, blobs));
+            }
+            self.store.push_new(&new, BLOBS)
+        });
+        sent?;
         self.publish(&version)?;
         self.state.base.insert(key.into(), version.id.clone());
         self.settle(key, local.prefix.clone());
@@ -1281,7 +1352,7 @@ impl<'a> Engine<'a> {
             // a part that is still on its way may change what counts
             let kept = history.is_complete().then(|| history.kept());
             for version in history.versions.values() {
-                let hashes = version.files.iter().map(|f| f.hash.clone());
+                let hashes = version.stored();
                 if kept
                     .as_ref()
                     .is_none_or(|k| k.contains(version.id.as_str()))
@@ -1296,6 +1367,7 @@ impl<'a> Engine<'a> {
         let gone: Vec<String> = old.difference(&needed).cloned().collect();
         self.store.bin(BLOBS, &gone)?;
         self.state.thinned.extend(done);
+        self.state.thinned_ms = now_ms();
         let backups = std::fs::read_dir(self.folder.join("backups"));
         for game in backups.into_iter().flatten().flatten() {
             place::keep_last(&game.path(), crate::model::KEPT);
@@ -1360,7 +1432,7 @@ impl<'a> Engine<'a> {
         let versions = outbox.join(VERSIONS);
         let name = format!("{}/{}/{}.json", version.game, version.system, version.id);
         write_json(&versions.join(&name), version)?;
-        self.store.push(&versions, VERSIONS)?;
+        self.store.push_new(&versions, VERSIONS)?;
         write_json(&self.cloud_folder().join(&name), version)?;
         let _ = std::fs::remove_dir_all(&outbox);
         Ok(())
@@ -1543,10 +1615,7 @@ impl<'a> Engine<'a> {
 
         let staging = self.folder.join("inbox");
         let _ = std::fs::remove_dir_all(&staging);
-        let mut names: Vec<String> = version.files.iter().map(|f| f.hash.clone()).collect();
-        names.sort();
-        names.dedup();
-        self.store.fetch(BLOBS, &names, &staging)?;
+        self.fetch(version, &staging)?;
         let files: Vec<NewFile> = version
             .files
             .iter()
@@ -1617,6 +1686,32 @@ impl<'a> Engine<'a> {
         self.state.moved_now.remove(game);
         self.state.asked.remove(game);
         self.save_state()
+    }
+
+    /// A version's files, by hash, in `to`: from the other device at home when
+    /// it has sent them, else from the cloud.
+    fn fetch(&self, version: &Version, to: &Path) -> Result<()> {
+        std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+        let mut names = version.stored();
+        let near = near::blobs(&self.folder);
+        names.retain(|name| std::fs::copy(near.join(name), to.join(name)).is_err());
+        if !names.is_empty() {
+            self.store.fetch(BLOBS, &names, to)?;
+        }
+        if version.packed {
+            for file in &version.files {
+                let target = to.join(&file.hash);
+                if !target.exists() {
+                    pack::unpack(
+                        &to.join(format!("{}{PACKED}", file.hash)),
+                        &target,
+                        file.size,
+                    )
+                    .map_err(|e| format!("damaged download: {e}"))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn tell(&self, live: &Live) {
@@ -1919,8 +2014,9 @@ impl<'a> Engine<'a> {
         }
         if act
             && !self.keep_all
+            && !self.while_playing
             && outcome.offline.is_none()
-            && (only.is_none() || !outcome.uploaded.is_empty())
+            && (only.is_none() || self.state.thinned_ms + THIN_EVERY_MS < now_ms())
         {
             // the saves are safe: this can wait for the next time
             if let Err(error) = self.thin() {
@@ -1966,6 +2062,27 @@ impl<'a> Engine<'a> {
             .filter(|(game, files)| before.get(game) != Some(files))
             .map(|(game, _)| game)
             .collect())
+    }
+
+    /// This device's save beside what the cloud has, which it neither came
+    /// from nor replaces: the user chooses between them. Whether it is new.
+    pub fn add_beside(&mut self, game: &str, system: &str) -> Result<bool> {
+        let key = key(game, system);
+        let report = scan(self.machine, self.manifest);
+        self.forget_known_folders(&report.detections);
+        let mut local = self.local(report.detections, Some(game));
+        let here = local.remove(&key).ok_or("there is no save in it")?;
+        let histories = self.histories();
+        let known = histories.get(&key).is_some_and(|history| {
+            let kept = history.kept();
+            history.versions.values().any(|v| {
+                kept.contains(v.id.as_str()) && same_files(&fit(&v.files, &here.files), &here.files)
+            })
+        });
+        if known {
+            return Ok(false);
+        }
+        self.upload(&key, &here, Vec::new()).map(|_| true)
     }
 
     /// The user's choice: this device's save (`None`) or a version. Every

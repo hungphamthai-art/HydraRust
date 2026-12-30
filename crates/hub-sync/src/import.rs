@@ -234,13 +234,15 @@ fn lay_out(game: &Path, mapping: &Mapping, to: &Path) -> Result<Computer> {
 }
 
 /// `has`: the games with a save on this device, whether it is synced or not.
-/// `work` is a folder for this alone; it is gone afterwards.
+/// `only`: this game alone, also when it has a save: the user chooses between
+/// the two then. `work` is a folder for this alone; it is gone afterwards.
 pub fn import(
     backup: &Path,
     work: &Path,
     store: &dyn Store,
     manifest: &Manifest,
     has: &dyn Fn(&str) -> bool,
+    only: Option<&str>,
 ) -> Result<Imported> {
     let mut found: Vec<PathBuf> = WalkDir::new(backup)
         .max_depth(4)
@@ -263,7 +265,9 @@ pub fn import(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let Ok(mapping) = read else {
-            out.failed.push(shown);
+            if only.is_none() {
+                out.failed.push(shown);
+            }
             continue;
         };
         let title = mapping.name.clone();
@@ -276,11 +280,16 @@ pub fn import(
             .and_then(|n| manifest.by_steam(n))
             .or_else(|| manifest.by_name(&title));
         let Some(known) = at.map(|at| &manifest.games[at]) else {
-            out.failed.push(title);
+            if only.is_none() {
+                out.failed.push(title);
+            }
             continue;
         };
         let game = game_uuid(known);
-        if has(&game) {
+        if only.is_some_and(|only| only != game) {
+            continue;
+        }
+        if only.is_none() && has(&game) {
             out.kept.push(title);
             continue;
         }
@@ -293,6 +302,7 @@ pub fn import(
             &game,
             store,
             manifest,
+            only.is_some(),
         );
         let _ = std::fs::remove_dir_all(&place);
         match done {
@@ -308,9 +318,13 @@ pub fn import(
         }
     }
     let _ = std::fs::remove_dir_all(work);
+    if only.is_some() && out == Imported::default() {
+        return Err("no-backup: this game isn't in it".into());
+    }
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Whether the game's save was taken; `None`: there is none.
 fn one(
     folder: &Path,
@@ -320,6 +334,7 @@ fn one(
     game: &str,
     store: &dyn Store,
     manifest: &Manifest,
+    beside: bool,
 ) -> Result<Option<bool>> {
     let computer = place.join("computer");
     let Computer {
@@ -357,7 +372,9 @@ fn one(
         .filter(|when| *when > 0)
         .map(|when| when.min(now_ms()));
     let mut outcome = engine.sync(Some(game), true)?;
-    if outcome.offline.is_none() && outcome.games.is_empty() {
+    // the cloud may have one where no rule finds this one
+    let unseen = beside && outcome.games.iter().all(|g| g.local_files == 0);
+    if outcome.offline.is_none() && (outcome.games.is_empty() || unseen) {
         let places = places_in(&files, &computer);
         if places.is_empty() {
             return Ok(None);
@@ -374,6 +391,10 @@ fn one(
     let Some(seen) = outcome.games.first() else {
         return Ok(None);
     };
+    if beside && !seen.versions.is_empty() {
+        let system = seen.system.clone();
+        return engine.add_beside(game, &system).map(Some);
+    }
     match &seen.message {
         Some(message) if seen.versions.is_empty() => Err(message.clone()),
         _ if seen.versions.is_empty() => Ok(None),

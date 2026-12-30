@@ -23,6 +23,10 @@ pub trait Store {
     /// Uploads everything in the folder `from` below `to`; what is there
     /// already stays.
     fn push(&self, from: &Path, to: &str) -> Result<()>;
+    /// As `push`, for a few files that are new: the folder isn't read.
+    fn push_new(&self, from: &Path, to: &str) -> Result<()> {
+        self.push(from, to)
+    }
     /// As `pull`, for files that change: a different one is replaced. The
     /// folder `except` below `from` is left out.
     fn pull_changed(&self, from: &str, to: &Path, except: &str) -> Result<()>;
@@ -481,6 +485,18 @@ impl Store for Rclone {
         let target = format!("{}/{to}", self.root);
         self.run(&["copy", "--checksum", &from.to_string_lossy(), &target])
             .map(|_| ())
+    }
+
+    fn push_new(&self, from: &Path, to: &str) -> Result<()> {
+        let target = format!("{}/{to}", self.root);
+        self.run(&[
+            "copy",
+            "--no-traverse",
+            "--ignore-existing",
+            &from.to_string_lossy(),
+            &target,
+        ])
+        .map(|_| ())
     }
 
     fn pull_changed(&self, from: &str, to: &Path, except: &str) -> Result<()> {

@@ -207,16 +207,22 @@ fn sign_in() {
 }
 
 /// The saves of a Ludusavi backup, for the games that have none.
-fn ask_import(cx: &mut App) {
+fn ask_import(only: Option<String>, cx: &mut App) {
+    let one = only.is_some();
     modal::confirm(
         Confirm::new(
             t("import"),
-            t("import_text"),
+            t(if one {
+                "import_one_text"
+            } else {
+                "import_text"
+            }),
             t("import_choose"),
             t("cancel"),
             false,
-            |_, _| {
+            move |_, _| {
                 let title = app::tr_string("hub_saves.import_choose");
+                let only = only.clone();
                 ui_thread::spawn(
                     "import-saves",
                     move || {
@@ -225,13 +231,23 @@ fn ask_import(cx: &mut App) {
                             .add_filter("Zip", &["zip"])
                             .pick_file()
                     },
-                    |file, cx| {
+                    move |file, cx| {
                         let Some(file) = file else { return };
                         toast::success(t("import_working"), cx);
                         ui_thread::spawn(
                             "import-saves",
-                            move || hub_sync::import(&file),
-                            |done, cx| match done {
+                            move || hub_sync::import(&file, only.as_deref()),
+                            move |done, cx| match done {
+                                Ok(done) if one => {
+                                    let text = if !done.added.is_empty() {
+                                        "import_one_done"
+                                    } else if !done.kept.is_empty() {
+                                        "import_one_known"
+                                    } else {
+                                        "import_one_empty"
+                                    };
+                                    toast::success(t(text), cx);
+                                }
                                 Ok(done) => toast::success(
                                     tr_with(
                                         "hub_saves.import_done",
@@ -381,7 +397,7 @@ impl SavesPage {
                 .child(
                     button("saves-import", ButtonTheme::Outline)
                         .label(t("import"))
-                        .on_click(|_, _, cx| ask_import(cx)),
+                        .on_click(|_, _, cx| ask_import(None, cx)),
                 )
                 .child(
                     button("saves-setup", ButtonTheme::Outline)
@@ -1421,6 +1437,7 @@ impl SavesPage {
             }
         }
         let (confirm_id, ignore_id) = (game.game.clone(), game.game.clone());
+        let backup_id = game.game.clone();
         let places = self.places_editor(&game.game, &game.places, cx);
         let copies = self.copy_rows(game, cx);
         let traces = self.trace_rows(game, cx);
@@ -1436,6 +1453,17 @@ impl SavesPage {
                         .label(t("confirm_game"))
                         .on_click(cx.listener(move |page: &mut SavesPage, _, _, cx| {
                             hub_sync::link(confirm_id.clone(), true);
+                            page.close_details(cx);
+                        })),
+                )
+            })
+            .when(!unlinked, |d| {
+                d.child(
+                    button("saves-from-backup", ButtonTheme::Outline)
+                        .glyph("download", 16.)
+                        .label(t("import_one"))
+                        .on_click(cx.listener(move |page: &mut SavesPage, _, _, cx| {
+                            ask_import(Some(backup_id.clone()), cx);
                             page.close_details(cx);
                         })),
                 )

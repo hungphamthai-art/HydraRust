@@ -380,12 +380,19 @@ fn a_damaged_or_hostile_cloud_changes_nothing() {
             .files["a"]
             .clone()
     };
-    let blob = w.store.0.join("blobs").join(&better);
-    fs::write(&blob, "bettex").unwrap();
+    let blob = w.store.0.join("blobs").join(format!("{better}.gz"));
+    let good = fs::read(&blob).unwrap();
+    let raw = w.store.0.join("raw");
+    fs::write(&raw, "bettex").unwrap();
+    hub_sync::pack::pack(&raw, &blob).unwrap();
     let broken = w.deck.sync(&w.store);
     assert_eq!(elden(&broken).status, Status::Blocked);
     assert_eq!(w.deck.read("ER0000.sl2").as_deref(), Some("good"));
-    fs::write(&blob, "better").unwrap();
+    // one that would fill the disk isn't unpacked
+    fs::write(&raw, "0".repeat(5_000_000)).unwrap();
+    hub_sync::pack::pack(&raw, &blob).unwrap();
+    assert_eq!(elden(&w.deck.sync(&w.store)).status, Status::Blocked);
+    fs::write(&blob, &good).unwrap();
     assert_eq!(w.deck.sync(&w.store).restored, ["ELDEN RING"]);
 
     // a version that points outside its folder is not a version
@@ -751,9 +758,11 @@ fn a_save_goes_to_the_account_the_game_uses_here() {
     let seen = war(&deck.sync(&store));
     assert_eq!(seen.status, Status::Synced, "{seen:#?}");
     let blobs = fs::read_dir(cloud.path().join("blobs")).unwrap();
-    let kept = blobs
-        .flatten()
-        .any(|b| fs::read_to_string(b.path()).unwrap() == "a new start");
+    let kept = blobs.flatten().any(|b| {
+        let text = root_of(&deck).join("text");
+        hub_sync::pack::unpack(&b.path(), &text, "a new start".len() as u64).is_ok()
+            && fs::read_to_string(text).unwrap() == "a new start"
+    });
     assert!(kept);
 
     // one that is no new folder any more is asked about
@@ -835,4 +844,50 @@ fn sent_while_playing_and_only_four_are_kept() {
         assert!(seen.restored.is_empty() && seen.uploaded.is_empty());
     });
     assert_eq!(deck.read("ER0000.sl2").as_deref(), Some("three 2"));
+}
+
+fn root_of(device: &Device) -> PathBuf {
+    device.root.path().to_path_buf()
+}
+
+/// The computer went off while the game wrote: what is left is nothing but
+/// zeros, and never replaces a good save.
+#[test]
+fn a_save_cut_off_while_written_is_not_sent() {
+    let cloud = TempDir::new().unwrap();
+    let store = Folder(cloud.path().into());
+    let deck = Device::new(false);
+    deck.write("ER0000.sl2", "80 hours");
+    assert_eq!(deck.sync(&store).uploaded, ["ELDEN RING"]);
+    for broken in ["", "\0\0\0\0\0\0\0\0"] {
+        deck.write("ER0000.sl2", broken);
+        let seen = elden(&deck.sync(&store)).clone();
+        assert_eq!(seen.status, Status::Conflict);
+        assert_eq!(seen.message.as_deref(), Some("broken-save"));
+        assert_eq!(seen.versions.len(), 1);
+    }
+    let seen = elden(&deck.sync(&store)).clone();
+    deck.choose(&store, &seen, Some(&seen.versions[0].id));
+    assert_eq!(deck.read("ER0000.sl2").as_deref(), Some("80 hours"));
+}
+
+/// Thirty megabytes of nothing with a few letters in them are a few bytes in
+/// the cloud, and the same file again on the other device.
+#[test]
+fn an_empty_save_costs_nothing_to_send() {
+    let cloud = TempDir::new().unwrap();
+    let store = Folder(cloud.path().into());
+    let (deck, pc) = (Device::new(false), Device::new(true));
+    let mut text = "\0".repeat(30_000_000);
+    text.push_str("80 hours");
+    deck.write("ER0000.sl2", &text);
+    assert_eq!(deck.sync(&store).uploaded, ["ELDEN RING"]);
+    let size: u64 = fs::read_dir(cloud.path().join("blobs"))
+        .unwrap()
+        .flatten()
+        .map(|b| b.metadata().unwrap().len())
+        .sum();
+    assert!(size < 200_000, "{size}");
+    assert_eq!(pc.sync(&store).restored, ["ELDEN RING"]);
+    assert!(pc.read("ER0000.sl2") == Some(text));
 }

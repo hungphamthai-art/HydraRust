@@ -1,8 +1,9 @@
 //! One device's sync, put together: the game list, this computer with the
 //! Hydra library, Google Drive, and the engine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hub_discovery::machine::{LibraryGame, Machine};
@@ -13,8 +14,10 @@ use hub_discovery::shortcuts;
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{Engine, OnLive, Outcome, now_ms};
-use crate::model::{Result, read_json, write_json};
+use crate::engine::{BLOBS, Engine, OnLive, Outcome, Status, VERSIONS, now_ms};
+use crate::guard;
+use crate::model::{Result, State, read_json, write_json};
+use crate::near::{self, Near};
 use crate::play::{self, Event};
 use crate::store::{Client, Folder, Rclone, Store, rclone_program};
 use crate::trophies;
@@ -35,6 +38,11 @@ pub struct Session {
     pub quick: bool,
     /// Told how a sync goes on.
     pub on_live: Option<OnLive>,
+    /// The other devices at home, see [`Near`].
+    pub near: Option<Arc<Near>>,
+    /// The hours are sent by the caller, after it told the user about the
+    /// save.
+    pub hours_later: bool,
     manifest: Option<Manifest>,
 }
 
@@ -95,6 +103,8 @@ impl Session {
             name: None,
             quick: false,
             on_live: None,
+            near: None,
+            hours_later: false,
             manifest: None,
         })
     }
@@ -244,6 +254,7 @@ impl Session {
             process::list()?,
         )?;
         engine.on_live.clone_from(&self.on_live);
+        engine.near.clone_from(&self.near);
         engine.watch_processes = true;
         if let Some(name) = &self.name {
             engine.state.device_name = name.clone();
@@ -253,9 +264,84 @@ impl Session {
         work(&mut engine)
     }
 
+    /// Every place a save is in on this device, also of a game that isn't
+    /// synced: nothing there may be thrown away.
+    pub fn save_places(&mut self) -> Result<Vec<PathBuf>> {
+        let machine = self.machine()?;
+        let manifest = self.manifest.as_ref().ok_or("no game list")?;
+        let state: State = read_json(&self.folder.join("state.json"))?.unwrap_or_default();
+        let mut out: Vec<PathBuf> = hub_discovery::scan::scan(&machine, manifest)
+            .detections
+            .into_iter()
+            .flat_map(|d| d.locations)
+            .map(|l| l.path)
+            .collect();
+        for places in [&state.folders, &state.suggested] {
+            out.extend(places.values().flatten().cloned());
+        }
+        let seen = cached(&self.folder).outcome;
+        out.extend(seen.games.into_iter().flat_map(|g| g.places));
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
     /// The games other devices sent something of.
     pub fn news(&mut self) -> Result<Vec<String>> {
+        near::relay(&self.folder, self.open_store()?.as_ref())?;
         self.with_engine(|engine| engine.news())
+    }
+
+    /// Finds the user's other devices at home, and is found by them. `key`:
+    /// see [`near::key`]; without the internet the one known from before.
+    pub fn meet(&mut self, listen: bool) -> Result<Arc<Near>> {
+        let key = near::key(&self.folder, self.open_store()?.as_ref())
+            .or_else(|e| near::known_key(&self.folder).ok_or(e))?;
+        if let Some(near) = &self.near {
+            near.set_key(key);
+            return Ok(near.clone());
+        }
+        let device = play::early_device_id(&self.folder)
+            .or_else(|| {
+                let state: Option<State> = read_json(&self.folder.join("state.json")).ok()?;
+                state.map(|s| s.device_id).filter(|id| !id.is_empty())
+            })
+            .ok_or("this device has no name yet")?;
+        let near = Near::start(&self.folder, &device, key, listen, near::PORT);
+        self.near = Some(near.clone());
+        Ok(near)
+    }
+
+    /// The computer goes off, or this program does: what was played goes out
+    /// now. What doesn't make it is sent at the next start.
+    pub fn send_unsent(&mut self) -> Vec<String> {
+        self.quick = true;
+        let begun = std::time::Instant::now();
+        let mut sent = Vec::new();
+        for game in guard::unsent(&self.folder) {
+            loop {
+                let outcome = self.with_engine(|engine| {
+                    engine.while_playing = true;
+                    engine.sync(Some(&game), true)
+                });
+                match outcome {
+                    // another sync is at it, and may be done in a moment
+                    Err(error)
+                        if error.starts_with("busy:")
+                            && begun.elapsed() < Duration::from_secs(4) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    Err(_) => break,
+                    Ok(outcome) => {
+                        sent.extend(outcome.uploaded.iter().cloned());
+                        break;
+                    }
+                }
+            }
+        }
+        self.quick = false;
+        sent
     }
 
     /// Remembers what was found, so that no page has to look again.
@@ -300,6 +386,11 @@ impl Session {
     pub fn sync(&mut self, only: Option<&str>, act: bool) -> Result<Outcome> {
         let outcome = self.with_engine(|engine| engine.sync(only, act))?;
         self.remember(&outcome, only)?;
+        for game in outcome.games.iter().filter(|_| act) {
+            if game.status == Status::Synced {
+                guard::settled(&self.folder, &game.game);
+            }
+        }
         if act {
             // the history is worth less than the saves: it never fails a sync
             // its numbers were just written
@@ -319,7 +410,7 @@ impl Session {
             let noted = scanned
                 .and_then(|_| play::note_sync(&self.folder, &outcome))
                 .and_then(|()| {
-                    if outcome.offline.is_some() || self.quick {
+                    if outcome.offline.is_some() || self.quick || self.hours_later {
                         return Ok(());
                     }
                     play::sync(&self.folder, self.open_store()?.as_ref()).map(|_| ())
@@ -349,8 +440,8 @@ impl Session {
     }
 
     /// Takes the saves of a Ludusavi backup, unpacked in `backup`, for the
-    /// games that have none here or in the cloud.
-    pub fn import(&mut self, backup: &Path) -> Result<crate::import::Imported> {
+    /// games that have none here or in the cloud; or `only` this game's.
+    pub fn import(&mut self, backup: &Path, only: Option<&str>) -> Result<crate::import::Imported> {
         let store = self.open_store()?;
         // what is here now, also what isn't synced
         let here = self.sync(None, false)?;
@@ -365,9 +456,31 @@ impl Session {
         let work = self.folder.join("import");
         let _ = std::fs::remove_dir_all(&work);
         let manifest = self.manifest.as_ref().ok_or("no game list")?;
-        let done = crate::import::import(backup, &work, store.as_ref(), manifest, &has);
+        // all of it here first, and then to the cloud in one go: one game
+        // after the other takes minutes
+        let cloud = work.join("cloud");
+        std::fs::create_dir_all(&cloud).map_err(|e| e.to_string())?;
+        let known = Folder(self.folder.join("cloud"));
+        // nothing was ever sent: nothing is known
+        std::fs::create_dir_all(&known.0).map_err(|e| e.to_string())?;
+        known.pull(VERSIONS, &cloud.join(VERSIONS))?;
+        let before = versions_in(&cloud.join(VERSIONS));
+        let here = Folder(cloud.clone());
+        let done = crate::import::import(backup, &work.join("games"), &here, manifest, &has, only)?;
+        let new = work.join("new");
+        for name in versions_in(&cloud.join(VERSIONS)).difference(&before) {
+            let to = new.join(name);
+            if let Some(folder) = to.parent() {
+                std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+            }
+            std::fs::copy(cloud.join(VERSIONS).join(name), to).map_err(|e| e.to_string())?;
+        }
+        if !done.added.is_empty() {
+            store.push_new(&cloud.join(BLOBS), BLOBS)?;
+            store.push_new(&new, VERSIONS)?;
+        }
         let _ = std::fs::remove_dir_all(&work);
-        done
+        Ok(done)
     }
 
     /// The user takes a change back: what the save was before `backup` was
@@ -490,4 +603,14 @@ impl Session {
     pub fn connect(&self, client: &Path, open: impl FnOnce(&str)) -> Result<()> {
         self.drive().connect(&Client::read(client)?, open)
     }
+}
+
+/// The versions below `folder`, by name.
+fn versions_in(folder: &Path) -> BTreeSet<PathBuf> {
+    walkdir::WalkDir::new(folder)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| Some(e.path().strip_prefix(folder).ok()?.to_path_buf()))
+        .collect()
 }

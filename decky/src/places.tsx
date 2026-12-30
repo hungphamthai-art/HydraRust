@@ -10,7 +10,7 @@ import {
   showModal,
   staticClasses,
 } from "@decky/ui";
-import { addEventListener, openFilePicker, removeEventListener } from "@decky/api";
+import { addEventListener, callable, openFilePicker, removeEventListener } from "@decky/api";
 import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { FaCheck, FaFile, FaFolder, FaGamepad, FaSearch, FaTimes } from "react-icons/fa";
@@ -45,6 +45,17 @@ import {
 import type { Copy, Finding, Game, Missing, Trace, Unknown, Version } from "./shared";
 
 type Answer = { error?: string } | void;
+
+const importSaves = callable<
+  [path: string, game: string],
+  { added?: string[]; kept?: string[]; empty?: string[]; error?: string }
+>("import_saves");
+/** One game's save from a backup, beside the one it has. */
+async function fromBackup(path: string, game: string): Promise<{ error?: string }> {
+  const answer = await importSaves(path, game);
+  if (answer.error || answer.added?.length) return answer;
+  return { error: answer.kept?.length ? "same-save" : answer.empty?.length ? "empty-backup" : "zip:" };
+}
 
 const FILE = 0;
 const FOLDER = 1;
@@ -335,6 +346,19 @@ export function GameModal({ game, closeModal, done }: { game: Game; closeModal?:
         act={act}
         closeModal={closeModal}
       />
+      {!unlinked && (
+        <Focusable style={{ marginTop: "16px" }}>
+          <DialogButton
+            disabled={working}
+            onClick={async () => {
+              const file = await openFilePicker(FILE as any, "/home", true, true, undefined, ["zip"]).catch(() => undefined);
+              if (file) await act(fromBackup(file.realpath || file.path, game.game), "Đã đưa bản này lên Drive. Chọn bản muốn chơi ở trên.");
+            }}
+          >
+            Thêm bản save từ backup Ludusavi (.zip)
+          </DialogButton>
+        </Focusable>
+      )}
       {game.status !== "ignored" && (
         <Focusable style={{ marginTop: "16px" }}>
           <DialogButton disabled={working} onClick={() => act(ignore(game.game), "Đã bỏ qua.")}>

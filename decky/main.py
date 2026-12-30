@@ -871,15 +871,16 @@ class Plugin:
         """The folders and files that are the game's save; [] finds them."""
         return await self._then_look(await self._run("folders", game, *paths), game)
 
-    async def import_saves(self, path: str):
+    async def import_saves(self, path: str, game: str = ""):
         """Takes the saves of a Ludusavi backup (a .zip or its folder) for the
-        games that have none; {"added": [...], "kept": [...], ...}."""
+        games that have none, or the one of `game` beside what it has; {"added": [...], "kept": [...], ...}."""
+        only = [game] if game else []
         if os.path.isdir(path):
-            return await self._run("import", path, seconds=SYNC_SECONDS)
+            return await self._run("import", path, *only, seconds=SYNC_SECONDS)
         folder = os.path.join(decky.DECKY_USER_HOME, ".config/gamehub/import-backup")
         try:
             await asyncio.to_thread(_unzip, path, folder)
-            answer = await self._run("import", folder, seconds=SYNC_SECONDS)
+            answer = await self._run("import", folder, *only, seconds=SYNC_SECONDS)
         except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
             answer = {"error": f"zip: {error}"}
         finally:

@@ -267,6 +267,9 @@ export function explain(error: string): string {
   if (error.startsWith("not-connected")) return "Chưa đăng nhập Google Drive.";
   if (error.includes("client_secret")) return "Chưa thấy file client_secret….json trong thư mục Downloads.";
   if (error.includes("can't be a save folder")) return "Thư mục này quá rộng, không dùng làm chỗ lưu save được.";
+  if (error === "same-save") return "Bản này đã có sẵn trên Drive.";
+  if (error === "empty-backup") return "Trong backup chỉ có file cài đặt của game này, không có save.";
+  if (error.startsWith("no-backup: this game")) return "Backup này không có game đó.";
   if (error.startsWith("no-backup")) return "File này không có backup của Ludusavi.";
   if (error.startsWith("zip:")) return "Không mở được file .zip này.";
   if (error.includes("is not there")) return "Không còn thấy chỗ này.";
@@ -279,6 +282,7 @@ export function explain(error: string): string {
   if (error.includes("no longer in Drive")) return "Bản này không còn trên Drive.";
   if (error.includes("it was stopped")) return "Đã dừng. Bấm Cài lại thì tải tiếp từ chỗ cũ.";
   if (error.includes("leads out of the game")) return "Thư mục game có liên kết ra ngoài nên app không dám ghi.";
+  if (error === "broken-save") return "Save trên máy này có vẻ bị hỏng vì tắt giữa lúc đang ghi. Chọn bản tốt gần nhất ở dưới.";
   if (error === "new-install") return "Bản cài mới có save riêng, khác save cũ. Chọn bản bạn muốn chơi tiếp.";
   if (error.includes("isn't one game's own")) return "Thư mục này có thể chứa thứ khác nên app không dám xóa.";
   if (error.startsWith("app-open:")) return "App Game Hub đang mở. Đóng app đó rồi thử lại.";
@@ -287,10 +291,16 @@ export function explain(error: string): string {
   if (error.startsWith("file-kept")) return "Thư mục này của hệ thống, của Steam hoặc chứa nhiều thứ khác, app không động vào.";
   if (error === "file-there") return "Chỗ đó đã có thư mục cùng tên.";
   if (error === "file-into-itself") return "Không để vào chính nó được.";
+  if (error === "stopped") return "Đã dừng. File gốc vẫn còn nguyên.";
+  if (error.startsWith("pack-failed")) return "Nén bị lỗi. Xem ổ còn đủ chỗ không.";
+  if (error === "already-sweeping") return "Đang quét hoặc dọn, chờ xong đã.";
+  if (error === "has-save") return "Có save bên trong nên app giữ lại.";
+  if (error === "changed") return "Vừa có thay đổi bên trong nên app giữ lại. Quét lại rồi thử.";
+  if (error === "flatpak") return "Flatpak không cho gỡ. Có thể cần quyền của máy.";
   if (error === "file-gone") return "Không còn thấy thư mục này.";
   if (error === "file-name") return "Tên thư mục không dùng được.";
   if (error.startsWith("file-copy")) return `Chưa chuyển được, bản gốc vẫn còn nguyên: ${error.slice(11)}`;
-  if (error === "already-moving") return "Đang chuyển một game khác, chờ xong đã.";
+  if (error === "already-moving") return "Đang xử lý file khác, chờ xong đã.";
   if (error === "already-loading") return "Game này đang ở mục Đang tải rồi.";
   if (error === "source-known") return "Nguồn này đã có rồi.";
   if (error.startsWith("source:")) return "Không đọc được nguồn này. Xem lại địa chỉ.";

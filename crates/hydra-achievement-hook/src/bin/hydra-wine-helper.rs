@@ -401,8 +401,7 @@ mod helper {
             None => std::env::var_os("HYDRA_USER_DATA")
                 .map(PathBuf::from)
                 .or_else(|| {
-                    std::env::var_os("APPDATA")
-                        .map(|folder| PathBuf::from(folder).join("gamehub"))
+                    std::env::var_os("APPDATA").map(|folder| PathBuf::from(folder).join("gamehub"))
                 })?
                 .join("logs"),
         };

@@ -40,7 +40,9 @@ use hub_sync::clean;
 use hub_sync::companion::{Arrivals, Companion, Note, sync_games};
 use hub_sync::engine::{Outcome, Phase, Status, live};
 use hub_sync::finder;
+use hub_sync::guard;
 use hub_sync::model::Result;
+use hub_sync::near::Near;
 use hub_sync::patches::{self, Moving};
 use hub_sync::play::{self, Games, Tracker};
 use hub_sync::session::{Session, cached, computer_name, default_folder};
@@ -56,6 +58,9 @@ const GAMES_AGE: Duration = Duration::from_secs(60);
 /// Another sync on this device may take minutes.
 const BUSY_RETRIES: usize = 60;
 /// Steam's own cloud and the game's last writes come first.
+/// A game that seems to be closed is looked at again this soon.
+const SOON: Duration = Duration::from_millis(1_200);
+const NEAR_EVERY: Duration = Duration::from_secs(5 * 60);
 const AFTER_GAME: Duration = Duration::from_secs(3);
 /// What the other devices sent is looked for this often: it should be here
 /// before the user is.
@@ -155,6 +160,10 @@ impl App {
         let mut next = Instant::now();
         let mut news_next = Instant::now();
         let mut arrivals = Arrivals::default();
+        let mut near: Option<Arc<Near>> = None;
+        let mut near_next = Instant::now();
+        let mut begun = false;
+        self.session.hours_later = true;
         let mut traces = trace::News::from_now();
         let home = self.session.home.clone();
         let tell = |note: &Note| {
@@ -162,7 +171,14 @@ impl App {
             let _ = std::io::stdout().flush();
         };
         loop {
-            std::thread::sleep(LOOK_EVERY);
+            let near_news = near.as_ref().map(|n| n.arrived()).unwrap_or_default();
+            if near_news.is_empty() {
+                std::thread::sleep(if companion.is_closing() {
+                    SOON
+                } else {
+                    LOOK_EVERY
+                });
+            }
             for news in traces.next(&self.session.folder) {
                 println!("{}", json!({ "trace": news }));
                 let _ = std::io::stdout().flush();
@@ -201,9 +217,21 @@ impl App {
                 }
                 let _ = std::io::stdout().flush();
             }
+            if near.is_none() && near_next <= Instant::now() {
+                near_next = Instant::now() + NEAR_EVERY;
+                near = self.session.meet(cfg!(target_os = "linux")).ok();
+                if let Some(near) = near.clone() {
+                    guard_power(&self.session, near);
+                }
+            }
             let mut due: Vec<String> = closed.into_iter().filter_map(|c| c.game).collect();
             if !due.is_empty() {
                 std::thread::sleep(AFTER_GAME);
+            }
+            due.extend(near_news);
+            if !std::mem::replace(&mut begun, true) {
+                // it went off without a word the last time
+                due.extend(guard::unsent(&self.session.folder));
             }
             let mut everything = false;
             if !companion.is_playing() {
@@ -265,9 +293,38 @@ impl App {
                 Err(error) => println!("{}", json!({ "error": error })),
             }
             let _ = std::io::stdout().flush();
+            if let Err(error) = self.session.sync_history() {
+                println!("{}", json!({ "offline": error }));
+            }
         }
     }
 }
+
+/// Sends what was played before the computer sleeps or goes off.
+#[cfg(target_os = "linux")]
+fn guard_power(session: &Session, near: Arc<Near>) {
+    let (folder, home) = (session.folder.clone(), session.home.clone());
+    let (store, name) = (session.store.clone(), session.name.clone());
+    std::thread::spawn(move || {
+        let done = guard::before_power_goes(|| {
+            let Ok(mut session) = Session::new(folder.clone()) else {
+                return;
+            };
+            session.home.clone_from(&home);
+            session.store.clone_from(&store);
+            session.name.clone_from(&name);
+            session.near = Some(near.clone());
+            // a sync that runs has the save already, or is about to
+            session.send_unsent();
+        });
+        if let Err(error) = done {
+            eprintln!("power: {error}");
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn guard_power(_session: &Session, _near: Arc<Near>) {}
 
 fn titles(outcome: &Outcome, status: Status) -> Vec<&str> {
     outcome
@@ -435,9 +492,12 @@ fn run(app: &mut App) -> Result<()> {
             println!("{}", json!(done));
             Ok(())
         }
-        ["import", backup] => app.session.import(Path::new(backup)).map(|done| {
+        ["import", backup, game @ ..] if game.len() < 2 => {
+            let only = game.first().copied();
+            let done = app.session.import(Path::new(backup), only)?;
             println!("{}", json!(done));
-        }),
+            Ok(())
+        }
         ["traces"] => {
             let folder = &app.session.folder;
             let mut list = trace::all(folder);

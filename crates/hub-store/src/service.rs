@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -20,6 +20,8 @@ use hydra_downloads::{installer, layout, removal};
 use serde_json::{Map, Value, json};
 
 use crate::files::{self, Places};
+use crate::programs;
+use crate::sweep::{self, Sweep};
 
 type Answer = Result<Value, String>;
 
@@ -68,6 +70,40 @@ impl Now {
     }
 }
 
+/// Copying, moving, packing or unpacking, as the user sees it.
+#[derive(Clone, Default)]
+struct Moving {
+    what: String,
+    name: String,
+    done: u64,
+    /// 100 for what only knows its percentage.
+    total: u64,
+    /// Bytes in a second, lately.
+    speed: u64,
+    seen: Option<(std::time::Instant, u64)>,
+}
+
+impl Moving {
+    fn hear(&mut self, done: u64, total: u64) {
+        (self.done, self.total) = (done, total);
+        let Some((since, before)) = self.seen else {
+            self.seen = Some((std::time::Instant::now(), done));
+            return;
+        };
+        let passed = since.elapsed().as_secs_f64();
+        if passed > 1.5 {
+            let now = done.saturating_sub(before) as f64 / passed;
+            let old = if self.speed == 0 {
+                now
+            } else {
+                self.speed as f64
+            };
+            self.speed = (old * 0.5 + now * 0.5) as u64;
+            self.seen = Some((std::time::Instant::now(), done));
+        }
+    }
+}
+
 pub struct Service {
     db: Arc<Db>,
     api: Arc<HydraApi>,
@@ -77,8 +113,13 @@ pub struct Service {
     data: PathBuf,
     refreshing: Mutex<()>,
     ours: Mutex<BTreeSet<String>>,
-    /// The folder on its way to another place: its name, done, total.
-    moving: Mutex<Option<(String, u64, u64)>>,
+    /// What is on its way to another place.
+    moving: Mutex<Option<Moving>>,
+    /// The user holds it, or stops it.
+    hold: AtomicBool,
+    halt: AtomicBool,
+    sweep: Arc<Mutex<Sweep>>,
+    sweep_halt: Arc<AtomicBool>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -119,6 +160,21 @@ fn path_of(with: &Value, name: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// The things of `paths`, or the one of `path`.
+fn paths_of(with: &Value) -> Result<Vec<PathBuf>, String> {
+    let Some(list) = with["paths"].as_array().filter(|l| !l.is_empty()) else {
+        return Ok(vec![path_of(with, "path")?]);
+    };
+    list.iter()
+        .map(|p| {
+            p.as_str()
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .ok_or_else(|| "no folder".to_string())
+        })
+        .collect()
+}
+
 /// Opens everything and answers until the input ends or nothing is left to
 /// do.
 pub fn serve() -> Result<(), String> {
@@ -155,6 +211,10 @@ pub fn serve() -> Result<(), String> {
         refreshing: Mutex::new(()),
         ours: Mutex::new(ours),
         moving: Mutex::new(None),
+        hold: AtomicBool::new(false),
+        halt: AtomicBool::new(false),
+        sweep: Arc::default(),
+        sweep_halt: Arc::default(),
     });
     say(&json!({ "event": "ready" }));
     service.clone().start();
@@ -295,6 +355,7 @@ impl Service {
     fn is_busy(&self) -> bool {
         self.manager.has_active_download()
             || lock(&self.moving).is_some()
+            || lock(&self.sweep).is_busy()
             || layout::all(&self.db).iter().any(|d| {
                 self.is_ours(&layout::id(d))
                     && (layout::is_active_like(d)
@@ -436,7 +497,31 @@ impl Service {
                     .map_err(|e| e.to_string())?;
                 files::list(&places, &path_of(with, "path")?)
             }
-            "move" | "copy" | "unpack-file" => self.long_work(what, with),
+            "move" | "copy" | "unpack-file" | "pack" => self.long_work(what, with),
+            "hold" | "go-on" => {
+                self.hold.store(what == "hold", Ordering::Relaxed);
+                Ok(json!({}))
+            }
+            "stop" => {
+                self.halt.store(true, Ordering::Relaxed);
+                Ok(json!({}))
+            }
+            "programs" => {
+                let path = Places::here().visible(&path_of(with, "path")?)?;
+                Ok(json!({ "programs": programs::list(&path, text(with, "title")) }))
+            }
+            "shortcuts" => {
+                let path = path_of(with, "path")?;
+                let path = std::fs::canonicalize(&path).unwrap_or(path);
+                Ok(json!({ "shortcuts": files::shortcuts_in(&path, None) }))
+            }
+            "sweep" => self.sweep(with["deep"].as_bool() == Some(true)),
+            "sweep-state" => Ok(json!(&*lock(&self.sweep))),
+            "sweep-stop" => {
+                self.sweep_halt.store(true, Ordering::Relaxed);
+                Ok(json!({}))
+            }
+            "sweep-clean" => self.sweep_clean(with),
             "rename" => {
                 let path = path_of(with, "path")?;
                 self.keep_folder(&path)?;
@@ -446,11 +531,25 @@ impl Service {
                 Ok(json!({ "path": now, "shortcuts": shortcuts }))
             }
             "trash" => {
-                self.keep_folder(&path_of(with, "path")?)?;
-                let (from, shortcuts) =
-                    files::trash(&Places::here(), &path_of(with, "path")?, now_ms())?;
-                self.moved(&from, None);
-                Ok(json!({ "shortcuts": shortcuts }))
+                let paths = paths_of(with)?;
+                let (mut gone, mut failed) = (Vec::new(), Vec::new());
+                for path in &paths {
+                    let done = self
+                        .keep_folder(path)
+                        .and_then(|()| files::trash(&Places::here(), path, now_ms()));
+                    match done {
+                        Ok((from, shortcuts)) => {
+                            self.moved(&from, None);
+                            gone.extend(shortcuts);
+                        }
+                        Err(error) if paths.len() == 1 => return Err(error),
+                        Err(error) => failed.push(json!([
+                            path.file_name().map(|n| n.to_string_lossy().into_owned()),
+                            error
+                        ])),
+                    }
+                }
+                Ok(json!({ "shortcuts": gone, "failed": failed }))
             }
             "bin" => Ok(json!(files::bin(&Places::here()))),
             "restore" => {
@@ -753,7 +852,10 @@ impl Service {
                         else if p.is_downloading_metadata { Some("metadata") }
                         else { None }
                     }),
-                    "folder": d.get("downloadPath"),
+                    // one file that came unpacked lies in the shared folder
+                    "folder": installer::download_folder_path(d)
+                        .and_then(|p| if p.is_dir() { Some(p) } else { Some(p.parent()?.to_path_buf()) })
+                        .filter(|p| p.is_dir()),
                     "leftMs": live.map(|p| p.time_remaining).filter(|t| t.is_finite() && *t > 0.0),
                     "size": field("fileSize"),
                     "way": field("downloader").as_i64().and_then(Downloader::from_i64)
@@ -1066,15 +1168,22 @@ impl Service {
             .unwrap_or_default()
             .into_iter()
             .filter(|t| !hub_sync::play::in_steam(&t.dir.join("x")))
-            .map(|t| json!({ "title": t.title, "path": t.dir }))
+            .map(|t| {
+                json!({
+                    "title": t.title, "path": t.dir, "steam": t.steam,
+                    "shortcuts": files::shortcuts_in(
+                        &std::fs::canonicalize(&t.dir).unwrap_or(t.dir.clone()), None),
+                })
+            })
             .collect();
         json!({
             "roots": roots.iter().filter(|(_, p)| p.is_dir()).map(|(name, path)| json!({
                 "name": name, "path": path, "free": free(path),
             })).collect::<Vec<_>>(),
             "games": games,
-            "moving": lock(&self.moving).as_ref().map(|(name, done, total)| json!({
-                "name": name, "done": done, "total": total,
+            "moving": lock(&self.moving).as_ref().map(|m| json!({
+                "what": m.what, "name": m.name, "done": m.done, "total": m.total,
+                "speed": m.speed, "held": self.hold.load(Ordering::Relaxed),
             })),
         })
     }
@@ -1087,40 +1196,192 @@ impl Service {
         Ok(())
     }
 
-    /// Moving, copying or unpacking, one at a time; [`Self::folders`] says
-    /// how far it is.
+    /// Moving, copying, packing or unpacking, one at a time; [`Self::folders`]
+    /// says how far it is. One thing in `path`, or several in `paths`.
     fn long_work(&self, what: &str, with: &Value) -> Answer {
-        let path = path_of(with, "path")?;
+        let paths = paths_of(with)?;
         if what == "move" {
-            self.keep_folder(&path)?;
+            paths.iter().try_for_each(|p| self.keep_folder(p))?;
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .ok_or("no name")?;
+        let name = |path: &Path| {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
         {
             let mut moving = lock(&self.moving);
             if moving.is_some() {
                 return Err("already-moving".into());
             }
-            *moving = Some((name.clone(), 0, 0));
+            self.hold.store(false, Ordering::Relaxed);
+            self.halt.store(false, Ordering::Relaxed);
+            *moving = Some(Moving {
+                what: what.into(),
+                name: name(&paths[0]),
+                ..Moving::default()
+            });
         }
-        let tell = |done, total| *lock(&self.moving) = Some((name.clone(), done, total));
-        let places = Places::here();
-        let done = match what {
-            "move" => path_of(with, "to")
-                .and_then(|to| files::move_to(&places, &path, &to, &tell))
-                .map(|(from, now, shortcuts)| {
-                    self.moved(&from, Some(&now));
-                    json!({ "path": now, "shortcuts": shortcuts })
-                }),
-            "copy" => path_of(with, "to")
-                .and_then(|to| files::copy_to(&places, &path, &to, &tell))
-                .map(|now| json!({ "path": now })),
-            _ => files::unpack(&places, &path, &tell).map(|now| json!({ "path": now })),
-        };
+        let done = self.work_on(what, with, &paths, &name);
         *lock(&self.moving) = None;
         done
+    }
+
+    fn work_on(
+        &self,
+        what: &str,
+        with: &Value,
+        paths: &[PathBuf],
+        name: &dyn Fn(&Path) -> String,
+    ) -> Answer {
+        let places = Places::here();
+        let both = with["both"].as_bool() == Some(true);
+        let to = path_of(with, "to");
+        let bytes = matches!(what, "move" | "copy");
+        let all: u64 = if bytes && paths.len() > 1 {
+            paths.iter().map(|p| files::size(p)).sum()
+        } else {
+            0
+        };
+        let mut before = 0;
+        let (mut there, mut shortcuts, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+        if what == "pack" {
+            let tell = |done, total| self.go_on(done, total);
+            let now = files::pack(&places, paths, text(with, "ending"), &tell)?;
+            return Ok(json!({ "path": now }));
+        }
+        for path in paths {
+            let size = if all > 0 { files::size(path) } else { 0 };
+            if let Some(moving) = &mut *lock(&self.moving) {
+                moving.name = name(path);
+            }
+            let tell = |done: u64, total: u64| self.go_on(before + done, all.max(total));
+            let done = match what {
+                "move" => to
+                    .clone()
+                    .and_then(|to| files::move_to(&places, path, &to, both, &tell))
+                    .map(|(from, now, list)| {
+                        self.moved(&from, Some(&now));
+                        shortcuts.extend(list);
+                        now
+                    }),
+                "copy" => to
+                    .clone()
+                    .and_then(|to| files::copy_to(&places, path, &to, &tell)),
+                _ => files::unpack(&places, path, to.as_deref().ok(), &tell),
+            };
+            before += size;
+            match done {
+                Ok(now) => there.push(now),
+                Err(error) if paths.len() == 1 || error == files::STOPPED => {
+                    // what went before is where it should be: Steam has to know
+                    if there.is_empty() {
+                        return Err(error);
+                    }
+                    failed.push(json!([name(path), error]));
+                    break;
+                }
+                Err(error) => failed.push(json!([name(path), error])),
+            }
+        }
+        Ok(json!({
+            "path": there.last(), "paths": there, "shortcuts": shortcuts, "failed": failed,
+        }))
+    }
+
+    /// Notes how far the work is, and waits while the user holds it. False:
+    /// they stopped it.
+    fn go_on(&self, done: u64, total: u64) -> bool {
+        if let Some(moving) = &mut *lock(&self.moving) {
+            moving.hear(done, total);
+        }
+        let mut held = false;
+        while self.hold.load(Ordering::Relaxed) && !self.halt.load(Ordering::Relaxed) {
+            held = true;
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if held && let Some(moving) = &mut *lock(&self.moving) {
+            moving.seen = None;
+        }
+        !self.halt.load(Ordering::Relaxed)
+    }
+
+    // ---- what isn't needed any more, on the whole device
+
+    /// What is in use, as this program knows it.
+    fn used(&self) -> Result<sweep::Used, String> {
+        let folder = default_folder()?;
+        let mut session = Session::new(folder)?;
+        let machine = session.machine()?;
+        let games = self.db.entries::<Value>(keys::GAMES).unwrap_or_default();
+        let linked = games
+            .iter()
+            .filter(|(_, g)| g["isDeleted"].as_bool() != Some(true))
+            .map(|(_, g)| (text(g, "title").to_string(), text(g, "executablePath")))
+            .filter(|(_, p)| !p.is_empty())
+            .map(|(title, p)| (title, PathBuf::from(p)))
+            .collect();
+        let loading = layout::all(&self.db)
+            .iter()
+            .filter(|d| {
+                layout::is_active_like(d)
+                    || layout::is_queued(d)
+                    || layout::is_seeding(d)
+                    || d.get("status").and_then(Value::as_str) == Some("paused")
+                    || d.get("extracting").and_then(Value::as_bool) == Some(true)
+            })
+            .filter_map(installer::download_folder_path)
+            .chain([self.data.clone()])
+            .collect();
+        sweep::Used::of(&machine, &mut session, linked, loading, self.folder())
+    }
+
+    fn sweep(self: &Service, deep: bool) -> Answer {
+        {
+            let mut now = lock(&self.sweep);
+            if now.is_busy() {
+                return Err("already-sweeping".into());
+            }
+            *now = Sweep::begin(sweep::Step::Looking);
+        }
+        self.sweep_halt.store(false, Ordering::Relaxed);
+        let used = match self.used() {
+            Ok(used) => used,
+            Err(error) => {
+                lock(&self.sweep).end(Some(error.clone()));
+                return Err(error);
+            }
+        };
+        let (shown, halt) = (self.sweep.clone(), self.sweep_halt.clone());
+        std::thread::spawn(move || sweep::look(&Places::here(), &used, deep, &shown, &halt));
+        Ok(json!({}))
+    }
+
+    fn sweep_clean(&self, with: &Value) -> Answer {
+        let paths = paths_of(with)?;
+        let items = {
+            let mut now = lock(&self.sweep);
+            if now.is_busy() {
+                return Err("already-sweeping".into());
+            }
+            let items = now.take(&paths);
+            now.step = sweep::Step::Cleaning;
+            items
+        };
+        self.sweep_halt.store(false, Ordering::Relaxed);
+        // looked at again: a game may have been added or started since
+        let used = match self.used() {
+            Ok(used) => used,
+            Err(error) => {
+                lock(&self.sweep).end(Some(error.clone()));
+                return Err(error);
+            }
+        };
+        let (shown, halt) = (self.sweep.clone(), self.sweep_halt.clone());
+        let log = default_folder()?.join(sweep::LOG);
+        std::thread::spawn(move || {
+            sweep::clean(&Places::here(), &used, &items, &log, &shown, &halt);
+        });
+        Ok(json!({}))
     }
 
     /// The library follows a folder that went elsewhere, or away.

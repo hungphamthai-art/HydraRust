@@ -12,10 +12,16 @@ use walkdir::WalkDir;
 
 type Result<T> = std::result::Result<T, String>;
 
-const BIN: &str = ".gamehub-trash";
+pub const BIN: &str = ".gamehub-trash";
 const FROM: &str = "from.txt";
 const PART: &str = ".gamehub-part";
 const MOST_ENTRIES: usize = 400;
+/// Copied at a time: how often it can be stopped.
+const PIECE: u64 = 16 << 20;
+pub const STOPPED: &str = "stopped";
+
+/// Hears done and total; false: stop here.
+pub type Tell<'a> = &'a dyn Fn(u64, u64) -> bool;
 
 /// Where the user keeps things: the home folder and every other drive.
 #[derive(Clone)]
@@ -34,7 +40,7 @@ impl Places {
     }
 
     /// The drive a path is on, as far as the user may change it.
-    fn root_of(&self, path: &Path) -> Option<&PathBuf> {
+    pub fn root_of(&self, path: &Path) -> Option<&PathBuf> {
         self.drives
             .iter()
             .chain([&self.home])
@@ -42,7 +48,7 @@ impl Places {
     }
 
     /// The real path, when it may be looked at.
-    fn visible(&self, path: &Path) -> Result<PathBuf> {
+    pub fn visible(&self, path: &Path) -> Result<PathBuf> {
         let path = std::fs::canonicalize(path).map_err(|_| "file-gone".to_string())?;
         self.root_of(&path).ok_or("file-kept: not the user's")?;
         Ok(path)
@@ -142,7 +148,7 @@ pub fn size(path: &Path) -> u64 {
 /// What is in a folder, folders first.
 pub fn list(places: &Places, path: &Path) -> Result<Value> {
     let path = places.visible(path)?;
-    let mut entries: Vec<(bool, String, u64)> = std::fs::read_dir(&path)
+    let mut entries: Vec<(bool, String, u64, u64)> = std::fs::read_dir(&path)
         .map_err(|e| e.to_string())?
         .flatten()
         .map(|e| (e.path(), e.file_name().to_string_lossy().into_owned()))
@@ -153,10 +159,11 @@ pub fn list(places: &Places, path: &Path) -> Result<Value> {
                 data.is_dir(),
                 name,
                 if data.is_file() { data.len() } else { 0 },
+                modified_ms(&data),
             ))
         })
         .collect();
-    entries.sort_by_key(|(dir, name, _)| (!dir, name.to_lowercase()));
+    entries.sort_by_key(|(dir, name, ..)| (!dir, name.to_lowercase()));
     let more = entries.len() > MOST_ENTRIES;
     entries.truncate(MOST_ENTRIES);
     let up = path
@@ -165,15 +172,16 @@ pub fn list(places: &Places, path: &Path) -> Result<Value> {
         .map(Path::to_path_buf);
     Ok(json!({
         "path": path, "up": up, "more": more,
-        "entries": entries.iter().map(|(dir, name, size)| json!({
+        "entries": entries.iter().map(|(dir, name, size, modified)| json!({
             "name": name, "path": path.join(name), "dir": dir, "size": size,
+            "modifiedMs": modified,
         })).collect::<Vec<_>>(),
     }))
 }
 
 /// The Steam shortcuts that run something in `path`: `{id, program}`, the
 /// program where it is after a move to `to`.
-fn shortcuts_in(path: &Path, to: Option<&Path>) -> Vec<Value> {
+pub fn shortcuts_in(path: &Path, to: Option<&Path>) -> Vec<Value> {
     let Some(machine) = Machine::current() else {
         return Vec::new();
     };
@@ -194,12 +202,14 @@ fn shortcuts_in(path: &Path, to: Option<&Path>) -> Vec<Value> {
 }
 
 /// Moves a folder or file into the folder `to`. `tell` hears done and total
-/// bytes while it is copied to another drive.
+/// bytes while it is copied to another drive. `both`: takes another name where
+/// there is one already.
 pub fn move_to(
     places: &Places,
     path: &Path,
     to: &Path,
-    tell: &dyn Fn(u64, u64),
+    both: bool,
+    tell: Tell,
 ) -> Result<(PathBuf, PathBuf, Vec<Value>)> {
     let from = places.own(path)?;
     let to = places.open_to(to)?;
@@ -207,9 +217,13 @@ pub fn move_to(
         return Err("file-into-itself".into());
     }
     let name = from.file_name().ok_or("no name")?;
-    let target = to.join(name);
+    let mut target = to.join(name);
     if target.symlink_metadata().is_ok() {
-        return Err("file-there".into());
+        // moved to where it is
+        if target == from || !both {
+            return Err("file-there".into());
+        }
+        target = unused(&to, &name.to_string_lossy());
     }
     let shortcuts = shortcuts_in(&from, Some(&target));
     if std::fs::rename(&from, &target).is_ok() {
@@ -217,12 +231,17 @@ pub fn move_to(
     }
     // another drive: a whole copy first, and only then is the old one gone
     copy_whole(&from, &target, tell)?;
+    // on the other drive for sure, not only in memory: a card may be pulled
+    let _ = std::process::Command::new("sync")
+        .arg("-f")
+        .arg(&target)
+        .status();
     remove(&from)?;
     Ok((from, target, shortcuts))
 }
 
 /// Copies `from` to the new place `target`: all of it, or nothing is there.
-fn copy_whole(from: &Path, target: &Path, tell: &dyn Fn(u64, u64)) -> Result<()> {
+fn copy_whole(from: &Path, target: &Path, tell: Tell) -> Result<()> {
     let to = target.parent().ok_or("no folder")?;
     let name = target.file_name().ok_or("no name")?;
     let total = size(from);
@@ -230,6 +249,8 @@ fn copy_whole(from: &Path, target: &Path, tell: &dyn Fn(u64, u64)) -> Result<()>
         return Err("disk-full".into());
     }
     let part = to.join(format!("{}{PART}", name.to_string_lossy()));
+    // of a copy the power went away from
+    remove(&part)?;
     let copied = copy(from, &part, total, tell).and_then(|()| {
         if size(&part) != total {
             return Err("file-copy: not everything arrived".into());
@@ -257,12 +278,7 @@ fn unused(folder: &Path, name: &str) -> PathBuf {
 }
 
 /// Copies a folder or file into the folder `to`.
-pub fn copy_to(
-    places: &Places,
-    path: &Path,
-    to: &Path,
-    tell: &dyn Fn(u64, u64),
-) -> Result<PathBuf> {
+pub fn copy_to(places: &Places, path: &Path, to: &Path, tell: Tell) -> Result<PathBuf> {
     let from = places.visible(path)?;
     let to = places.open_to(to)?;
     if to.starts_with(&from) {
@@ -293,10 +309,11 @@ pub fn rename(places: &Places, path: &Path, name: &str) -> Result<(PathBuf, Path
     Ok((from, target, shortcuts))
 }
 
-/// Unpacks an archive into a new folder beside it. The archive stays.
-pub fn unpack(places: &Places, path: &Path, tell: &dyn Fn(u64, u64)) -> Result<PathBuf> {
+/// Unpacks an archive into a new folder in `to`, or beside it. The archive
+/// stays.
+pub fn unpack(places: &Places, path: &Path, to: Option<&Path>, tell: Tell) -> Result<PathBuf> {
     let archive = places.visible(path)?;
-    let folder = places.open_to(archive.parent().ok_or("no folder")?)?;
+    let folder = places.open_to(to.or(archive.parent()).ok_or("no folder")?)?;
     let name = archive.file_stem().ok_or("no name")?.to_string_lossy();
     // game.part1.rar, game.7z.001
     let name = name
@@ -304,17 +321,89 @@ pub fn unpack(places: &Places, path: &Path, tell: &dyn Fn(u64, u64)) -> Result<P
         .trim_end_matches(".part01")
         .trim_end_matches(".7z");
     let target = unused(&folder, name);
-    let done = hydra_archive::seven_zip::extract(&archive, &target, &|percent| {
-        tell(percent as u64, 100);
+    let done = hydra_archive::seven_zip::extract_while(&archive, &target, &|percent| {
+        tell(percent as u64, 100)
     });
     if let Err(error) = done {
         let _ = remove(&target);
+        if error == hydra_archive::seven_zip::STOPPED {
+            return Err(STOPPED.into());
+        }
         return Err(format!("unpack-failed: {error}"));
     }
     Ok(target)
 }
 
-fn copy(from: &Path, to: &Path, total: u64, tell: &dyn Fn(u64, u64)) -> Result<()> {
+/// Packs what lies in one folder into a .zip or .7z beside it.
+pub fn pack(places: &Places, paths: &[PathBuf], ending: &str, tell: Tell) -> Result<PathBuf> {
+    let paths: Vec<PathBuf> = paths
+        .iter()
+        .map(|p| places.visible(p))
+        .collect::<Result<_>>()?;
+    let first = paths.first().ok_or("no folder")?;
+    let folder = places.open_to(first.parent().ok_or("no folder")?)?;
+    if paths.iter().any(|p| p.parent() != Some(&folder)) || !["zip", "7z"].contains(&ending) {
+        return Err("file-kept: not in one folder".into());
+    }
+    let names: Vec<String> = paths
+        .iter()
+        .filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+        .collect();
+    let base = match names.as_slice() {
+        [one] if first.is_dir() => one.clone(),
+        [one] => one.rsplit_once('.').map_or(one.as_str(), |(s, _)| s).into(),
+        _ => folder
+            .file_name()
+            .map_or_else(|| "files".into(), |n| n.to_string_lossy().into_owned()),
+    };
+    let target = unused(&folder, &format!("{base}.{ending}"));
+    let done = hydra_archive::seven_zip::pack_while(&folder, &names, &target, &|percent| {
+        tell(percent as u64, 100)
+    });
+    if let Err(error) = done {
+        let _ = remove(&target);
+        return Err(if error == hydra_archive::seven_zip::STOPPED {
+            STOPPED.into()
+        } else {
+            format!("pack-failed: {error}")
+        });
+    }
+    Ok(target)
+}
+
+pub fn modified_ms(data: &std::fs::Metadata) -> u64 {
+    data.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// One file, a piece at a time, with its times and rights.
+fn copy_file(from: &Path, to: &Path, tell: &dyn Fn(u64) -> bool) -> std::io::Result<u64> {
+    use std::io::Read;
+    let mut source = std::fs::File::open(from)?;
+    let mut target = std::fs::File::create(to)?;
+    let data = source.metadata()?;
+    let mut done = 0;
+    loop {
+        let bytes = std::io::copy(&mut (&mut source).take(PIECE), &mut target)?;
+        done += bytes;
+        if !tell(done) {
+            return Err(std::io::Error::other(STOPPED));
+        }
+        if bytes == 0 {
+            break;
+        }
+    }
+    // a card formatted for Windows keeps no rights
+    let _ = target.set_permissions(data.permissions());
+    if let Ok(time) = data.modified() {
+        let _ = target.set_modified(time);
+    }
+    Ok(done)
+}
+
+fn copy(from: &Path, to: &Path, total: u64, tell: Tell) -> Result<()> {
     let failed =
         |path: &Path, e: &dyn std::fmt::Display| format!("file-copy: {}: {e}", path.display());
     let mut done = 0;
@@ -332,10 +421,19 @@ fn copy(from: &Path, to: &Path, total: u64, tell: &dyn Fn(u64, u64)) -> Result<(
         } else if kind.is_symlink() {
             link(entry.path(), &target)
         } else {
-            std::fs::copy(entry.path(), &target).map(|bytes| done += bytes)
+            copy_file(entry.path(), &target, &|part| tell(done + part, total))
+                .map(|bytes| done += bytes)
         };
-        result.map_err(|e| failed(&target, &e))?;
-        tell(done, total);
+        result.map_err(|e| {
+            if e.to_string() == STOPPED {
+                STOPPED.into()
+            } else {
+                failed(&target, &e)
+            }
+        })?;
+        if !tell(done, total) {
+            return Err(STOPPED.into());
+        }
     }
     Ok(())
 }
@@ -350,7 +448,7 @@ fn link(_: &Path, _: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-fn remove(path: &Path) -> Result<()> {
+pub fn remove(path: &Path) -> Result<()> {
     let done = if path.is_dir() && !path.is_symlink() {
         std::fs::remove_dir_all(path)
     } else {
@@ -367,18 +465,28 @@ fn remove(path: &Path) -> Result<()> {
 /// Into the bin of its drive; the shortcuts that ran it.
 pub fn trash(places: &Places, path: &Path, now_ms: u64) -> Result<(PathBuf, Vec<Value>)> {
     let from = places.own(path)?;
-    let root = places.root_of(&from).ok_or("file-kept")?;
-    let slot = root.join(BIN).join(now_ms.to_string());
     let shortcuts = shortcuts_in(&from, None);
+    into_bin(places, &from, now_ms)?;
+    Ok((from, shortcuts))
+}
+
+/// The same for what was looked at already: nothing is checked here.
+pub fn into_bin(places: &Places, from: &Path, now_ms: u64) -> Result<()> {
+    let root = places.root_of(from).ok_or("file-kept")?;
+    // several in one moment
+    let slot = (now_ms..)
+        .map(|n| root.join(BIN).join(n.to_string()))
+        .find(|slot| !slot.exists())
+        .ok_or("no bin")?;
     let name = from.file_name().ok_or("no name")?;
     let moved = std::fs::create_dir_all(slot.join("item"))
         .and_then(|()| std::fs::write(slot.join(FROM), from.to_string_lossy().as_bytes()))
-        .and_then(|()| std::fs::rename(&from, slot.join("item").join(name)));
+        .and_then(|()| std::fs::rename(from, slot.join("item").join(name)));
     if let Err(error) = moved {
         let _ = remove(&slot);
         return Err(format!("file-copy: {error}"));
     }
-    Ok((from, shortcuts))
+    Ok(())
 }
 
 fn slots(places: &Places) -> Vec<PathBuf> {
@@ -511,18 +619,24 @@ mod tests {
         write(&game.join("data/c.exe"), "abc");
         write(&root.join("sd/Celeste/old"), "keep");
         std::fs::create_dir_all(root.join("sd/New")).unwrap();
-        let tell = |_, _| {};
+        let tell = |_, _| true;
         assert_eq!(
-            move_to(&places, &game, &root.join("sd"), &tell).unwrap_err(),
+            move_to(&places, &game, &root.join("sd"), false, &tell).unwrap_err(),
             "file-there"
         );
-        assert!(move_to(&places, &game, &game.join("data"), &tell).is_err());
-        let (_, now, _) = move_to(&places, &game, &root.join("sd/New"), &tell).unwrap();
+        assert!(move_to(&places, &game, &game.join("data"), false, &tell).is_err());
+        let (_, now, _) = move_to(&places, &game, &root.join("sd/New"), false, &tell).unwrap();
         assert_eq!(std::fs::read(now.join("data/c.exe")).unwrap(), b"abc");
         assert!(!game.exists());
         // the way to another drive
         copy(&now, &root.join("sd/copy"), 3, &tell).unwrap();
         assert_eq!(size(&root.join("sd/copy")), 3);
+
+        // stopped halfway: nothing is left, and the first is whole
+        let error = copy_to(&places, &now, &root.join("sd"), &|_, _| false).unwrap_err();
+        assert_eq!(error, STOPPED);
+        assert!(!root.join("sd/Celeste (2)").exists());
+        assert_eq!(std::fs::read_dir(root.join("sd")).unwrap().count(), 3);
 
         let second = copy_to(&places, &now, &root.join("sd"), &tell).unwrap();
         assert_eq!(second, root.join("sd/Celeste (2)"));

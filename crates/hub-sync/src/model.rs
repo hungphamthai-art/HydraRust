@@ -63,8 +63,42 @@ pub struct Version {
     /// the user picked files.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub only_files: BTreeSet<String>,
+    /// Its files are stored compressed: many saves are mostly nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub packed: bool,
     pub files: Vec<SavedFile>,
 }
+
+impl Version {
+    /// It came from outside: nothing in it may lead out of where it belongs.
+    pub fn is_valid(&self) -> bool {
+        self.format == FORMAT
+            && is_safe_id(&self.id)
+            && is_safe_id(&self.game)
+            && matches!(self.system.as_str(), "windows" | "linux")
+            && self.files.iter().all(|f| {
+                is_safe_relative(&f.relative)
+                    && f.hash.len() == 64
+                    && f.hash.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+    }
+
+    /// What its files are called where they are stored, each once.
+    pub fn stored(&self) -> Vec<String> {
+        let end = if self.packed { PACKED } else { "" };
+        let mut out: Vec<String> = self
+            .files
+            .iter()
+            .map(|f| format!("{}{end}", f.hash))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+/// The ending of a compressed file.
+pub const PACKED: &str = ".gz";
 
 /// Whether a folder's name is a Steam account's number: God of War keeps a
 /// folder for each inside its own. Not a date, nor a time as some games name
@@ -377,6 +411,8 @@ pub struct State {
     /// The versions whose files were taken out of the cloud.
     #[serde(default)]
     pub thinned: BTreeSet<String>,
+    #[serde(default)]
+    pub thinned_ms: u64,
 }
 
 /// An account, and since when it is known to be the one: when the game writes

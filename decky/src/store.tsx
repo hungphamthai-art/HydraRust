@@ -3,9 +3,10 @@ import { addEventListener, removeEventListener } from "@decky/api";
 import { useCallback, useEffect, useState } from "react";
 import { LuDownload, LuPause, LuPlay, LuPlus, LuRefreshCw, LuSearch, LuTrash2, LuX } from "react-icons/lu";
 
-import { addGame, ask, chooseFile, finish, install, jobOf } from "./install";
+import { addGame, ask, finish, install, jobOf } from "./install";
 import type { StoreGame } from "./install";
-import { Folders } from "./folders";
+import { Folders, openAt } from "./folders";
+import { toSteam } from "./game";
 import { ACCENT, Art, Banner, Button, Card, Empty, Facts, GREEN, Graph, Head, List, ListRow, Meter, Press, SUB, Tabs, Text, line, shortcutOf } from "./kit";
 import { Styles } from "./theme";
 import { AMBER, explain, say, size } from "./shared";
@@ -425,7 +426,7 @@ function Steps({ one }: { one: Loading }) {
   );
 }
 
-function Downloads() {
+function Downloads({ files }: { files: () => void }) {
   const [list, problem, load] = useStore<Loading[]>("downloads", {}, 2000);
   const [state] = useStore<State>("state");
   const [working, setWorking] = useState("");
@@ -483,9 +484,20 @@ function Downloads() {
             {one.step === "done" ? "Xóa" : "Hủy"}
           </Button>
         )}
-        {one.step === "done" && !one.error && (
-          <Button disabled={busy} open={() => act(one, () => chooseFile(one))}>
-            File khác
+        {one.step === "done" && one.folder && (
+          <Button disabled={busy} open={() => toSteam({ folder: one.folder!, game: one, done: load })}>
+            Chọn file chạy
+          </Button>
+        )}
+        {one.step === "done" && one.folder && (
+          <Button
+            disabled={busy}
+            open={() => {
+              openAt(one.folder!);
+              files();
+            }}
+          >
+            Mở thư mục
           </Button>
         )}
         {one.step === "done" && job && (
@@ -768,7 +780,7 @@ export function Store() {
       ) : view === "find" ? (
         <Find open={open} />
       ) : view === "loading" ? (
-        <Downloads />
+        <Downloads files={() => show("files")} />
       ) : view === "library" ? (
         <Owned open={open} />
       ) : view === "files" ? (
