@@ -3652,6 +3652,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "hub-store"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dirs 7.0.0",
+ "fs2",
+ "hub-discovery",
+ "hub-sync",
+ "hydra-core",
+ "hydra-db",
+ "hydra-downloads",
+ "hydra-store",
+ "hydra-torrent",
+ "log",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "walkdir",
+]
+
+[[package]]
 name = "hub-sync"
 version = "0.1.0"
 dependencies = [
@@ -3958,6 +3979,7 @@ dependencies = [
  "gpui_ce_windows",
  "gtk",
  "hub-discovery",
+ "hub-store",
  "hub-sync",
  "hydra-analytics",
  "hydra-anim",

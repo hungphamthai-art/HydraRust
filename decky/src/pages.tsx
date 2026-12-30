@@ -1,4 +1,5 @@
 import { ConfirmModal, Focusable, Navigation, ToggleField, showModal } from "@decky/ui";
+import { callable } from "@decky/api";
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { FaCheck, FaExclamation, FaGoogleDrive } from "react-icons/fa";
@@ -14,10 +15,12 @@ import {
   LuRefreshCw,
   LuSave,
   LuSettings,
+  LuTrash2,
   LuTrophy,
 } from "react-icons/lu";
 
 import { CleanModal } from "./clean";
+import { removeGame } from "./remove";
 import { plain } from "./steamtime";
 import {
   change,
@@ -551,19 +554,6 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
       ? `${trophies.unlocked}/${trophies.trophies.length}`
       : `${trophies.unlocked} đã đạt`
     : "Chưa đọc được";
-  const hide = () =>
-    showModal(
-      <ConfirmModal
-        strTitle={`Ẩn ${game.title}?`}
-        strDescription="Game không hiện trong Game Hub nữa. Save vẫn đồng bộ như cũ, và bạn hiện lại được ở cuối Thư viện."
-        strOKButtonText="Ẩn"
-        strCancelButtonText="Hủy"
-        onOK={() => {
-          change({ ...state.settings, hidden: toggled(state.settings.hidden, game.key, true) });
-          back();
-        }}
-      />,
-    );
   return (
     <>
       <div style={{ position: "relative", height: "130px", borderRadius: "14px", overflow: "hidden" }}>
@@ -636,7 +626,9 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
         checked={!muted}
         onChange={(on) => change({ ...state.settings, muted: toggled(state.settings.muted, game.key, !on) })}
       />
-      <Button open={hide}>Ẩn khỏi Game Hub</Button>
+      <Button icon={<LuTrash2 />} open={() => removeGame(game, back)}>
+        {game.steams && !game.shortcut ? "Gỡ game trong Steam" : "Xóa khỏi Game Hub và Steam"}
+      </Button>
     </>
   );
 }
@@ -884,6 +876,64 @@ export function rank(trophy: Trophy): Rank | undefined {
   return { name: "Thường", color: SUB };
 }
 
+const askStore = callable<[what: string, details: object], { games?: Recorded[]; error?: string }>("store");
+interface Recorded {
+  title: string;
+  step: "on" | "was" | "none" | "failed";
+}
+
+/** What reaches achievements in a game that doesn't write them down. */
+function RecordButton({ title }: { title?: string }) {
+  const [working, setWorking] = useState(false);
+  const [list, setList] = useState<Recorded[]>();
+  const turnOn = async () => {
+    setWorking(true);
+    const answer = await askStore("record", {}).catch((error) => ({ error: String(error), games: undefined }));
+    setWorking(false);
+    if (answer.error) say("Thành tựu", explain(answer.error));
+    setList(answer.games);
+  };
+  const shown = (list ?? []).filter((one) => !title || plain(one.title) === plain(title));
+  const names = (step: Recorded["step"]) => shown.filter((one) => one.step === step).map((one) => one.title).join(", ");
+  return (
+    <>
+      <Button disabled={working} open={turnOn}>
+        {working ? "Đang xem từng game" : "Bật ghi thành tựu"}
+      </Button>
+      {list && (
+        <Card>
+          {!shown.length && (
+            <Text size={12} wrap>
+              Không thấy file chạy của game này, hoặc chưa biết nó là game nào trên Steam.
+            </Text>
+          )}
+          {names("on") && (
+            <Text size={12} color={GREEN} wrap>
+              Vừa bật: {names("on")}. Từ lần chơi tới, thành tựu mới sẽ được ghi lại.
+            </Text>
+          )}
+          {names("was") && (
+            <Text size={12} wrap>
+              Đã bật sẵn: {names("was")}.
+            </Text>
+          )}
+          {names("none") && (
+            <Text size={12} color={AMBER} wrap>
+              Bản cài này không có chỗ để bật: {names("none")}. App vẫn đọc nếu game tự ghi ra file, còn không thì bạn tự đánh
+              dấu.
+            </Text>
+          )}
+          {names("failed") && (
+            <Text size={12} color={AMBER} wrap>
+              Chưa lấy được danh sách thành tựu: {names("failed")}. Mở trang thành tựu của game rồi thử lại.
+            </Text>
+          )}
+        </Card>
+      )}
+    </>
+  );
+}
+
 function ScanButton() {
   const [working, setWorking] = useState(false);
   const scan = async () => {
@@ -1003,6 +1053,7 @@ export function Trophies({ go }: { go: Go }) {
         ))}
       </Focusable>
       <ScanButton />
+      <RecordButton />
       {without.length > 0 && (
         <Text size={11} color={SUB} wrap>
           Chưa đọc được: {without.slice(0, 12).map((game) => game.title).join(", ")}
@@ -1045,6 +1096,7 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
   const [filter, setFilter] = useState<"all" | "done" | "left" | "rare">("all");
   const [asking, setAsking] = useState(false);
   const [problem, setProblem] = useState("");
+  const [fast, setFast] = useState(false);
   const own = game.trophies;
   const steam = game.steam ?? own?.steam;
   const whole = !!own?.complete && own.trophies.some((one) => one.percent !== undefined);
@@ -1153,6 +1205,12 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
         </Empty>
       )}
       {!list.length && <Empty>Không có thành tựu nào loại này.</Empty>}
+      <ToggleField
+        label="Đánh dấu nhanh"
+        description="Bấm vào là đánh dấu luôn, không hỏi lại"
+        checked={fast}
+        onChange={setFast}
+      />
       {list.length > 0 && (
         <Focusable style={{ background: "#171a21", border: `1px solid ${LINE}`, borderRadius: "14px", padding: "4px" }}>
           {list.map((trophy) => (
@@ -1160,7 +1218,7 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
               key={trophy.name}
               trophy={trophy}
               tag={rank(trophy)}
-              press={trophy.unlock?.how === "detected" ? undefined : () => ask(trophy)}
+              press={trophy.unlock?.how === "detected" ? undefined : () => (fast ? mark(trophy) : ask(trophy))}
             />
           ))}
         </Focusable>
@@ -1170,6 +1228,7 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
       </Text>
       <Button open={choose}>Sai game? Chọn lại</Button>
       <ScanButton />
+      <RecordButton title={game.title} />
     </>
   );
 }

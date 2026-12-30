@@ -110,11 +110,13 @@ export interface Settings {
   /** Steam's own games are in the library too. */
   steams?: boolean;
   hidden?: string[];
+  /** Deleted here: back in the list once they are installed again. */
+  deleted?: string[];
   muted?: string[];
 }
 
 const getTimeline = callable<[], Timeline>("timeline");
-const deleteEntries = callable<[ids: string[]], { error?: string }>("delete_entries");
+export const deleteEntries = callable<[ids: string[]], { error?: string }>("delete_entries");
 export const getSettings = callable<[], Settings>("play_settings");
 export const saveSettings = callable<[wanted: Settings], { error?: string }>("set_play_settings");
 

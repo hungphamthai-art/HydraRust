@@ -1,0 +1,928 @@
+//! The store as a service: one JSON request per line in, one answer per line
+//! out, and events in between. The Decky plugin draws it. Starting a
+//! program is Steam's part: only what Steam starts gets the screen in Gaming
+//! Mode, and Steam gives every game its own Proton prefix.
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use hub_sync::session::{Session, default_folder};
+use hydra_core::api::{HydraApi, Options};
+use hydra_core::repacks::{self, Downloader, OptionsContext};
+use hydra_core::{download_sources, executables, library_actions};
+use hydra_db::{Db, keys};
+use hydra_downloads::manager::{Event, Manager, Progress, StartPayload};
+use hydra_downloads::{installer, layout, removal};
+use serde_json::{Map, Value, json};
+
+type Answer = Result<Value, String>;
+
+/// Nobody asked for anything and nothing is loading: the memory is the
+/// game's.
+const IDLE_MS: u64 = 3 * 60_000;
+const SOURCES_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// There while something loads, so that a restart goes on with it.
+const BUSY_MARK: &str = "store-busy";
+const MOST_PROGRAMS: usize = 40;
+
+#[derive(Default)]
+struct Now {
+    progress: Option<Progress>,
+    extraction: Option<(String, f64)>,
+    failed: Vec<(String, String)>,
+}
+
+pub struct Service {
+    db: Arc<Db>,
+    api: Arc<HydraApi>,
+    manager: Arc<Manager>,
+    now: Arc<Mutex<Now>>,
+    asked_ms: AtomicU64,
+    data: PathBuf,
+    refreshing: Mutex<()>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn say(line: &Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+fn text<'a>(value: &'a Value, name: &str) -> &'a str {
+    value.get(name).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// `shop:objectId`, checked: it comes from outside.
+fn game_of(with: &Value) -> Result<(String, String), String> {
+    let (shop, id) = (text(with, "shop"), text(with, "objectId"));
+    if shop.is_empty() || id.is_empty() {
+        return Err("no game".into());
+    }
+    Ok((shop.into(), id.into()))
+}
+
+/// Opens everything and answers until the input ends or nothing is left to
+/// do.
+pub fn serve() -> Result<(), String> {
+    let data = hydra_db::paths::native_user_data().ok_or("no user folder")?;
+    std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
+    hydra_store::init_tls();
+    let name = hydra_db::paths::database_name(&hydra_core::config::api_url());
+    // the first run takes what the installed Hydra has
+    if let Some(hydra) = hydra_db::paths::installed_hydra_user_data()
+        && let Err(error) = hydra_db::installed_hydra::import(&data, &hydra, name)
+    {
+        eprintln!("the installed Hydra's library: {error}");
+    }
+    let electron = hydra_db::paths::electron_user_data();
+    let (db, _) = hydra_db::import::open_or_import(&data, electron.as_deref(), name)
+        .map_err(|e| format!("app-open: {e}"))?;
+    let db = Arc::new(db);
+    let api = Arc::new(HydraApi::new(db.clone(), hydra_store::http_client()));
+    let now = Arc::new(Mutex::new(Now::default()));
+    let manager = Manager::new(db.clone(), Some(api.clone()), &data, listener(&now));
+    manager.set_torrent_bridge(Arc::new(crate::torrent::Engine::default()));
+    let service = Arc::new(Service {
+        db,
+        api,
+        manager,
+        now,
+        asked_ms: AtomicU64::new(now_ms()),
+        data,
+        refreshing: Mutex::new(()),
+    });
+    say(&json!({ "event": "ready" }));
+    service.clone().start();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(request) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        service.asked_ms.store(now_ms(), Ordering::Relaxed);
+        let service = service.clone();
+        std::thread::spawn(move || {
+            let answer = service.answer(text(&request, "do"), &request["with"]);
+            say(&match answer {
+                Ok(answer) => json!({ "id": request["id"], "answer": answer }),
+                Err(error) => json!({ "id": request["id"], "error": error }),
+            });
+        });
+    }
+    service.manager.pause_active_for_quit();
+    Ok(())
+}
+
+fn listener(now: &Arc<Mutex<Now>>) -> Box<dyn Fn(Event) + Send + Sync> {
+    let now = now.clone();
+    Box::new(move |event| match event {
+        Event::Progress(progress) => lock(&now).progress = progress,
+        Event::Updated => say(&json!({ "event": "changed" })),
+        Event::ExtractionProgress { game_id, progress } => {
+            lock(&now).extraction = Some((game_id, progress));
+        }
+        Event::ExtractionComplete { game_id, .. } => {
+            lock(&now).extraction = None;
+            say(&json!({ "event": "unpacked", "game": game_id }));
+        }
+        Event::Completed { game_id, title } => {
+            say(&json!({ "event": "downloaded", "game": game_id, "title": title }));
+        }
+        Event::ExtractionFailed { game_id, failure } => {
+            use hydra_downloads::extraction::Failure;
+            let error = match failure {
+                Failure::UnsupportedFormat(format) => format!("unpack-format: {format}"),
+                Failure::FileNotFound => "unpack-missing".into(),
+                _ => "unpack-failed".into(),
+            };
+            let mut now = lock(&now);
+            now.extraction = None;
+            now.failed.retain(|(id, _)| *id != game_id);
+            now.failed.push((game_id.clone(), error.clone()));
+            say(&json!({ "event": "failed", "game": game_id, "error": error }));
+        }
+        Event::Failed { game_id, error } => {
+            let mut now = lock(&now);
+            now.failed.retain(|(id, _)| *id != game_id);
+            now.failed.push((game_id.clone(), error.clone()));
+            say(&json!({ "event": "failed", "game": game_id, "error": error }));
+        }
+        Event::Halted { game_id, .. } => {
+            say(&json!({ "event": "failed", "game": game_id, "error": "disk-full" }));
+        }
+        // what the archives came in is deleted by the download's own setting
+        Event::ArchiveDeletionPrompt(_)
+        | Event::SeedingStatus(_)
+        | Event::ClassicsFilesReady { .. } => {}
+    })
+}
+
+impl Service {
+    fn start(self: Arc<Self>) {
+        let service = self.clone();
+        std::thread::spawn(move || {
+            service.manager.bootstrap();
+            service.manager.spawn_watch_loop();
+        });
+        let service = self.clone();
+        std::thread::spawn(move || {
+            loop {
+                service.take_setup();
+                service.refresh_sources();
+                std::thread::sleep(SOURCES_EVERY);
+            }
+        });
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let busy = self.is_busy();
+                let mark = self.data.join(BUSY_MARK);
+                if busy {
+                    let _ = std::fs::write(&mark, "");
+                    continue;
+                }
+                let _ = std::fs::remove_file(&mark);
+                if now_ms().saturating_sub(self.asked_ms.load(Ordering::Relaxed)) > IDLE_MS {
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
+
+    fn is_busy(&self) -> bool {
+        self.manager.has_active_download()
+            || layout::all(&self.db).iter().any(|d| {
+                layout::is_active_like(d)
+                    || layout::is_queued(d)
+                    || d.get("extracting").and_then(Value::as_bool) == Some(true)
+            })
+    }
+
+    /// What the app on another device sent: see [`crate::setup`].
+    fn take_setup(&self) {
+        let taken = default_folder().and_then(|folder| {
+            let session = Session::new(folder.clone())?;
+            if !session.is_connected() {
+                return Ok(None);
+            }
+            let store = session.open_store()?;
+            crate::setup::take(&self.db, &folder, store.as_ref())
+        });
+        match taken {
+            Ok(Some(taken)) => say(&json!({
+                "event": "setup", "device": taken.device,
+                "sources": taken.sources, "games": taken.games,
+            })),
+            Ok(None) => {}
+            Err(error) => eprintln!("setup: {error}"),
+        }
+    }
+
+    fn refresh_sources(&self) {
+        let _one = lock(&self.refreshing);
+        if let Err(error) = download_sources::refresh(&self.db, &self.api) {
+            eprintln!("sources: {error}");
+        }
+        say(&json!({ "event": "changed" }));
+    }
+
+    fn prefs(&self) -> Value {
+        self.db
+            .get(keys::USER_PREFERENCES)
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}))
+    }
+
+    fn set_pref(&self, name: &str, value: Value) -> Result<(), String> {
+        let mut prefs = self.prefs();
+        prefs[name] = value;
+        self.db
+            .put(keys::USER_PREFERENCES, &prefs)
+            .map_err(|e| e.to_string())
+    }
+
+    fn answer(&self, what: &str, with: &Value) -> Answer {
+        match what {
+            "state" => Ok(self.state()),
+            "home" => self.home(text(with, "list")),
+            "search" => self.search(text(with, "text")),
+            "options" => self.options(with),
+            "start" => self.start_download(with),
+            "downloads" => Ok(self.downloads()),
+            "pause" | "resume" | "cancel" | "unpack" => self.control(what, with),
+            "library" => self.library(),
+            "forget" => self.forget(with),
+            "plan" => self.plan(with),
+            "files" => self.files(with),
+            "installed" => self.installed(with),
+            "choose" => self.choose(with),
+            "clean" => self.clean(with),
+            "record" => self.record(),
+            "add-source" => self.add_source(text(with, "url")),
+            "remove-source" => {
+                download_sources::remove(
+                    &self.db,
+                    Some(text(with, "id")).filter(|i| !i.is_empty()),
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(self.state())
+            }
+            "sync" => {
+                self.take_setup();
+                self.refresh_sources();
+                Ok(self.state())
+            }
+            "folder" => {
+                let folder = PathBuf::from(text(with, "path"));
+                if !folder.is_absolute() {
+                    return Err("no folder".into());
+                }
+                std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+                self.set_pref("downloadsPath", json!(folder))?;
+                Ok(self.state())
+            }
+            "real-debrid" => {
+                self.set_pref("realDebridApiToken", json!(text(with, "token").trim()))?;
+                Ok(self.state())
+            }
+            _ => Err(format!("unknown request: {what}")),
+        }
+    }
+
+    // ---- what there is
+
+    fn folder(&self) -> PathBuf {
+        let prefs = self.prefs();
+        let chosen = text(&prefs, "downloadsPath");
+        if !chosen.is_empty() {
+            return PathBuf::from(chosen);
+        }
+        dirs::home_dir().unwrap_or_default().join("Games/Game Hub")
+    }
+
+    fn state(&self) -> Value {
+        let prefs = self.prefs();
+        let sources: Vec<Value> = download_sources::stored(&self.db)
+            .iter()
+            .map(|s| {
+                json!({
+                    "id": download_sources::id_of(s),
+                    "name": s["name"], "url": s["url"],
+                    "count": s["downloadCount"],
+                    "pending": download_sources::is_pending(s),
+                    "status": s["status"],
+                })
+            })
+            .collect();
+        let folder = self.folder();
+        json!({
+            "sources": sources,
+            // never the token itself
+            "realDebrid": !text(&prefs, "realDebridApiToken").is_empty(),
+            "folder": folder,
+            "free": free(&folder),
+            "places": places(&folder),
+        })
+    }
+
+    fn cards(&self, list: Value) -> Value {
+        let mut games = match list {
+            Value::Array(list) => list,
+            _ => Vec::new(),
+        };
+        download_sources::set_names(&self.db, &mut games);
+        games
+            .iter()
+            .filter(|g| text(g, "shop") == "steam")
+            .map(|g| {
+                json!({
+                    "shop": "steam", "objectId": g["objectId"], "title": g["title"],
+                    "sources": g["downloadSources"],
+                })
+            })
+            .collect()
+    }
+
+    fn home(&self, list: &str) -> Answer {
+        let list = match list {
+            "hot" | "weekly" | "achievements" => list,
+            _ => "hot",
+        };
+        let query = [("take", "24".to_string()), ("skip", "0".into())];
+        let games = self
+            .api
+            .get(&format!("/catalogue/{list}"), &query, Options::public())
+            .map_err(|e| format!("offline: {e:?}"))?;
+        Ok(self.cards(games))
+    }
+
+    fn search(&self, wanted: &str) -> Answer {
+        let query = [
+            ("query", wanted.trim().to_string()),
+            ("limit", "20".into()),
+            ("shop", "steam".into()),
+        ];
+        let games = self
+            .api
+            .get("/catalogue/search/suggestions", &query, Options::public())
+            .map_err(|e| format!("offline: {e:?}"))?;
+        Ok(self.cards(games))
+    }
+
+    /// Every download the user's sources have of the game.
+    fn repacks(&self, shop: &str, id: &str) -> Vec<Value> {
+        let all = download_sources::downloads(&self.db, shop, id);
+        repacks::filter_downloadable(all, true, &Downloader::ALL)
+    }
+
+    fn ways(&self, repack: &Map<String, Value>) -> Vec<repacks::DownloadOption> {
+        let prefs = self.prefs();
+        let has = |name: &str| !text(&prefs, name).is_empty();
+        let context = OptionsContext {
+            real_debrid_token: has("realDebridApiToken"),
+            premiumize_token: has("premiumizeApiToken"),
+            all_debrid_token: has("allDebridApiToken"),
+            torbox_token: has("torBoxApiToken"),
+            subscription: false,
+        };
+        repacks::download_options(repack, &context, &Downloader::ALL)
+    }
+
+    fn options(&self, with: &Value) -> Answer {
+        let (shop, id) = game_of(with)?;
+        let list: Vec<Value> = self
+            .repacks(&shop, &id)
+            .iter()
+            .filter_map(|repack| {
+                let ways = self.ways(repack.as_object()?);
+                let open: Vec<Downloader> = ways
+                    .iter()
+                    .filter(|w| w.available)
+                    .map(|w| w.downloader)
+                    .collect();
+                Some(json!({
+                    "id": repack["id"], "title": repack["title"],
+                    "source": repack["downloadSourceName"],
+                    "size": repack["fileSize"], "date": repack["uploadDate"],
+                    "best": repacks::default_downloader(&open).map(|d| d as i64),
+                    "ways": ways.iter().filter(|w| w.available || w.not_configured).map(|w| json!({
+                        "id": w.downloader as i64, "name": w.downloader.name(),
+                        "ready": w.available,
+                    })).collect::<Vec<_>>(),
+                }))
+            })
+            .collect();
+        Ok(json!({
+            "options": list,
+            "pending": download_sources::stored(&self.db).iter().any(download_sources::is_pending),
+        }))
+    }
+
+    // ---- downloading
+
+    fn start_download(&self, with: &Value) -> Answer {
+        let (shop, object_id) = game_of(with)?;
+        let wanted = text(with, "option");
+        let repack = self
+            .repacks(&shop, &object_id)
+            .into_iter()
+            .find(|r| text(r, "id") == wanted)
+            .ok_or("this download is gone")?;
+        let map = repack.as_object().ok_or("no download")?;
+        let downloader = with
+            .get("way")
+            .and_then(Value::as_i64)
+            .and_then(Downloader::from_i64)
+            .ok_or("no way to download")?;
+        let uri = repacks::uri_for(map, downloader).ok_or("no link")?;
+        let parts = repack["uriGroups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_array)
+            .find(|g| g.first().and_then(Value::as_str) == Some(uri.as_str()))
+            .map(|g| {
+                g.iter()
+                    .filter_map(|p| p.as_str().map(str::to_string))
+                    .collect()
+            });
+        let folder = self.folder();
+        std::fs::create_dir_all(&folder).map_err(|e| format!("folder: {e}"))?;
+        let size = map.get("fileSize").and_then(Value::as_str);
+        // the archive and what comes out of it
+        if let (Some(size), Some(free)) = (size.and_then(repacks::parse_bytes), free(&folder))
+            && size > free
+        {
+            return Err("disk-full".into());
+        }
+        lock(&self.now)
+            .failed
+            .retain(|(id, _)| *id != keys::game(&shop, &object_id));
+        let payload = StartPayload {
+            title: text(with, "title").into(),
+            object_id: object_id.clone(),
+            shop: shop.clone(),
+            download_path: folder.to_string_lossy().into_owned(),
+            downloader,
+            uri,
+            parts,
+            automatically_extract: true,
+            automatically_delete_archive_files: true,
+            file_size: size.map(str::to_string),
+            file_indices: None,
+            selected_files_size: None,
+        };
+        // an entry the library is missing would lose its name
+        let _ = library_actions::add_to_library(
+            &self.db,
+            &self.api,
+            &shop,
+            &object_id,
+            &payload.title,
+            None,
+        );
+        if self.manager.has_active_download() {
+            self.manager.add_game_to_queue(payload)?;
+        } else {
+            self.manager.start_game_download(payload)?;
+        }
+        Ok(self.downloads())
+    }
+
+    fn downloads(&self) -> Value {
+        let now = lock(&self.now);
+        let list: Vec<Value> = layout::all(&self.db)
+            .iter()
+            .map(|d| {
+                let id = layout::id(d);
+                let game: Value = self.db.get_in(keys::GAMES, &id).unwrap_or_default();
+                let live = now.progress.as_ref().filter(|p| p.game_id == id);
+                let field = |name: &str| d.get(name).cloned().unwrap_or_default();
+                let on = |name: &str| field(name).as_bool() == Some(true);
+                let unpacking = now.extraction.as_ref().filter(|(of, _)| *of == id);
+                let error = now.failed.iter().find(|(of, _)| *of == id);
+                json!({
+                    "shop": d.get("shop"), "objectId": d.get("objectId"),
+                    "title": game["title"],
+                    "step": if on("extracting") { "unpacking" }
+                        else if layout::is_completed_like(d) { "done" }
+                        else if on("awaitingDebrid") { "waiting" }
+                        else if layout::is_queued(d) { "queued" }
+                        else if layout::is_active_like(d) { "loading" }
+                        else { "paused" },
+                    "part": unpacking.map(|(_, part)| *part)
+                        .or(live.map(|p| p.progress))
+                        .or(field("progress").as_f64()),
+                    "speed": live.map(|p| p.download_speed),
+                    "leftMs": live.map(|p| p.time_remaining).filter(|t| t.is_finite() && *t > 0.0),
+                    "size": field("fileSize"),
+                    "way": field("downloader").as_i64().and_then(Downloader::from_i64)
+                        .map(Downloader::name),
+                    "error": error.map(|(_, e)| e.clone()),
+                    "program": game["executablePath"],
+                })
+            })
+            .collect();
+        json!(list)
+    }
+
+    fn control(&self, what: &str, with: &Value) -> Answer {
+        let (shop, id) = game_of(with)?;
+        let key = keys::game(&shop, &id);
+        match what {
+            "pause" => {
+                self.manager.pause_by_id_confirmed(&shop, &id, true);
+            }
+            "resume" => {
+                lock(&self.now).failed.retain(|(of, _)| *of != key);
+                self.manager
+                    .resume_checked(&shop, &id, "interruptActive", None)
+                    .map_err(|e| e.message())?;
+            }
+            "unpack" => {
+                lock(&self.now).failed.retain(|(of, _)| *of != key);
+                self.manager.extract_game_download(&key);
+            }
+            _ => {
+                self.manager.cancel_by_id(&shop, &id);
+                removal::delete_game_folder(&self.db, &key, true)?;
+            }
+        }
+        Ok(self.downloads())
+    }
+
+    // ---- the library
+
+    fn library(&self) -> Answer {
+        let games = self
+            .db
+            .entries::<Value>(keys::GAMES)
+            .map_err(|e| e.to_string())?;
+        let mut list: Vec<Value> = games
+            .into_iter()
+            .filter(|(_, g)| g["isDeleted"].as_bool() != Some(true) && text(g, "shop") == "steam")
+            .map(|(_, g)| {
+                let program = text(&g, "executablePath");
+                json!({
+                    "shop": g["shop"], "objectId": g["objectId"], "title": g["title"],
+                    "program": (!program.is_empty() && Path::new(program).is_file())
+                        .then_some(program),
+                    "sources": download_sources::names(&self.db, "steam", text(&g, "objectId")),
+                })
+            })
+            .collect();
+        list.sort_by_key(|g| text(g, "title").to_lowercase());
+        Ok(json!(list))
+    }
+
+    /// Out of the library; its files stay.
+    fn forget(&self, with: &Value) -> Answer {
+        let (shop, id) = game_of(with)?;
+        library_actions::update_game_record(&self.db, &keys::game(&shop, &id), |game| {
+            game.insert("isDeleted".into(), json!(true));
+            game.insert("executablePath".into(), Value::Null);
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(json!({}))
+    }
+
+    // ---- installing: Steam runs what this finds
+
+    fn download_folder(&self, key: &str) -> Option<PathBuf> {
+        layout::get(&self.db, key)
+            .as_ref()
+            .and_then(installer::download_folder_path)
+    }
+
+    /// What to run for a finished download: `installer`, else the game itself
+    /// in `program`, else `programs` for the user to pick from.
+    fn plan(&self, with: &Value) -> Answer {
+        let (shop, id) = game_of(with)?;
+        let key = keys::game(&shop, &id);
+        let folder = self
+            .download_folder(&key)
+            .filter(|f| f.exists())
+            .ok_or("the download's files are gone")?;
+        // one file that is the installer
+        if folder.is_file() {
+            let is_program = folder
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+            return if is_program {
+                Ok(json!({ "installer": folder }))
+            } else {
+                Err("not-unpacked".into())
+            };
+        }
+        let download = layout::get(&self.db, &key);
+        if let Some(installer) = installer::find_download_installer(download.as_ref()) {
+            return Ok(json!({ "installer": installer }));
+        }
+        if let Some(program) = executables::search_and_bind(&self.db, &self.api, &shop, &id) {
+            return Ok(json!({ "program": program }));
+        }
+        Ok(json!({ "programs": programs(&[folder]) }))
+    }
+
+    /// Every program of a finished download, installers first: the user picks
+    /// when the right one wasn't seen.
+    fn files(&self, with: &Value) -> Answer {
+        let (shop, id) = game_of(with)?;
+        let folder = self
+            .download_folder(&keys::game(&shop, &id))
+            .filter(|f| f.is_dir())
+            .ok_or("the download's files are gone")?;
+        let is_installer = |path: &Path| {
+            let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+            name.is_some_and(|n| n.contains("setup") || n.contains("install"))
+        };
+        let mut files: Vec<PathBuf> = walkdir::WalkDir::new(&folder)
+            .max_depth(6)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .map(walkdir::DirEntry::into_path)
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+            .collect();
+        files.sort_by_key(|p| (!is_installer(p), p.components().count(), p.clone()));
+        files.truncate(MOST_PROGRAMS);
+        Ok(json!({ "files": files.iter().map(|p| json!({
+            "path": p, "installer": is_installer(p),
+        })).collect::<Vec<_>>() }))
+    }
+
+    /// After the installer closed: the program it put into the prefix of the
+    /// Steam shortcut `app`.
+    fn installed(&self, with: &Value) -> Answer {
+        let (shop, id) = game_of(with)?;
+        let app = with
+            .get("app")
+            .and_then(Value::as_u64)
+            .ok_or("no shortcut")?;
+        let since = with.get("since").and_then(Value::as_i64).unwrap_or(0);
+        let Some(prefix) = prefix(app) else {
+            return Ok(json!({ "programs": [] }));
+        };
+        let key = keys::game(&shop, &id);
+        // knows the names of the game's programs, for the search below
+        executables::fetch_game(&self.api, &shop, &id);
+        if installer::search_and_bind_installed_executable(
+            &self.db,
+            &self.api,
+            &shop,
+            &id,
+            since,
+            Some(&prefix),
+        ) {
+            let game: Value = self.db.get_in(keys::GAMES, &key).unwrap_or_default();
+            return Ok(json!({ "program": game["executablePath"] }));
+        }
+        let own = self.download_folder(&key);
+        let folders = installer::folders_changed_since(
+            &installer::installer_target_directories("", Some(&prefix)),
+            since,
+            &own.into_iter().collect::<Vec<_>>(),
+        );
+        let programs = programs(&folders);
+        // one program big enough to be a game needs no question
+        if let [only] = programs.as_slice() {
+            return self.bind(&key, only);
+        }
+        Ok(json!({ "programs": programs }))
+    }
+
+    fn bind(&self, key: &str, program: &Path) -> Answer {
+        library_actions::update_game_record(&self.db, key, |game| {
+            game.insert("executablePath".into(), json!(program));
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(json!({ "program": program }))
+    }
+
+    fn choose(&self, with: &Value) -> Answer {
+        let (shop, id) = game_of(with)?;
+        let program = PathBuf::from(text(with, "program"));
+        if !program.is_file() {
+            return Err("the program is gone".into());
+        }
+        self.bind(&keys::game(&shop, &id), &program)
+    }
+
+    /// The game is installed: what it was installed from isn't needed.
+    /// `cleaned` is false when the game runs from the download itself.
+    fn clean(&self, with: &Value) -> Answer {
+        let (shop, id) = game_of(with)?;
+        let key = keys::game(&shop, &id);
+        let game: Value = self.db.get_in(keys::GAMES, &key).unwrap_or_default();
+        let program = std::fs::canonicalize(text(&game, "executablePath"))
+            .map_err(|_| "the game isn't installed")?;
+        let Some(folder) = self
+            .download_folder(&key)
+            .and_then(|f| std::fs::canonicalize(f).ok())
+        else {
+            return Ok(json!({ "cleaned": false }));
+        };
+        if program.starts_with(&folder) {
+            return Ok(json!({ "cleaned": false }));
+        }
+        removal::delete_game_folder(&self.db, &key, true)?;
+        Ok(json!({ "cleaned": true }))
+    }
+
+    /// Achievements are only written down by a game's stand-in for Steam when
+    /// it knows which there are: gives it the list where that is missing.
+    /// Says for every game how it stands: `on` now, `was` already, or `none`
+    /// when nothing in the game would write them.
+    fn record(&self) -> Answer {
+        use hydra_core::achievement_game_files::find_steam_settings_directories as settings;
+        let folder = default_folder()?;
+        let machine = hub_discovery::machine::Machine::current();
+        let lists = hub_sync::trophies::all(&folder);
+        let mut seen = std::collections::HashSet::new();
+        let mut games = Vec::new();
+        for place in hub_sync::trophies::places(&folder, machine.as_ref()) {
+            let Some(program) = place.executable.filter(|p| p.is_file()) else {
+                continue;
+            };
+            if !seen.insert(program.clone()) {
+                continue;
+            }
+            let there = settings(&program);
+            let missing = there
+                .iter()
+                .filter(|d| !d.join("achievements.json").is_file())
+                .count();
+            let known = || {
+                let own = lists
+                    .iter()
+                    .find(|g| g.steam == Some(place.steam) && g.complete);
+                let own = own.map(|g| {
+                    g.trophies
+                        .iter()
+                        .map(|t| {
+                            json!({
+                                "name": t.definition.name, "displayName": t.definition.title,
+                                "description": t.definition.description,
+                                "icon": t.definition.icon, "hidden": t.definition.hidden,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                own.filter(|list| !list.is_empty()).map_or_else(
+                    || {
+                        let path = format!("/games/steam/{}/achievements", place.steam);
+                        self.api
+                            .get(&path, &[("language", "en".into())], Options::public())
+                            .map(|list| list.as_array().cloned().unwrap_or_default())
+                            .map_err(|e| format!("{e:?}"))
+                    },
+                    Ok,
+                )
+            };
+            if missing > 0 {
+                let id = place.steam.to_string();
+                hydra_core::achievement_metadata::generate("steam", &id, &program, known, &|| {
+                    false
+                })?;
+            }
+            let written = there.iter().all(|d| d.join("achievements.json").is_file());
+            games.push(json!({
+                "title": place.title, "steam": place.steam,
+                "step": if there.is_empty() { "none" }
+                    else if missing == 0 { "was" }
+                    else if written { "on" }
+                    else { "failed" },
+            }));
+        }
+        Ok(json!({ "games": games }))
+    }
+
+    fn add_source(&self, url: &str) -> Answer {
+        use download_sources::AddError;
+        download_sources::add(&self.db, &self.api, url.trim()).map_err(|e| match e {
+            AddError::AlreadyAdded => "source-known".to_string(),
+            AddError::Failed(error) => format!("source: {error}"),
+        })?;
+        Ok(self.state())
+    }
+}
+
+/// The free space of the drive `folder` is, or will be, on.
+fn free(folder: &Path) -> Option<u64> {
+    let there = folder.ancestors().find(|f| f.exists())?;
+    fs2::available_space(there).ok()
+}
+
+/// Where games may go: the user's own folder and every other drive.
+fn places(chosen: &Path) -> Vec<Value> {
+    let mut list = vec![dirs::home_dir().unwrap_or_default().join("Games/Game Hub")];
+    let user = |root: &str| {
+        std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect::<Vec<_>>()
+    };
+    // /run/media/<drive> or /run/media/<user>/<drive>
+    for one in user("/run/media") {
+        let below = user(&one.to_string_lossy());
+        let is_drive = one.join("steamapps").exists() || one.join("SteamLibrary").exists();
+        for drive in if is_drive { vec![one] } else { below } {
+            // a drive that can't be written to is no use
+            if std::fs::metadata(&drive).is_ok_and(|m| !m.permissions().readonly()) {
+                list.push(drive.join("Game Hub"));
+            }
+        }
+    }
+    if !list.iter().any(|p| p == chosen) {
+        list.insert(0, chosen.to_path_buf());
+    }
+    list.iter()
+        .map(|p| json!({ "path": p, "free": free(p) }))
+        .collect()
+}
+
+/// The prefix Steam made for a shortcut, wherever Steam lives.
+fn prefix(app: u64) -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    [
+        ".local/share/Steam",
+        ".steam/steam",
+        ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+    ]
+    .iter()
+    .map(|root| {
+        home.join(root)
+            .join(format!("steamapps/compatdata/{app}/pfx"))
+    })
+    .find(|p| p.is_dir())
+}
+
+/// Programs that may be the game, the biggest first.
+fn programs(folders: &[PathBuf]) -> Vec<PathBuf> {
+    const NOT: &[&str] = &[
+        "unins", "setup", "install", "redist", "crash", "vc_", "dxsetup", "dotnet", "report",
+        "helper", "touchup", "cleanup", "directx",
+    ];
+    let mut found: Vec<(u64, PathBuf)> = folders
+        .iter()
+        .flat_map(|folder| {
+            walkdir::WalkDir::new(folder)
+                .max_depth(6)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.file_type().is_file())
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_lowercase();
+                    let below = e.path().strip_prefix(folder).ok()?.to_string_lossy();
+                    (name.ends_with(".exe")
+                        && !NOT.iter().any(|word| name.contains(word))
+                        && !executables::is_redistributable_path(&below))
+                    .then(|| (e.metadata().map_or(0, |m| m.len()), e.into_path()))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    found.truncate(MOST_PROGRAMS);
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_games_program_comes_before_the_small_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |name: &str, size: usize| {
+            let path = root.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![0; size]).unwrap();
+        };
+        write("Game/unins000.exe", 900);
+        write("Game/launcher.exe", 10);
+        write("Game/bin/Game.exe", 500);
+        write("Game/_CommonRedist/vc.exe", 800);
+        write("Game/readme.txt", 1000);
+        let names: Vec<String> = programs(&[root.path().join("Game")])
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["Game.exe", "launcher.exe"]);
+    }
+}

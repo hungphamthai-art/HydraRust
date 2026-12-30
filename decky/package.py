@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Makes the zip Decky Loader installs (Settings > Developer > Install from zip).
 
-package.py --sync <gamehub-sync> --rclone <rclone folder> --manifest <manifest.yaml> --out <zip>
+package.py --sync <gamehub-sync> --store <gamehub-store> --torrent <libhydra_torrent_bridge.so> --rclone <rclone folder> --manifest <manifest.yaml> --out <zip>
     [--version <x.y.z>]
 
 Run `npm ci && npm run build` first.
@@ -24,7 +24,7 @@ MIT License, Copyright (c) 2020 Matthew T. Kennerly.
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("sync", "rclone", "manifest", "out"):
+    for name in ("sync", "store", "torrent", "rclone", "manifest", "out"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--version")
     args = parser.parse_args()
@@ -43,6 +43,8 @@ def main():
         "LICENSE": (HERE.parent / "LICENSE", 0o644),
         "RCLONE-LICENSE": (HERE / "RCLONE-LICENSE", 0o644),
         "bin/gamehub-sync": (args.sync, 0o755),
+        "bin/gamehub-store": (args.store, 0o755),
+        "bin/libhydra_torrent_bridge.so": (args.torrent, 0o755),
         "bin/rclone": (args.rclone, 0o755),
         "bin/manifest.yaml": (args.manifest, 0o644),
     }

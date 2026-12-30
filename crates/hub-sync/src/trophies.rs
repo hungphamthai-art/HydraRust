@@ -104,7 +104,7 @@ struct Cabinet {
 pub struct Place {
     pub title: String,
     pub steam: u64,
-    executable: Option<PathBuf>,
+    pub executable: Option<PathBuf>,
     folders: Folders,
     /// The Wine prefix, for files in places nobody has a rule for.
     prefix: Option<PathBuf>,

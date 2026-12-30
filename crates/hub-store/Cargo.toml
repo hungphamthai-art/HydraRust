@@ -1,0 +1,30 @@
+[package]
+name = "hub-store"
+description = "Universal Game Hub: finds, downloads and installs games without a window, for the Decky plugin"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gamehub-store"
+path = "src/bin/gamehub-store.rs"
+
+[dependencies]
+hub-discovery = { path = "../hub-discovery" }
+hub-sync = { path = "../hub-sync" }
+hydra-core = { path = "../hydra-core" }
+hydra-db = { path = "../hydra-db" }
+hydra-downloads = { path = "../hydra-downloads" }
+hydra-store = { path = "../hydra-store" }
+hydra-torrent = { path = "../hydra-torrent" }
+serde_json.workspace = true
+log.workspace = true
+dirs.workspace = true
+chrono.workspace = true
+fs2 = "0.4"
+walkdir = "=2.5.0"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -13,7 +13,6 @@ use hub_discovery::process;
 use hub_sync::companion::{Companion, Note, Step, sync_games};
 use hub_sync::engine::{Live, Outcome, Phase, Status};
 use hub_sync::finder::{self, Finding, Step as FindStep};
-use hub_sync::handover;
 use hub_sync::model::{read_json, write_json};
 use hub_sync::patches;
 use hub_sync::play::{self, Games};
@@ -270,165 +269,30 @@ pub fn patch_targets() -> Vec<patches::Target> {
     patches::targets(&shared.folder, &Machine::current().unwrap_or_default())
 }
 
-const TOKENS: &[&str] = &[
-    "realDebridApiToken",
-    "torBoxApiToken",
-    "allDebridApiToken",
-    "premiumizeApiToken",
-];
-/// What of a library game is about this computer and not about the game.
-const OF_THIS_DEVICE: &[&str] = &[
-    "executablePath",
-    "winePrefixPath",
-    "protonPath",
-    "launchOptions",
-    "installedSizeInBytes",
-    "installerSizeInBytes",
-    "discs",
-    "selectedDiscPath",
-    "playTimeInMilliseconds",
-    "lastTimePlayed",
-    "automaticCloudSync",
-    "hasActiveSteamImport",
-    "remoteId",
-];
-
 /// The sources, the library and the debrid accounts, for the user's other
 /// device; how many sources and games. Blocking.
 pub fn send_setup() -> Result<(usize, usize), String> {
     let shared = SHARED.get().ok_or("no folder")?;
-    let db = &shared.db;
-    let sources: Vec<String> = hydra_core::download_sources::stored(db)
-        .iter()
-        .filter_map(|s| s.get("url")?.as_str().map(str::to_string))
-        .collect();
-    let games: Vec<Value> = db
-        .entries::<Value>(keys::GAMES)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .filter_map(|(key, mut game)| {
-            let record = game.as_object_mut()?;
-            let is = |name: &str| record.get(name).and_then(Value::as_bool) == Some(true);
-            // a custom game is a file of this computer
-            if is("isDeleted") || record.get("shop")?.as_str()? == "custom" {
-                return None;
-            }
-            for name in OF_THIS_DEVICE {
-                record.remove(*name);
-            }
-            let assets: Option<Value> = db.get_in(keys::GAME_SHOP_ASSETS, &key);
-            Some(json!({ "key": key, "game": game, "assets": assets }))
-        })
-        .collect();
-    let prefs: Value = db.get(keys::USER_PREFERENCES).unwrap_or_default();
-    let tokens: serde_json::Map<String, Value> = TOKENS
-        .iter()
-        .filter_map(|name| {
-            let token = prefs.get(*name).filter(|t| t.as_str() != Some(""))?;
-            Some((name.to_string(), token.clone()))
-        })
-        .collect();
-    let counts = (sources.len(), games.len());
-    with_drive(|folder, store| {
-        let what = json!({ "sources": sources, "games": games, "tokens": tokens });
-        handover::send(folder, store, what)
-    })?;
-    Ok(counts)
+    with_drive(|folder, store| hub_store::setup::send(&shared.db, folder, store))
 }
 
 /// Adds what another device sent. Nothing that is here is replaced.
 fn take_setup(shared: &'static Shared) {
-    let db = &shared.db;
-    let mut counts = (0, 0);
-    let taken = with_drive(|folder, store| {
-        handover::take(folder, store, |what| {
-            let list = |name: &str| {
-                what.get(name)
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            let known: Vec<String> = hydra_core::download_sources::stored(db)
-                .iter()
-                .filter_map(|s| s.get("url")?.as_str().map(str::to_string))
-                .collect();
-            for source in list("sources") {
-                let Some(url) = source.as_str().filter(|u| u.starts_with("http")) else {
-                    continue;
-                };
-                if known.iter().any(|k| k == url) {
-                    continue;
-                }
-                let id = uuid::Uuid::new_v4().simple().to_string();
-                let record = json!({
-                    "id": id,
-                    "name": url,
-                    "url": url,
-                    "status": "PENDING_MATCHING",
-                    "downloadCount": 0,
-                    "createdAt": chrono::Utc::now().to_rfc3339(),
-                });
-                db.put_in(keys::DOWNLOAD_SOURCES, &id, &record)
-                    .map_err(|e| e.to_string())?;
-                counts.0 += 1;
-            }
-            for one in list("games") {
-                let (Some(key), Some(game)) =
-                    (one.get("key").and_then(Value::as_str), one.get("game"))
-                else {
-                    continue;
-                };
-                let here: Option<Value> = db.get_in(keys::GAMES, key);
-                let gone = |g: &Value| g.get("isDeleted").and_then(Value::as_bool) == Some(true);
-                if here.as_ref().is_some_and(|g| !gone(g)) {
-                    continue;
-                }
-                db.put_in(keys::GAMES, key, game)
-                    .map_err(|e| e.to_string())?;
-                if let Some(assets) = one.get("assets").filter(|a| !a.is_null()) {
-                    let _ = db.put_in(keys::GAME_SHOP_ASSETS, key, assets);
-                }
-                counts.1 += 1;
-            }
-            let mut prefs: Value = db.get(keys::USER_PREFERENCES).unwrap_or_else(|| json!({}));
-            if let (Some(prefs), Some(tokens)) = (
-                prefs.as_object_mut(),
-                what.get("tokens").and_then(Value::as_object),
-            ) {
-                for name in TOKENS {
-                    let empty = prefs
-                        .get(*name)
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .is_empty();
-                    if let Some(token) = tokens.get(*name).filter(|t| empty && t.is_string()) {
-                        prefs.insert((*name).into(), token.clone());
-                    }
-                }
-            }
-            db.put(keys::USER_PREFERENCES, &prefs)
-                .map_err(|e| e.to_string())
-        })
-    });
-    let device = match taken {
-        Ok(Some(device)) => device,
+    let taken = with_drive(|folder, store| hub_store::setup::take(&shared.db, folder, store));
+    let taken = match taken {
+        Ok(Some(taken)) => taken,
         Ok(None) => return,
         Err(error) => return log::warn!("[Setup] {error}"),
     };
-    log::info!(
-        "[Setup] {} sources and {} games taken over",
-        counts.0,
-        counts.1
-    );
     ui_thread::invoke(move |cx| {
         crate::shell::reload_library(cx);
         toast::success(
             tr_with(
                 "hub_saves.setup_taken",
                 &[
-                    ("device", device.into()),
-                    ("sources", counts.0.to_string().into()),
-                    ("games", counts.1.to_string().into()),
+                    ("device", taken.device.into()),
+                    ("sources", taken.sources.to_string().into()),
+                    ("games", taken.games.to_string().into()),
                 ],
             ),
             cx,

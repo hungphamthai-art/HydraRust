@@ -25,6 +25,7 @@ import { patchGamePage } from "./play";
 import { CSS, describePlaying } from "./shared";
 import type { Finding, Playing, Synced } from "./shared";
 import { startSteamTime } from "./steamtime";
+import { startInstalls } from "./install";
 import { Store } from "./store";
 import { useUpdate } from "./update";
 import { Viet, startViet } from "./viet";
@@ -153,6 +154,7 @@ export default definePlugin(() => {
   );
   const stopData = startData();
   const stopViet = startViet();
+  const stopInstalls = startInstalls();
   const stopSteamTime = startSteamTime();
   const unpatch = patchGamePage();
   return {
@@ -168,6 +170,7 @@ export default definePlugin(() => {
       removeEventListener("reached", reached);
       stopData();
       stopViet();
+      stopInstalls();
       stopSteamTime();
       unpatch();
     },

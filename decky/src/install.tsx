@@ -1,0 +1,286 @@
+import { DialogButton, Focusable, ModalRoot, Navigation, showModal, staticClasses } from "@decky/ui";
+import { addEventListener, callable, removeEventListener } from "@decky/api";
+
+import { notify } from "./data";
+import { shortcutOf } from "./kit";
+import { explain, say } from "./shared";
+
+/**
+ * From a finished download to a game in Steam. Steam runs the installer, with
+ * Proton and in the prefix the game will have: only what Steam starts gets
+ * the screen in Gaming Mode.
+ */
+
+export interface StoreGame {
+  shop: string;
+  objectId: string;
+  title: string;
+}
+interface Plan {
+  installer?: string;
+  program?: string;
+  programs?: string[];
+  cleaned?: boolean;
+  error?: string;
+}
+interface Job extends StoreGame {
+  app: number;
+  since: number;
+}
+type Pictures = Partial<Record<"tall" | "hero" | "logo" | "wide", [data: string, kind: "jpg" | "png"]>>;
+
+export const ask = callable<[what: string, details: object], any>("store");
+const getArt = callable<[steam: number], Pictures>("art");
+const steam = () => (window as any).SteamClient;
+
+// ---- the installers that run: also known after Steam restarted
+
+const JOBS = "gamehub-installers";
+export function jobs(): Job[] {
+  try {
+    return JSON.parse(localStorage.getItem(JOBS) ?? "[]");
+  } catch {
+    return [];
+  }
+}
+const setJobs = (list: Job[]) => localStorage.setItem(JOBS, JSON.stringify(list));
+export const jobOf = (game: StoreGame) => jobs().find((one) => one.objectId === game.objectId && one.shop === game.shop);
+
+// ---- Steam
+
+const KINDS = { tall: 0, hero: 1, logo: 2, wide: 3 } as const;
+const quoted = (path: string) => `"${path}"`;
+const folder = (path: string) => path.slice(0, path.lastIndexOf("/"));
+const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+/** Steam's long number of a shortcut. */
+const gameId = (id: number) => ((BigInt(id >>> 0) << 32n) | 0x02000000n).toString();
+
+/** Newest first: GE-Proton10-4 before GE-Proton9-27. */
+const newer = (a: string, b: string) => b.localeCompare(a, undefined, { numeric: true });
+
+async function useProton(id: number): Promise<void> {
+  const { Apps } = steam();
+  try {
+    const tools: { strToolName: string }[] = (await Apps.GetAvailableCompatTools(id)) ?? [];
+    const names = tools.map((tool) => tool.strToolName);
+    const pick =
+      names.filter((name) => /^GE-Proton/i.test(name)).sort(newer)[0] ??
+      names.find((name) => name === "proton_experimental") ??
+      names.filter((name) => /^proton/i.test(name)).sort(newer)[0];
+    if (pick) Apps.SpecifyCompatTool(id, pick);
+  } catch (error) {
+    console.warn("[Game Hub] Proton", error);
+  }
+}
+
+/** The game's place in Steam, made when there is none; it runs `program`. */
+async function shortcut(name: string, program: string, known?: number): Promise<number> {
+  const { Apps } = steam();
+  let id = known ?? shortcutOf(name);
+  if (!id) {
+    id = (await Apps.AddShortcut(name, program, folder(program), "")) as number;
+    // Steam names it after the file at first, and takes a moment
+    await wait(700);
+    Apps.SetShortcutName(id, name);
+    if (/\.exe$/i.test(program)) await useProton(id);
+  }
+  Apps.SetShortcutExe(id, quoted(program));
+  Apps.SetShortcutStartDir(id, quoted(folder(program)));
+  await wait(500);
+  return id;
+}
+
+async function addPictures(id: number, number: number): Promise<void> {
+  const pictures = await getArt(number).catch(() => ({}) as Pictures);
+  for (const [name, kind] of Object.entries(KINDS)) {
+    const picture = pictures[name as keyof typeof KINDS];
+    if (picture) await steam().Apps.SetCustomArtworkForApp(id, picture[0], picture[1], kind).catch(() => undefined);
+  }
+}
+
+const playing = () => !!(window as any).SteamUIStore?.MainRunningApp;
+
+// ---- the steps
+
+/** The place its installer ran in, if it is still in Steam. */
+function placeOf(game: StoreGame): number | undefined {
+  const app = jobOf(game)?.app;
+  return app && (window as any).appStore?.GetAppOverviewByAppID?.(app) ? app : undefined;
+}
+
+/** The game is there: Steam starts it from now on, and what it came in goes. */
+export async function addGame(game: StoreGame, program: string): Promise<void> {
+  const id = await shortcut(game.title, program, placeOf(game));
+  if (game.shop === "steam") await addPictures(id, Number(game.objectId));
+  setJobs(jobs().filter((one) => one.objectId !== game.objectId));
+  const cleaned: Plan = await ask("clean", game).catch((error) => ({ error: String(error) }));
+  notify(
+    "done",
+    game.title,
+    cleaned?.cleaned ? "Đã cài và thêm vào Steam. File cài đã xóa." : "Đã thêm vào Steam, chơi được rồi.",
+    game.title,
+  );
+}
+
+function Programs(props: { game: StoreGame; list: string[]; closeModal?: () => void }) {
+  return (
+    <ModalRoot closeModal={props.closeModal}>
+      <div className={staticClasses.Title}>File nào mở {props.game.title}?</div>
+      <div style={{ fontSize: "13px", margin: "4px 0 10px" }}>File lớn nhất ở trên cùng, thường là đúng.</div>
+      <Focusable style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+        {props.list.map((path) => (
+          <DialogButton
+            key={path}
+            style={{ textAlign: "left" }}
+            onClick={async () => {
+              props.closeModal?.();
+              const answer: Plan = await ask("choose", { ...props.game, program: path });
+              if (answer.error) say(props.game.title, explain(answer.error));
+              else await addGame(props.game, path);
+            }}
+          >
+            <div>{path.slice(path.lastIndexOf("/") + 1)}</div>
+            <div style={{ fontSize: "11px", opacity: 0.7, overflowWrap: "anywhere" }}>{folder(path)}</div>
+          </DialogButton>
+        ))}
+      </Focusable>
+    </ModalRoot>
+  );
+}
+
+const pick = (game: StoreGame, list: string[]) => showModal(<Programs game={game} list={list} />);
+
+async function runInstaller(game: StoreGame, installer: string): Promise<void> {
+  const app = await shortcut(game.title, installer);
+  setJobs([...jobs().filter((one) => one.objectId !== game.objectId), { ...game, app, since: Date.now() }]);
+  Navigation.CloseSideMenus();
+  steam().Apps.RunGame(gameId(app), "", -1, 100);
+}
+
+interface File {
+  path: string;
+  installer: boolean;
+}
+function Files(props: { game: StoreGame; list: File[]; closeModal?: () => void }) {
+  const run = async ({ path, installer }: File) => {
+    props.closeModal?.();
+    try {
+      if (installer) {
+        await runInstaller(props.game, path);
+        return;
+      }
+      const answer: Plan = await ask("choose", { ...props.game, program: path });
+      if (answer.error) say(props.game.title, explain(answer.error));
+      else await addGame(props.game, path);
+    } catch (error) {
+      say(props.game.title, `Không mở được: ${error}`);
+    }
+  };
+  return (
+    <ModalRoot closeModal={props.closeModal}>
+      <div className={staticClasses.Title}>Chọn file của {props.game.title}</div>
+      <Focusable style={{ display: "flex", flexDirection: "column", gap: "6px", marginTop: "8px" }}>
+        {props.list.map((file) => (
+          <DialogButton key={file.path} style={{ textAlign: "left" }} onClick={() => run(file)}>
+            <div>
+              {file.installer ? "Cài: " : "Chơi luôn: "}
+              {file.path.slice(file.path.lastIndexOf("/") + 1)}
+            </div>
+            <div style={{ fontSize: "11px", opacity: 0.7, overflowWrap: "anywhere" }}>{folder(file.path)}</div>
+          </DialogButton>
+        ))}
+      </Focusable>
+    </ModalRoot>
+  );
+}
+
+/** The user picks which file to install from, or to play. */
+export async function chooseFile(game: StoreGame): Promise<void> {
+  const answer: { files?: File[]; error?: string } = await ask("files", game);
+  if (answer.error) say(game.title, explain(answer.error));
+  else if (answer.files?.length) showModal(<Files game={game} list={answer.files} />);
+  else say(game.title, "Bản tải này không có file .exe nào.");
+}
+
+/** Installs a finished download. */
+export async function install(game: StoreGame): Promise<void> {
+  const plan: Plan = await ask("plan", game).catch((error) => ({ error: String(error) }));
+  try {
+    if (plan.error) {
+      say(game.title, explain(plan.error));
+      return;
+    }
+    if (plan.program) {
+      await addGame(game, plan.program);
+      return;
+    }
+    if (!plan.installer) {
+      if (plan.programs?.length) pick(game, plan.programs);
+      else say(game.title, "Không thấy file cài hay file chạy nào trong bản tải này.");
+      return;
+    }
+    await runInstaller(game, plan.installer);
+  } catch (error) {
+    say(game.title, `Không mở được trình cài: ${error}`);
+  }
+}
+
+/** The installer closed: what did it install? */
+export async function finish(job: Job): Promise<void> {
+  const answer: Plan = await ask("installed", job).catch((error) => ({ error: String(error) }));
+  if (answer.error) {
+    notify("warn", job.title, explain(answer.error));
+  } else if (answer.program) {
+    await addGame(job, answer.program);
+  } else if (answer.programs?.length) {
+    pick(job, answer.programs);
+  } else {
+    notify("warn", job.title, "Chưa thấy game được cài. Nếu lỡ thoát trình cài, mở Tải game rồi bấm Cài.");
+  }
+}
+
+interface Said {
+  event: string;
+  game?: string;
+  title?: string;
+  error?: string;
+  device?: string;
+  sources?: number;
+  games?: number;
+}
+
+export function startInstalls(): () => void {
+  const busy = new Set<number>();
+  const unloading: { unregister?: () => void } | undefined = steam()?.GameSessions?.RegisterForAppLifetimeNotifications?.(
+    (note: { unAppID: number; bRunning: boolean }) => {
+      if (note.bRunning) return;
+      const id = note.unAppID >>> 0;
+      const job = jobs().find((one) => one.app >>> 0 === id);
+      if (!job || busy.has(id)) return;
+      busy.add(id);
+      // Proton writes its last files a moment later
+      setTimeout(() => finish(job).finally(() => busy.delete(id)), 2500);
+    },
+  );
+  const ready = async (key: string) => {
+    const list: (StoreGame & { step: string })[] = await ask("downloads", {}).catch(() => []);
+    const game = Array.isArray(list) && list.find((one) => `${one.shop}:${one.objectId}` === key);
+    if (!game || game.step !== "done" || jobOf(game)) return;
+    // nothing jumps in front of a game
+    if (playing()) notify("done", game.title, "Tải xong. Mở Tải game để cài.", game.title);
+    else await install(game);
+  };
+  const said = addEventListener<[Said]>("store", (one) => {
+    if (one.event === "unpacked" && one.game) ready(one.game);
+    // without an archive nothing is unpacked
+    if (one.event === "downloaded" && one.game) setTimeout(() => ready(one.game!), 6000);
+    if (one.event === "failed") notify("warn", "Tải game", explain(one.error ?? ""));
+    if (one.event === "setup") {
+      notify("done", "Tải game", `Đã nhận từ ${one.device}: ${one.sources} nguồn tải, ${one.games} game.`);
+    }
+  });
+  return () => {
+    unloading?.unregister?.();
+    removeEventListener("store", said);
+  };
+}

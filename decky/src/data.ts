@@ -274,10 +274,11 @@ export function games(): Whole[] {
     }
   }
   const hidden = state.settings.hidden ?? [];
+  const deleted = state.settings.deleted ?? [];
   const last = (game: Whole) =>
     Math.max(game.play?.lastMs ?? 0, game.save?.localModifiedMs ?? 0, game.steams?.lastMs ?? 0);
   return [...all.values()]
-    .filter((game) => !hidden.includes(game.key))
+    .filter((game) => !hidden.includes(game.key) && (game.shortcut || game.installed || !deleted.includes(game.key)))
     .sort((a, b) => last(b) - last(a) || a.title.localeCompare(b.title));
 }
 

@@ -225,6 +225,12 @@ fn key(game: &str, system: &str) -> String {
     format!("{game}/{system}")
 }
 
+/// Steam's own files, which an earlier version took for saves.
+fn is_steams(path: &Path) -> bool {
+    let path = path.to_string_lossy().replace('\\', "/");
+    path.contains("/Steam/userdata/") || path.contains("/Steam/config")
+}
+
 impl<'a> Engine<'a> {
     /// `folder` holds this device's state. Fails while another sync runs here.
     pub fn open(
@@ -318,6 +324,12 @@ impl<'a> Engine<'a> {
                         == index
             })
         })
+    }
+
+    /// Where the game may keep its save, by what was seen while it ran.
+    fn suggested(&self, game: &str) -> Vec<PathBuf> {
+        let places = self.state.suggested.get(game).into_iter().flatten();
+        places.filter(|p| !is_steams(p)).cloned().collect()
     }
 
     /// This device's saves, one per game and system.
@@ -1276,7 +1288,7 @@ impl<'a> Engine<'a> {
                 let known = self.manifest.games.iter().find(|g| g.name == *title)?;
                 let game = game_uuid(known);
                 Some(Missing {
-                    suggested: self.state.suggested.get(&game).cloned().unwrap_or_default(),
+                    suggested: self.suggested(&game),
                     game,
                     title: title.clone(),
                     steam_id: known.steam,
@@ -1287,7 +1299,8 @@ impl<'a> Engine<'a> {
             .collect();
         // a game without an install folder has its question too
         for (game, places) in &self.state.suggested {
-            if self.state.folders.contains_key(game)
+            if places.iter().all(|p| is_steams(p))
+                || self.state.folders.contains_key(game)
                 || outcome.without_saves.iter().any(|m| m.game == *game)
             {
                 continue;
@@ -1298,7 +1311,7 @@ impl<'a> Engine<'a> {
                     title: known.name.clone(),
                     steam_id: known.steam,
                     in_registry: false,
-                    suggested: places.clone(),
+                    suggested: self.suggested(game),
                 });
             }
         }

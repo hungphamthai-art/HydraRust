@@ -253,6 +253,17 @@ export function explain(error: string): string {
   if (error.includes("leads out of the game")) return "Thư mục game có liên kết ra ngoài nên app không dám ghi.";
   if (error === "new-install") return "Bản cài mới có save riêng, khác save cũ. Chọn bản bạn muốn chơi tiếp.";
   if (error.includes("isn't one game's own")) return "Thư mục này có thể chứa thứ khác nên app không dám xóa.";
+  if (error.startsWith("app-open:")) return "App Game Hub đang mở. Đóng app đó rồi thử lại.";
+  if (error === "disk-full") return "Ổ này không đủ chỗ trống. Chọn ổ khác ở mục Nguồn.";
+  if (error === "source-known") return "Nguồn này đã có rồi.";
+  if (error.startsWith("source:")) return "Không đọc được nguồn này. Xem lại địa chỉ.";
+  if (error.startsWith("offline")) return "Không vào được mạng hoặc máy chủ. Thử lại sau.";
+  if (error.startsWith("unpack-format")) return "Không giải nén được loại file này.";
+  if (error === "unpack-missing") return "Không thấy file vừa tải.";
+  if (error === "unpack-failed") return "Giải nén bị lỗi, có thể file hỏng.";
+  if (error === "not-unpacked") return "File tải về chưa được giải nén.";
+  if (error.startsWith("the store stopped")) return "Phần tải game vừa bị dừng. Thử lại.";
+  if (error.startsWith("download_error")) return "Link này không tải được. Thử cách tải khác hoặc bản khác.";
   if (error.includes("two saves")) return "Có hai chỗ save giống nhau, hãy chọn một.";
   if (error.startsWith("rclone:")) return "Không vào được Google Drive.";
   if (error.startsWith("busy:")) return "Đang đồng bộ, thử lại sau.";

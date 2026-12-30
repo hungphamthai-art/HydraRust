@@ -73,6 +73,9 @@ pub const NOISE: &[&str] = &[
 /// A folder nothing is looked for in; `name` in lowercase.
 pub fn is_noise(root: &Root, depth: usize, name: &str) -> bool {
     NOISE.contains(&name)
+        // Steam itself: its settings, recordings and lists. Prefixes are roots
+        // of their own
+        || root.portable == "<xdgData>" && depth == 1 && name == "steam"
         // the drive of a prefix: Wine's own part
         || root.portable == "<winDrive>" && depth == 1 && name == "windows"
 }

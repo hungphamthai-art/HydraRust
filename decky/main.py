@@ -25,7 +25,14 @@ import decky
 
 RELEASES = "https://github.com/hungphamthai-art/HydraRust/releases/latest/download"
 ALL_RELEASES = "https://api.github.com/repos/hungphamthai-art/HydraRust/releases?per_page=10"
-PROGRAMS = ("gamehub-sync", "rclone", "manifest.yaml")
+PROGRAMS = (
+    "gamehub-sync",
+    "rclone",
+    "gamehub-store",
+    "libhydra_torrent_bridge.so",
+    "manifest.yaml",
+)
+STORE_SECONDS = 600
 SIGN_IN_SECONDS = 600
 COMMAND_SECONDS = 900
 # the first one sends every save
@@ -84,7 +91,11 @@ class Plugin:
         self.watch_task = None
         self.sign_in = None
         self.finder = None
-        self.fetching = False
+        self.store_process = None
+        self.store_lock = asyncio.Lock()
+        self.store_waiting = {}
+        self.store_count = 0
+        self.store_error = ""
         # the translation being installed
         self.patching = None
         self.patcher = None
@@ -92,12 +103,16 @@ class Plugin:
         self.playing = None
         self.bin = self._programs()
         self._start_watch()
+        # a download that was on its way goes on
+        if os.path.exists(os.path.join(decky.DECKY_USER_HOME, ".config/gamehub/store-busy")):
+            asyncio.create_task(self._open_store())
 
     async def _unload(self):
         await self._stop_watch()
         await self.cancel_connect()
         await self._stop(self.finder)
         await self._stop(self.patcher)
+        await self._close_store()
 
     # ---- the programs
 
@@ -105,7 +120,7 @@ class Plugin:
         """The bin folder; a copy when the installer dropped the execute bit
         and the plugin folder can't be changed."""
         packed = os.path.join(decky.DECKY_PLUGIN_DIR, "bin")
-        runnable = [os.path.join(packed, name) for name in PROGRAMS[:2]]
+        runnable = [os.path.join(packed, name) for name in PROGRAMS[:3]]
         if all(os.access(path, os.X_OK) for path in runnable):
             return packed
         own = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "bin")
@@ -504,11 +519,6 @@ class Plugin:
                 return (same or sorted(near, key=lambda item: len(item["name"])))[0]["id"]
         return 0
 
-    # ---- the app that downloads games
-
-    def _store_path(self):
-        return os.path.join(decky.DECKY_USER_HOME, ".local/share/gamehub/GameHub-x86_64.AppImage")
-
     @staticmethod
     def _release_file(name):
         """A small file of the newest release that has it: one part of a
@@ -531,89 +541,81 @@ class Plugin:
                     return read(asset["browser_download_url"], 65536)
         raise OSError(f"no release has {name}")
 
-    @staticmethod
-    def _store_feed():
-        # JSON is YAML
-        feed = Plugin._release_file("latest-linux.yml")
-        return {"version": feed["version"], **feed["files"][0]}
+    # ---- finding, downloading and installing games: gamehub-store, a program
+    # that runs only while it is needed
 
-    async def store(self):
-        """{"path", "version", "newer", "busy", "games"}: the app, and what
-        it installed."""
-        path = self._store_path()
-        version = ""
-        if os.path.isfile(path):
-            try:
-                with open(path + ".version", encoding="utf-8") as file:
-                    version = file.read().strip() or "?"
-            except OSError:
-                version = "?"
-        answer = {"path": path, "version": version, "newer": "", "busy": self.fetching}
-        library = os.path.join(decky.DECKY_USER_HOME, ".config/gamehub/sync/library.json")
+    async def _open_store(self):
+        async with self.store_lock:
+            if self.store_process is not None and self.store_process.returncode is None:
+                return
+            self.store_process = await asyncio.create_subprocess_exec(
+                os.path.join(self.bin, "gamehub-store"),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env={**self._environment(), "HYDRA_LOG_QUIET": "1"},
+                cwd=decky.DECKY_USER_HOME,
+                limit=16 * 1024 * 1024,
+                start_new_session=True,
+            )
+            self.store_error = ""
+            self.store_reader = asyncio.create_task(self._read_store(self.store_process))
+
+    async def _read_store(self, process):
         try:
-            with open(library, encoding="utf-8") as file:
-                games = json.load(file)
-        except (OSError, json.JSONDecodeError):
-            games = []
-        answer["games"] = [
-            {name: game.get(name) for name in ("shop", "objectId", "title")}
-            for game in games
-            if game.get("executable") and os.path.exists(game["executable"])
-        ]
-        if version:
-            try:
-                feed = await asyncio.to_thread(self._store_feed)
-                if feed["version"] != version:
-                    answer["newer"] = feed["version"]
-            except (OSError, ValueError, KeyError) as error:
-                decky.logger.info("no word on a new app: %s", error)
-        return answer
-
-    async def get_store(self):
-        """Downloads the app, or its new version: {"path"} or {"error"}."""
-        if self.fetching:
-            return {"error": "busy: it is being downloaded"}
-        self.fetching = True
-        loop = asyncio.get_running_loop()
-
-        def tell(done, total):
-            asyncio.run_coroutine_threadsafe(decky.emit("store", {"done": done, "total": total}), loop)
-
-        path = self._store_path()
-        error = "offline"
-        try:
-            feed = await asyncio.to_thread(self._store_feed)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            part = f"{path}.{feed['version']}.part"
-            for old in glob.glob(glob.escape(path) + ".*.part"):
-                if old != part:
-                    os.remove(old)
-            for attempt in range(UPDATE_TRIES):
+            async for line in process.stdout:
                 try:
-                    await asyncio.to_thread(self._download, feed["url"], part, tell)
-                    if await asyncio.to_thread(self._hash512, part) != feed["sha512"]:
-                        os.remove(part)
-                        error = "damaged"
-                        continue
-                    os.chmod(part, 0o755)
-                    # a running one keeps its own file
-                    os.replace(part, path)
-                    with open(path + ".version", "w", encoding="utf-8") as file:
-                        file.write(feed["version"])
-                    return {"path": path}
-                except OSError as problem:
-                    error = f"offline: {problem}"
-                    await asyncio.sleep(min(20, 2**attempt))
-        except (OSError, ValueError, KeyError) as problem:
-            error = f"offline: {problem}"
+                    said = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if "event" in said:
+                    if said["event"] == "stopped":
+                        self.store_error = said.get("error", "")
+                    await decky.emit("store", said)
+                    continue
+                waiting = self.store_waiting.pop(said.get("id"), None)
+                if waiting is not None and not waiting.done():
+                    waiting.set_result(said)
         finally:
-            self.fetching = False
-        return {"error": error}
+            for waiting in self.store_waiting.values():
+                if not waiting.done():
+                    waiting.set_result({"error": self.store_error or "the store stopped"})
+            self.store_waiting.clear()
 
-    @staticmethod
-    def _hash512(path):
-        with open(path, "rb") as file:
-            return base64.b64encode(hashlib.file_digest(file, "sha512").digest()).decode()
+    async def store(self, what: str, details: dict):
+        """Asks gamehub-store; its answer, or {"error"}."""
+        for attempt in range(2):
+            try:
+                await self._open_store()
+                self.store_count += 1
+                number = self.store_count
+                waiting = asyncio.get_running_loop().create_future()
+                self.store_waiting[number] = waiting
+                request = {"id": number, "do": what, "with": details}
+                self.store_process.stdin.write((json.dumps(request) + "\n").encode())
+                await self.store_process.stdin.drain()
+                said = await asyncio.wait_for(waiting, STORE_SECONDS)
+            except asyncio.TimeoutError:
+                return {"error": "timeout"}
+            except OSError as error:
+                said = {"error": f"the store stopped: {error}"}
+            # it leaves when nothing is left to do, perhaps just now
+            if attempt == 0 and str(said.get("error", "")).startswith("the store stopped"):
+                self.store_process = None
+                continue
+            return {"error": said["error"]} if "error" in said else said.get("answer")
+        return {"error": "the store stopped"}
+
+    async def _close_store(self):
+        process, self.store_process = self.store_process, None
+        if process is None or process.returncode is not None:
+            return
+        # it notes where the download is, and goes
+        process.stdin.close()
+        try:
+            await asyncio.wait_for(process.wait(), 5)
+        except asyncio.TimeoutError:
+            await self._stop(process)
 
     async def art(self, steam: int):
         """Steam's own pictures of a game, for its place in the library."""
