@@ -310,6 +310,12 @@ pub fn finding(folder: &Path) -> Finding {
 
 pub fn stop(folder: &Path) {
     let _ = std::fs::write(folder.join(STOP), "");
+    // nobody may be there to read it
+    let mut last = finding(folder);
+    if !last.game.is_empty() {
+        last.step = Step::Stopped;
+        let _ = write_json(&folder.join(FILE), &last);
+    }
 }
 
 /// Follows one game from before its start: the user asked for it. `tell`

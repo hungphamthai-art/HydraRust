@@ -30,6 +30,7 @@ class Plugin:
         self.watcher = None
         self.watch_task = None
         self.sign_in = None
+        self.finder = None
         self.bin = self._programs()
         if self._settings().get("auto", True):
             self._start_watch()
@@ -37,6 +38,7 @@ class Plugin:
     async def _unload(self):
         await self._stop_watch()
         await self.cancel_connect()
+        await self._stop(self.finder)
 
     # ---- the programs
 
@@ -192,6 +194,62 @@ class Plugin:
 
     async def confirm(self, games: list):
         return await self._run("confirm", *games)
+
+    async def folders(self, game: str, paths: list):
+        """The folders and files that are the game's save; [] finds them."""
+        return await self._run("folders", game, *paths)
+
+    async def use_copy(self, game: str, prefix: str):
+        return await self._run("copy", game, prefix)
+
+    # ---- the search while playing
+
+    async def find(self, game: str):
+        """Starts it. It lives on when the page closes; "finding" is sent at
+        every step."""
+        await self.stop_finding()
+        self.finder = await self._start("find", game)
+        asyncio.create_task(self._follow_finder(self.finder))
+        return {}
+
+    async def _follow_finder(self, process):
+        last = None
+        while True:
+            ended = process.returncode is not None
+            now = await self.finding()
+            shown = (now.get("step"), now.get("running"), json.dumps(now.get("places")))
+            if process is not self.finder:
+                return
+            if shown != last and now.get("game"):
+                last = shown
+                await decky.emit("finding", now)
+            if ended:
+                return
+            await asyncio.sleep(1.5)
+
+    async def finding(self):
+        return await self._run("finding", seconds=20)
+
+    async def stop_finding(self):
+        process, self.finder = self.finder, None
+        await self._stop(process)
+        # also one that ended, or that an earlier start of the plugin left
+        await self._run("stop-finding", seconds=20)
+
+    # ---- cleaning
+
+    async def list_junk(self, in_use: list):
+        return await self._run("clean", *self._in_use(in_use))
+
+    async def delete_junk(self, paths: list, in_use: list):
+        if not paths:
+            return {}
+        return await self._run("clean", *paths, *self._in_use(in_use), seconds=SYNC_SECONDS)
+
+    @staticmethod
+    def _in_use(ids):
+        ids = [str(id) for id in ids if str(id).isdigit()]
+        return ["--in-use", ",".join(ids)] if ids else []
 
     async def ignore(self, game: str):
         return await self._run("ignore", game)

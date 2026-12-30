@@ -106,6 +106,14 @@ fn used(machine: &Machine, library: &[LibraryGame], more: &[String]) -> Result<U
         mentions.push_str(&format!("{}/\n", install.dir.display()));
     }
     for process in entries(Path::new("/proc")) {
+        // not this program, whose own command names what to delete, under
+        // its number, `self` or `thread-self`
+        if !name(&process)
+            .parse::<u32>()
+            .is_ok_and(|n| n != std::process::id())
+        {
+            continue;
+        }
         for file in ["environ", "cmdline"] {
             if let Ok(bytes) = std::fs::read(process.join(file)) {
                 mentions.push_str(&String::from_utf8_lossy(&bytes).replace('\0', "/\n"));

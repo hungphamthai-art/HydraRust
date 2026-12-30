@@ -1,10 +1,6 @@
 import {
   ButtonItem,
-  ConfirmModal,
-  DialogButton,
   Field,
-  Focusable,
-  ModalRoot,
   Navigation,
   PanelSection,
   PanelSectionRow,
@@ -13,432 +9,47 @@ import {
   showModal,
   staticClasses,
 } from "@decky/ui";
-import { addEventListener, callable, definePlugin, removeEventListener, toaster } from "@decky/api";
+import { addEventListener, definePlugin, removeEventListener } from "@decky/api";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { FaBroom, FaCheck, FaCloudUploadAlt, FaExclamation, FaGoogleDrive, FaSync } from "react-icons/fa";
+import type { ReactNode } from "react";
+
+import { CleanModal } from "./clean";
+import { FindCard, GameModal, MissingModal, PathRow, UnknownModal } from "./places";
 import {
-  FaCheck,
-  FaCloudDownloadAlt,
-  FaCloudUploadAlt,
-  FaExclamation,
-  FaGamepad,
-  FaGoogleDrive,
-  FaSearch,
-  FaSync,
-} from "react-icons/fa";
-import type { CSSProperties, ReactNode } from "react";
-
-type Status =
-  | "synced"
-  | "local-newer"
-  | "cloud-newer"
-  | "conflict"
-  | "local-missing"
-  | "not-installed"
-  | "needs-confirmation"
-  | "ignored"
-  | "busy"
-  | "blocked";
-
-interface Version {
-  id: string;
-  device: string;
-  createdMs: number;
-  files: number;
-  size: number;
-  newest: boolean;
-}
-
-interface Game {
-  game: string;
-  title: string;
-  steamId: number | null;
-  system: string;
-  status: Status;
-  confidence: "high" | "medium" | "low" | null;
-  places: string[];
-  localFiles: number;
-  localSize: number;
-  localModifiedMs: number;
-  versions: Version[];
-  message: string | null;
-}
-
-interface Outcome {
-  games?: Game[];
-  uploaded?: string[];
-  restored?: string[];
-  offline?: string | null;
-  lastSyncMs?: number;
-  error?: string;
-}
-
-interface Live {
-  phase: "done" | "checking" | "scanning" | "uploading" | "downloading";
-  title: string;
-  files: number;
-  size: number;
-  done: number;
-  total: number;
-  outcome: Outcome;
-}
-
-interface Info {
-  connected?: boolean;
-  device?: string;
-  auto?: boolean;
-  error?: string;
-}
-
-interface Update {
-  version?: string;
-  url?: string;
-  sha256?: string;
-  current?: string;
-  newer?: boolean;
-  error?: string;
-}
-
-interface Synced {
-  uploaded?: string[];
-  restored?: string[];
-  conflicts?: string[];
-  error?: string;
-}
-
-const info = callable<[], Info>("info");
-const setAuto = callable<[on: boolean], void>("set_auto");
-const getLive = callable<[], { running?: boolean; live?: Live; error?: string }>("live");
-const status = callable<[], Outcome>("status");
-const sync = callable<[], Outcome>("sync");
-const choose = callable<[game: string, system: string, version: string], { error?: string }>("choose");
-const confirm = callable<[games: string[]], { error?: string }>("confirm");
-const ignore = callable<[game: string], { error?: string }>("ignore");
-const checkUpdate = callable<[], Update>("check_update");
-const connect = callable<[], { open?: string; error?: string }>("connect");
-
-const WORDS: Record<Status, string> = {
-  synced: "Đã đồng bộ",
-  "local-newer": "Save mới trên máy này",
-  "cloud-newer": "Save mới trên Drive",
-  conflict: "Xung đột, cần bạn chọn",
-  "local-missing": "Save trên máy này đã mất",
-  "not-installed": "Chưa cài game, save chờ sẵn trên Drive",
-  "needs-confirmation": "Cần xác nhận đúng game",
-  ignored: "Đã bỏ qua",
-  busy: "Game đang chạy",
-  blocked: "Chưa làm được",
-};
-// what needs the user comes first
-const ORDER: Status[] = [
-  "conflict",
-  "needs-confirmation",
-  "blocked",
-  "local-missing",
-  "busy",
-  "cloud-newer",
-  "local-newer",
-  "synced",
-  "not-installed",
-  "ignored",
-];
-
-const size = (bytes: number) =>
-  bytes < 1024 * 1024 ? `${Math.ceil(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-const time = (ms: number) => (ms ? new Date(ms).toLocaleString("vi-VN") : "chưa có");
-function ago(ms: number): string {
-  if (!ms) return "chưa lần nào";
-  const minutes = Math.max(0, Math.floor((Date.now() - ms) / 60000));
-  if (minutes < 1) return "vừa xong";
-  if (minutes < 60) return `${minutes} phút trước`;
-  if (minutes < 1440) return `${Math.floor(minutes / 60)} giờ trước`;
-  return `${Math.floor(minutes / 1440)} ngày trước`;
-}
-
-function explain(error: string): string {
-  if (error.startsWith("not-connected")) return "Chưa đăng nhập Google Drive.";
-  if (error.includes("client_secret")) return "Chưa thấy file client_secret….json trong thư mục Downloads.";
-  if (error.startsWith("busy:")) return "Đang đồng bộ, thử lại sau.";
-  return error;
-}
-
-// ---- how it looks
-
-const GREEN = "#4fd18b";
-const BLUE = "#4aa8ff";
-const AMBER = "#ffb84d";
-const RED = "#ff6472";
-const GREY = "#8b95a5";
-
-const COLORS: Record<Status, string> = {
-  synced: GREEN,
-  "local-newer": BLUE,
-  "cloud-newer": BLUE,
-  conflict: RED,
-  "local-missing": AMBER,
-  "not-installed": GREY,
-  "needs-confirmation": AMBER,
-  ignored: GREY,
-  busy: BLUE,
-  blocked: AMBER,
-};
-const NEEDS_USER: Status[] = ["conflict", "needs-confirmation", "blocked", "local-missing"];
-
-const CSS = `
-@keyframes gamehub-spin { to { transform: rotate(360deg); } }
-@keyframes gamehub-slide { from { transform: translateX(-100%); } to { transform: translateX(350%); } }
-.gamehub-spin { animation: gamehub-spin 1.2s linear infinite; }
-.gamehub-slide { animation: gamehub-slide 1.4s ease-in-out infinite; }
-`;
-
-const row: CSSProperties = { display: "flex", alignItems: "center", gap: "10px" };
-const oneLine: CSSProperties = { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" };
-const minor: CSSProperties = { fontSize: "11px", lineHeight: "15px", color: "#aab4c3" };
-
-/** `part` is 0 to 1, or undefined while the length isn't known. */
-function Bar({ part, color }: { part?: number; color: string }) {
-  return (
-    <div style={{ height: "6px", borderRadius: "3px", background: "#ffffff1f", overflow: "hidden" }}>
-      {part === undefined ? (
-        <div
-          className="gamehub-slide"
-          style={{ height: "100%", width: "30%", borderRadius: "3px", background: color }}
-        />
-      ) : (
-        <div
-          style={{
-            height: "100%",
-            width: `${Math.max(3, part * 100)}%`,
-            borderRadius: "3px",
-            background: color,
-            transition: "width .4s",
-          }}
-        />
-      )}
-    </div>
-  );
-}
-
-/** What goes on, in one look. */
-function Hero(props: {
-  color: string;
-  icon: ReactNode;
-  spin?: boolean;
-  title: string;
-  text: string;
-  detail?: string;
-  children?: ReactNode;
-}) {
-  return (
-    <div
-      style={{
-        padding: "12px",
-        borderRadius: "12px",
-        background: `linear-gradient(135deg, ${props.color}40, #1a212d 65%)`,
-        border: `1px solid ${props.color}55`,
-        display: "flex",
-        flexDirection: "column",
-        gap: "10px",
-      }}
-    >
-      <div style={row}>
-        <div
-          style={{
-            width: "36px",
-            height: "36px",
-            flex: "none",
-            borderRadius: "50%",
-            background: props.color,
-            color: "#0e141b",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            fontSize: "17px",
-          }}
-        >
-          <div className={props.spin ? "gamehub-spin" : undefined} style={{ display: "flex" }}>
-            {props.icon}
-          </div>
-        </div>
-        <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: "15px", lineHeight: "19px", fontWeight: 700, color: "#fff" }}>{props.title}</div>
-          <div style={{ ...minor, ...oneLine }}>{props.text}</div>
-        </div>
-      </div>
-      {props.children}
-      {props.detail && <div style={minor}>{props.detail}</div>}
-    </div>
-  );
-}
-
-function LiveHero({ live }: { live: Live }) {
-  if (live.phase === "checking" || live.phase === "scanning") {
-    const checking = live.phase === "checking";
-    return (
-      <Hero
-        color={BLUE}
-        icon={checking ? <FaGoogleDrive /> : <FaSearch />}
-        title={checking ? "Đang xem trên Drive" : "Đang tìm save"}
-        text={checking ? "Xem máy khác đã gửi gì" : "Tìm trong mọi game trên máy này"}
-      >
-        <Bar color={BLUE} />
-      </Hero>
-    );
-  }
-  const up = live.phase === "uploading";
-  return (
-    <Hero
-      color={BLUE}
-      icon={up ? <FaCloudUploadAlt /> : <FaCloudDownloadAlt />}
-      title={`${up ? "Đang tải lên" : "Đang lấy về"} ${live.done + 1}/${live.total}`}
-      text={live.title}
-      detail={`${live.files} file, ${size(live.size)}. Lần đầu có thể lâu, bạn cứ để máy bật.`}
-    >
-      <Bar part={live.done / Math.max(1, live.total)} color={BLUE} />
-    </Hero>
-  );
-}
-
-function Stat({ value, label, color }: { value: number; label: string; color: string }) {
-  return (
-    <div style={{ flex: 1, padding: "8px 4px", borderRadius: "10px", background: "#ffffff0d", textAlign: "center" }}>
-      <div style={{ fontSize: "19px", lineHeight: "23px", fontWeight: 700, color }}>{value}</div>
-      <div style={{ ...minor, fontSize: "10px" }}>{label}</div>
-    </div>
-  );
-}
-
-/** The store's picture of a game, or a gamepad. */
-function Cover({ game }: { game: Game }) {
-  const [failed, setFailed] = useState(false);
-  const box: CSSProperties = {
-    width: "72px",
-    height: "34px",
-    flex: "none",
-    borderRadius: "5px",
-    background: "#ffffff14",
-    objectFit: "cover",
-  };
-  if (!game.steamId || failed) {
-    return (
-      <div style={{ ...box, display: "flex", alignItems: "center", justifyContent: "center", color: GREY }}>
-        <FaGamepad />
-      </div>
-    );
-  }
-  return (
-    <img
-      src={`https://cdn.cloudflare.steamstatic.com/steam/apps/${game.steamId}/header.jpg`}
-      loading="lazy"
-      style={box}
-      onError={() => setFailed(true)}
-    />
-  );
-}
-
-function GameRow({ game, moving, open }: { game: Game; moving: boolean; open: () => void }) {
-  const [focused, setFocused] = useState(false);
-  const color = moving ? BLUE : COLORS[game.status];
-  const when = game.localFiles ? game.localModifiedMs : (game.versions[0]?.createdMs ?? 0);
-  return (
-    <Focusable
-      onActivate={open}
-      onClick={open}
-      onGamepadFocus={() => setFocused(true)}
-      onGamepadBlur={() => setFocused(false)}
-      style={{
-        ...row,
-        padding: "7px",
-        marginBottom: "6px",
-        borderRadius: "10px",
-        borderLeft: `3px solid ${color}`,
-        background: focused ? "#ffffff2e" : "#ffffff0d",
-        cursor: "pointer",
-      }}
-    >
-      <Cover game={game} />
-      <div style={{ minWidth: 0, flex: 1 }}>
-        <div style={{ ...oneLine, fontSize: "13px", lineHeight: "17px", fontWeight: 600, color: "#fff" }}>
-          {game.title}
-        </div>
-        <div style={{ ...minor, ...oneLine, color }}>{moving ? "Đang chuyển…" : WORDS[game.status]}</div>
-        <div style={{ ...minor, ...oneLine, fontSize: "10px" }}>
-          {ago(when)}
-          {game.system === "linux" ? ", bản Linux" : ""}
-        </div>
-      </div>
-    </Focusable>
-  );
-}
-
-const say = (title: string, body: string) => toaster.toast({ title, body });
-
-function GameModal({ game, closeModal, done }: { game: Game; closeModal?: () => void; done: () => void }) {
-  const [working, setWorking] = useState(false);
-  const act = async (work: Promise<{ error?: string }>, text: string) => {
-    setWorking(true);
-    const answer = await work.catch((error) => ({ error: String(error) }));
-    setWorking(false);
-    say(game.title, answer?.error ? explain(answer.error) : text);
-    if (!answer?.error) {
-      closeModal?.();
-      done();
-    }
-  };
-  const ask = (version: Version | null) =>
-    showModal(
-      <ConfirmModal
-        strTitle={game.title}
-        strDescription={
-          version
-            ? `Dùng save từ ${version.device}, ${time(version.createdMs)}? Save hiện tại trên máy này được giữ lại trên Drive.`
-            : "Dùng save trên máy này làm bản mới nhất? Các bản khác vẫn còn trên Drive."
-        }
-        strOKButtonText="Dùng bản này"
-        strCancelButtonText="Hủy"
-        onOK={() => act(choose(game.game, game.system, version?.id ?? ""), "Đã chọn xong.")}
-      />,
-    );
-  const unlinked = game.status === "needs-confirmation" || game.status === "ignored";
-  return (
-    <ModalRoot closeModal={closeModal}>
-      <div className={staticClasses.Title}>{game.title}</div>
-      <div>
-        {WORDS[game.status]}
-        {game.message ? `: ${game.message}` : ""}
-      </div>
-      {game.places.map((place) => (
-        <div key={place} style={{ fontSize: "0.75em", opacity: 0.7, wordBreak: "break-all" }}>
-          {place}
-        </div>
-      ))}
-      {working && <Spinner style={{ height: "2em" }} />}
-      <Focusable style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "12px" }}>
-        {unlinked && (
-          <DialogButton disabled={working} onClick={() => act(confirm([game.game]), "Đã xác nhận.")}>
-            Đúng là save của game này
-          </DialogButton>
-        )}
-        {!unlinked && game.localFiles > 0 && (
-          <DialogButton disabled={working} onClick={() => ask(null)}>
-            Máy này: {time(game.localModifiedMs)}, {size(game.localSize)}
-          </DialogButton>
-        )}
-        {!unlinked &&
-          game.versions.slice(0, 20).map((version) => (
-            <DialogButton key={version.id} disabled={working} onClick={() => ask(version)}>
-              {version.newest ? "★ " : ""}
-              {version.device}: {time(version.createdMs)}, {size(version.size)}
-            </DialogButton>
-          ))}
-        {game.status !== "ignored" && (
-          <DialogButton disabled={working} onClick={() => act(ignore(game.game), "Đã bỏ qua.")}>
-            Không đồng bộ game này
-          </DialogButton>
-        )}
-      </Focusable>
-    </ModalRoot>
-  );
-}
+  Finding,
+  Game,
+  Outcome,
+  Live,
+  Info,
+  Update,
+  Synced,
+  info,
+  setAuto,
+  getLive,
+  status,
+  sync,
+  confirm,
+  checkUpdate,
+  connect,
+  ORDER,
+  size,
+  ago,
+  explain,
+  GREEN,
+  BLUE,
+  AMBER,
+  GREY,
+  NEEDS_USER,
+  CSS,
+  row,
+  Bar,
+  Hero,
+  LiveHero,
+  Stat,
+  GameRow,
+  say,
+} from "./shared";
 
 // Decky Loader's own installer: it asks the user, checks the hash, and
 // replaces the plugin
@@ -611,7 +222,12 @@ function Content() {
     if (answer?.error) say("Game Hub", explain(answer.error));
     await load(sync);
   };
+  const missing = (outcome?.withoutSaves ?? []).filter((game) => !game.inRegistry);
+  missing.sort((a, b) => b.suggested.length - a.suggested.length || a.title.localeCompare(b.title));
+  const unknown = outcome?.unknown ?? [];
+  const suggested = missing.filter((game) => game.suggested.length > 0).length;
   const waiting = games.filter((game) => NEEDS_USER.includes(game.status));
+  const needed = waiting.length + suggested;
   const others = games.filter((game) => !NEEDS_USER.includes(game.status));
   const synced = games.filter((game) => game.status === "synced").length;
   const busy = working || !!live;
@@ -643,12 +259,12 @@ function Content() {
         detail={explain(problem)}
       />
     );
-  } else if (waiting.length) {
+  } else if (needed) {
     hero = (
       <Hero
         color={AMBER}
         icon={<FaExclamation />}
-        title={`${waiting.length} game cần bạn xem`}
+        title={`${needed} game cần bạn xem`}
         text={`Đồng bộ ${ago(outcome?.lastSyncMs ?? 0)}`}
       />
     );
@@ -666,13 +282,14 @@ function Content() {
     <>
       <style>{CSS}</style>
       <NewVersion {...updates} />
+      <FindCard done={refresh} />
       <PanelSection>
         <PanelSectionRow>{hero}</PanelSectionRow>
         <PanelSectionRow>
           <div style={{ display: "flex", gap: "6px", marginTop: "8px" }}>
             <Stat value={games.length} label="Có save" color="#fff" />
             <Stat value={synced} label="Đã đồng bộ" color={GREEN} />
-            <Stat value={waiting.length} label="Cần xem" color={waiting.length ? AMBER : "#fff"} />
+            <Stat value={needed} label="Cần xem" color={needed ? AMBER : "#fff"} />
           </div>
         </PanelSectionRow>
         <PanelSectionRow>
@@ -713,6 +330,45 @@ function Content() {
         </PanelSection>
       )}
       {others.length > 0 && <PanelSection title={`Game (${others.length})`}>{list(others)}</PanelSection>}
+      {missing.length > 0 && (
+        <PanelSection title={`Chưa thấy save (${missing.length})`}>
+          {missing.map((game) => (
+            <PathRow
+              key={game.game}
+              color={game.suggested.length ? AMBER : GREY}
+              title={game.title}
+              text={game.suggested.length ? "Có chỗ khả nghi, bấm để xem" : "Bấm để tìm hoặc chọn chỗ lưu"}
+              open={() => showModal(<MissingModal game={game} done={refresh} />)}
+            />
+          ))}
+        </PanelSection>
+      )}
+      {unknown.length > 0 && (
+        <PanelSection title={`Save chưa rõ của game nào (${unknown.length})`}>
+          {unknown.slice(0, 30).map((save) => (
+            <PathRow
+              key={save.path}
+              color={GREY}
+              title={save.maybe ? `${save.name} (có thể là ${save.maybe})` : save.name}
+              text={`${save.files} file, ${size(save.size)}, ${ago(save.modifiedMs)}`}
+              open={() => showModal(<UnknownModal save={save} games={games} missing={missing} done={refresh} />)}
+            />
+          ))}
+        </PanelSection>
+      )}
+      <PanelSection title="Dọn dẹp máy">
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            description="Xóa compatdata và shader cache thừa của game đã gỡ. Save được đưa lên Drive trước."
+            onClick={() => showModal(<CleanModal />)}
+          >
+            <span style={{ ...row, justifyContent: "center", gap: "8px" }}>
+              <FaBroom /> Xem có thể dọn gì
+            </span>
+          </ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
       <Updates {...updates} />
     </>
   );
@@ -721,18 +377,33 @@ function Content() {
 export default definePlugin(() => {
   // the panel is closed most of the time: these are said from here
   let told = "";
-  const synced = addEventListener<[Synced]>("synced", ({ uploaded = [], restored = [], conflicts = [] }) => {
-    if (restored.length) say("Đã lấy save mới", restored.join(", "));
-    if (uploaded.length) say("Đã tải save lên Drive", uploaded.join(", "));
-    const now = conflicts.join(", ");
-    if (now && now !== told) say("Save xung đột, cần bạn chọn", now);
-    told = now;
+  let foundTold = "";
+  const synced = addEventListener<[Synced]>(
+    "synced",
+    ({ uploaded = [], restored = [], conflicts = [], found = [] }) => {
+      if (restored.length) say("Đã lấy save mới", restored.join(", "));
+      if (uploaded.length) say("Đã tải save lên Drive", uploaded.join(", "));
+      const now = conflicts.join(", ");
+      if (now && now !== told) say("Save xung đột, cần bạn chọn", now);
+      told = now;
+      const places = found.join(", ");
+      if (places && places !== foundTold) say("Thấy chỗ có vẻ là save", `${places}. Mở Game Hub để xác nhận.`);
+      foundTold = places;
+    },
+  );
+  const finding = addEventListener<[Finding]>("finding", ({ step, title }) => {
+    if (step === "waiting") say(title, "Sẵn sàng. Mở game và lưu một lần.");
+    if (step === "found") say(title, "Đã tìm thấy save. Bạn có thể đóng game.");
+    if (step === "nothing") say(title, "Chưa thấy save. Mở Game Hub để tự chọn.");
   });
   return {
     name: "Game Hub",
     titleView: <div className={staticClasses.Title}>Game Hub</div>,
     content: <Content />,
     icon: <FaCloudUploadAlt />,
-    onDismount: () => removeEventListener("synced", synced),
+    onDismount: () => {
+      removeEventListener("synced", synced);
+      removeEventListener("finding", finding);
+    },
   };
 });

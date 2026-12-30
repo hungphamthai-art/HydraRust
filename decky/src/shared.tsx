@@ -1,0 +1,428 @@
+import { Focusable } from "@decky/ui";
+import { callable, toaster } from "@decky/api";
+import { useState } from "react";
+import { FaCloudDownloadAlt, FaCloudUploadAlt, FaGamepad, FaGoogleDrive, FaSearch } from "react-icons/fa";
+import type { CSSProperties, ReactNode } from "react";
+
+export type Status =
+  | "synced"
+  | "local-newer"
+  | "cloud-newer"
+  | "conflict"
+  | "local-missing"
+  | "not-installed"
+  | "needs-confirmation"
+  | "ignored"
+  | "busy"
+  | "blocked";
+
+export interface Version {
+  id: string;
+  device: string;
+  createdMs: number;
+  files: number;
+  size: number;
+  newest: boolean;
+}
+
+/** One of several saves of a game: each time it is added to Steam again it
+ * gets a new Proton folder. */
+export interface Copy {
+  prefix: string;
+  files: number;
+  size: number;
+  modifiedMs: number;
+  used: boolean;
+}
+
+export interface Missing {
+  game: string;
+  title: string;
+  steamId: number | null;
+  inRegistry: boolean;
+  suggested: string[];
+}
+
+export interface Unknown {
+  path: string;
+  name: string;
+  files: number;
+  size: number;
+  modifiedMs: number;
+  maybe: string | null;
+}
+
+export interface Finding {
+  step: "preparing" | "waiting" | "playing" | "found" | "nothing" | "stopped";
+  game: string;
+  title: string;
+  running: boolean;
+  places: { path: string; files: string[]; likely: boolean; sure: boolean }[];
+  error?: string;
+}
+
+export interface Junk {
+  path: string;
+  kind: "prefix" | "shaders" | "kept";
+  id: string;
+  title: string;
+  size: number;
+  modifiedMs: number;
+  programs: string[];
+  recent: boolean;
+}
+
+export interface Cleaned {
+  freed?: number;
+  deleted?: string[];
+  saves?: string[];
+  failed?: [string, string][];
+  error?: string;
+}
+
+export interface Game {
+  game: string;
+  title: string;
+  steamId: number | null;
+  system: string;
+  status: Status;
+  confidence: "high" | "medium" | "low" | null;
+  places: string[];
+  localFiles: number;
+  localSize: number;
+  localModifiedMs: number;
+  versions: Version[];
+  copies?: Copy[];
+  message: string | null;
+}
+
+export interface Outcome {
+  games?: Game[];
+  uploaded?: string[];
+  restored?: string[];
+  offline?: string | null;
+  withoutSaves?: Missing[];
+  unknown?: Unknown[];
+  lastSyncMs?: number;
+  error?: string;
+}
+
+export interface Live {
+  phase: "done" | "checking" | "scanning" | "uploading" | "downloading";
+  title: string;
+  files: number;
+  size: number;
+  done: number;
+  total: number;
+  outcome: Outcome;
+}
+
+export interface Info {
+  connected?: boolean;
+  device?: string;
+  auto?: boolean;
+  error?: string;
+}
+
+export interface Update {
+  version?: string;
+  url?: string;
+  sha256?: string;
+  current?: string;
+  newer?: boolean;
+  error?: string;
+}
+
+export interface Synced {
+  uploaded?: string[];
+  restored?: string[];
+  conflicts?: string[];
+  found?: string[];
+  error?: string;
+}
+
+export const info = callable<[], Info>("info");
+export const setAuto = callable<[on: boolean], void>("set_auto");
+export const getLive = callable<[], { running?: boolean; live?: Live; error?: string }>("live");
+export const status = callable<[], Outcome>("status");
+export const sync = callable<[], Outcome>("sync");
+export const choose = callable<[game: string, system: string, version: string], { error?: string }>("choose");
+export const confirm = callable<[games: string[]], { error?: string }>("confirm");
+export const ignore = callable<[game: string], { error?: string }>("ignore");
+type Done = { error?: string };
+export const setFolders = callable<[game: string, paths: string[]], Done>("folders");
+export const useCopy = callable<[game: string, prefix: string], Done>("use_copy");
+export const findSave = callable<[game: string], Done>("find");
+export const getFinding = callable<[], Finding>("finding");
+export const stopFinding = callable<[], void>("stop_finding");
+export const listJunk = callable<[inUse: string[]], { junk?: Junk[]; error?: string }>("list_junk");
+export const deleteJunk = callable<[paths: string[], inUse: string[]], Cleaned>("delete_junk");
+export const checkUpdate = callable<[], Update>("check_update");
+export const connect = callable<[], { open?: string; error?: string }>("connect");
+
+export const WORDS: Record<Status, string> = {
+  synced: "Đã đồng bộ",
+  "local-newer": "Save mới trên máy này",
+  "cloud-newer": "Save mới trên Drive",
+  conflict: "Xung đột, cần bạn chọn",
+  "local-missing": "Save trên máy này đã mất",
+  "not-installed": "Chưa cài game, save chờ sẵn trên Drive",
+  "needs-confirmation": "Cần xác nhận đúng game",
+  ignored: "Đã bỏ qua",
+  busy: "Game đang chạy",
+  blocked: "Chưa làm được",
+};
+// what needs the user comes first
+export const ORDER: Status[] = [
+  "conflict",
+  "needs-confirmation",
+  "blocked",
+  "local-missing",
+  "busy",
+  "cloud-newer",
+  "local-newer",
+  "synced",
+  "not-installed",
+  "ignored",
+];
+
+export const size = (bytes: number) =>
+  bytes >= 1024 ** 3
+    ? `${(bytes / 1024 ** 3).toFixed(1)} GB`
+    : bytes < 1024 * 1024
+      ? `${Math.ceil(bytes / 1024)} KB`
+      : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+export const time = (ms: number) => (ms ? new Date(ms).toLocaleString("vi-VN") : "chưa có");
+export function ago(ms: number): string {
+  if (!ms) return "chưa lần nào";
+  const minutes = Math.max(0, Math.floor((Date.now() - ms) / 60000));
+  if (minutes < 1) return "vừa xong";
+  if (minutes < 60) return `${minutes} phút trước`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)} giờ trước`;
+  return `${Math.floor(minutes / 1440)} ngày trước`;
+}
+
+export function explain(error: string): string {
+  if (error.startsWith("not-connected")) return "Chưa đăng nhập Google Drive.";
+  if (error.includes("client_secret")) return "Chưa thấy file client_secret….json trong thư mục Downloads.";
+  if (error.includes("can't be a save folder")) return "Thư mục này quá rộng, không dùng làm chỗ lưu save được.";
+  if (error.includes("is not there")) return "Không còn thấy chỗ này.";
+  if (error.includes("in use")) return "Đang được dùng.";
+  if (error.includes("personal files")) return "Có quá nhiều file cá nhân bên trong, bạn xem lại trước.";
+  if (error.includes("list of games can't be read")) return "Không đọc được danh sách game của Steam nên chưa dám dọn.";
+  if (error.includes("two saves")) return "Có hai chỗ save giống nhau, hãy chọn một.";
+  if (error.startsWith("rclone:")) return "Không vào được Google Drive.";
+  if (error.startsWith("busy:")) return "Đang đồng bộ, thử lại sau.";
+  return error;
+}
+
+// ---- how it looks
+
+export const GREEN = "#4fd18b";
+export const BLUE = "#4aa8ff";
+export const AMBER = "#ffb84d";
+export const RED = "#ff6472";
+export const GREY = "#8b95a5";
+
+export const COLORS: Record<Status, string> = {
+  synced: GREEN,
+  "local-newer": BLUE,
+  "cloud-newer": BLUE,
+  conflict: RED,
+  "local-missing": AMBER,
+  "not-installed": GREY,
+  "needs-confirmation": AMBER,
+  ignored: GREY,
+  busy: BLUE,
+  blocked: AMBER,
+};
+export const NEEDS_USER: Status[] = ["conflict", "needs-confirmation", "blocked", "local-missing"];
+
+export const CSS = `
+@keyframes gamehub-spin { to { transform: rotate(360deg); } }
+@keyframes gamehub-slide { from { transform: translateX(-100%); } to { transform: translateX(350%); } }
+.gamehub-spin { animation: gamehub-spin 1.2s linear infinite; }
+.gamehub-slide { animation: gamehub-slide 1.4s ease-in-out infinite; }
+`;
+
+export const row: CSSProperties = { display: "flex", alignItems: "center", gap: "10px" };
+export const oneLine: CSSProperties = { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" };
+export const minor: CSSProperties = { fontSize: "11px", lineHeight: "15px", color: "#aab4c3" };
+
+/** `part` is 0 to 1, or undefined while the length isn't known. */
+export function Bar({ part, color }: { part?: number; color: string }) {
+  return (
+    <div style={{ height: "6px", borderRadius: "3px", background: "#ffffff1f", overflow: "hidden" }}>
+      {part === undefined ? (
+        <div
+          className="gamehub-slide"
+          style={{ height: "100%", width: "30%", borderRadius: "3px", background: color }}
+        />
+      ) : (
+        <div
+          style={{
+            height: "100%",
+            width: `${Math.max(3, part * 100)}%`,
+            borderRadius: "3px",
+            background: color,
+            transition: "width .4s",
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/** What goes on, in one look. */
+export function Hero(props: {
+  color: string;
+  icon: ReactNode;
+  spin?: boolean;
+  title: string;
+  text: string;
+  detail?: string;
+  children?: ReactNode;
+}) {
+  return (
+    <div
+      style={{
+        padding: "12px",
+        borderRadius: "12px",
+        background: `linear-gradient(135deg, ${props.color}40, #1a212d 65%)`,
+        border: `1px solid ${props.color}55`,
+        display: "flex",
+        flexDirection: "column",
+        gap: "10px",
+      }}
+    >
+      <div style={row}>
+        <div
+          style={{
+            width: "36px",
+            height: "36px",
+            flex: "none",
+            borderRadius: "50%",
+            background: props.color,
+            color: "#0e141b",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            fontSize: "17px",
+          }}
+        >
+          <div className={props.spin ? "gamehub-spin" : undefined} style={{ display: "flex" }}>
+            {props.icon}
+          </div>
+        </div>
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: "15px", lineHeight: "19px", fontWeight: 700, color: "#fff" }}>{props.title}</div>
+          <div style={{ ...minor, ...oneLine }}>{props.text}</div>
+        </div>
+      </div>
+      {props.children}
+      {props.detail && <div style={minor}>{props.detail}</div>}
+    </div>
+  );
+}
+
+export function LiveHero({ live }: { live: Live }) {
+  if (live.phase === "checking" || live.phase === "scanning") {
+    const checking = live.phase === "checking";
+    return (
+      <Hero
+        color={BLUE}
+        icon={checking ? <FaGoogleDrive /> : <FaSearch />}
+        title={checking ? "Đang xem trên Drive" : "Đang tìm save"}
+        text={checking ? "Xem máy khác đã gửi gì" : "Tìm trong mọi game trên máy này"}
+      >
+        <Bar color={BLUE} />
+      </Hero>
+    );
+  }
+  const up = live.phase === "uploading";
+  return (
+    <Hero
+      color={BLUE}
+      icon={up ? <FaCloudUploadAlt /> : <FaCloudDownloadAlt />}
+      title={`${up ? "Đang tải lên" : "Đang lấy về"} ${live.done + 1}/${live.total}`}
+      text={live.title}
+      detail={`${live.files} file, ${size(live.size)}. Lần đầu có thể lâu, bạn cứ để máy bật.`}
+    >
+      <Bar part={live.done / Math.max(1, live.total)} color={BLUE} />
+    </Hero>
+  );
+}
+
+export function Stat({ value, label, color }: { value: number; label: string; color: string }) {
+  return (
+    <div style={{ flex: 1, padding: "8px 4px", borderRadius: "10px", background: "#ffffff0d", textAlign: "center" }}>
+      <div style={{ fontSize: "19px", lineHeight: "23px", fontWeight: 700, color }}>{value}</div>
+      <div style={{ ...minor, fontSize: "10px" }}>{label}</div>
+    </div>
+  );
+}
+
+/** The store's picture of a game, or a gamepad. */
+export function Cover({ game }: { game: Game }) {
+  const [failed, setFailed] = useState(false);
+  const box: CSSProperties = {
+    width: "72px",
+    height: "34px",
+    flex: "none",
+    borderRadius: "5px",
+    background: "#ffffff14",
+    objectFit: "cover",
+  };
+  if (!game.steamId || failed) {
+    return (
+      <div style={{ ...box, display: "flex", alignItems: "center", justifyContent: "center", color: GREY }}>
+        <FaGamepad />
+      </div>
+    );
+  }
+  return (
+    <img
+      src={`https://cdn.cloudflare.steamstatic.com/steam/apps/${game.steamId}/header.jpg`}
+      loading="lazy"
+      style={box}
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
+export function GameRow({ game, moving, open }: { game: Game; moving: boolean; open: () => void }) {
+  const [focused, setFocused] = useState(false);
+  const color = moving ? BLUE : COLORS[game.status];
+  const when = game.localFiles ? game.localModifiedMs : (game.versions[0]?.createdMs ?? 0);
+  return (
+    <Focusable
+      onActivate={open}
+      onClick={open}
+      onGamepadFocus={() => setFocused(true)}
+      onGamepadBlur={() => setFocused(false)}
+      style={{
+        ...row,
+        padding: "7px",
+        marginBottom: "6px",
+        borderRadius: "10px",
+        borderLeft: `3px solid ${color}`,
+        background: focused ? "#ffffff2e" : "#ffffff0d",
+        cursor: "pointer",
+      }}
+    >
+      <Cover game={game} />
+      <div style={{ minWidth: 0, flex: 1 }}>
+        <div style={{ ...oneLine, fontSize: "13px", lineHeight: "17px", fontWeight: 600, color: "#fff" }}>
+          {game.title}
+        </div>
+        <div style={{ ...minor, ...oneLine, color }}>{moving ? "Đang chuyển…" : WORDS[game.status]}</div>
+        <div style={{ ...minor, ...oneLine, fontSize: "10px" }}>
+          {ago(when)}
+          {game.system === "linux" ? ", bản Linux" : ""}
+        </div>
+      </div>
+    </Focusable>
+  );
+}
+
+export const say = (title: string, body: string) => toaster.toast({ title, body });
