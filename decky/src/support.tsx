@@ -3,7 +3,7 @@ import { useState } from "react";
 import { loadSupport } from "./data";
 import type { Support, Whole } from "./data";
 import { ask } from "./install";
-import { AMBER, Button, Card, GREEN, SUB, Text } from "./kit";
+import { AMBER, Button, GREEN, SUB, Text } from "./kit";
 import { explain, say } from "./shared";
 import { plain } from "./steamtime";
 
@@ -80,13 +80,13 @@ export function reads(game: Whole, all: Record<number, Support>): "yes" | "no" |
   return color === GREEN ? "yes" : color === AMBER ? "no" : color ? "none" : undefined;
 }
 
-/** On top of a game's achievements: whether playing it will bring any. */
-export function SupportCard({ game, all }: { game: Whole; all: Record<number, Support> }) {
+/** Only what the user can or should know of: that it works needs no word. */
+export function SupportLine({ game, all }: { game: Whole; all: Record<number, Support> }) {
   const [working, setWorking] = useState(false);
   const words = supportOf(game, all);
   const steam = game.steam ?? game.trophies?.steam;
   const step = steam ? all[steam]?.step : undefined;
-  if (!words) return null;
+  if (!words || words.color === GREEN) return null;
   const turnOn = async () => {
     setWorking(true);
     try {
@@ -101,21 +101,15 @@ export function SupportCard({ game, all }: { game: Whole; all: Record<number, Su
     setWorking(false);
   };
   return (
-    <Card style={{ borderColor: words.color }}>
-      <Text size={14} bold color={words.color}>
-        {words.short}
-      </Text>
-      <Text size={12} color={SUB} wrap>
+    <>
+      <Text size={12} color={words.color} wrap>
         {words.long}
       </Text>
       {step === "off" && !game.steams && (
-        <>
-          <div style={{ height: "8px" }} />
-          <Button main disabled={working} open={turnOn}>
-            {working ? "Đang bật" : "Bật ghi thành tựu"}
-          </Button>
-        </>
+        <Button main disabled={working} open={turnOn}>
+          {working ? "Đang bật" : "Bật ghi thành tựu"}
+        </Button>
       )}
-    </Card>
+    </>
   );
 }

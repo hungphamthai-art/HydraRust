@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use hub_discovery::machine::Machine;
 use hub_discovery::process;
+use hub_sync::accounts;
 use hub_sync::clean;
 use hub_sync::companion::{Arrivals, Companion, Note, sync_games};
 use hub_sync::engine::{Outcome, Phase, Status, live};
@@ -48,7 +49,7 @@ use hub_sync::patches::{self, Moving};
 use hub_sync::play::{self, Games, Tracker};
 use hub_sync::session::{Session, cached, computer_name, default_folder};
 use hub_sync::trace;
-use hub_sync::{milestones, outside, packs, report, support, trophies, why};
+use hub_sync::{milestones, outside, packs, report, support, trophies};
 use serde_json::json;
 
 const LEARN_AFTER: Duration = Duration::from_secs(90);
@@ -213,6 +214,15 @@ impl App {
                 });
             }
         });
+    }
+
+    fn steam_roots(&self) -> Vec<PathBuf> {
+        match &self.session.home {
+            Some(home) => Some(Machine::linux(home)),
+            None => Machine::current(),
+        }
+        .map(|m| m.steam_roots)
+        .unwrap_or_default()
     }
 
     fn scan(&mut self, asking: bool) -> Result<()> {
@@ -733,24 +743,32 @@ fn run(app: &mut App) -> Result<()> {
             println!("{}", json!({ "title": title, "news": news }));
             Ok(())
         }
-        // why a game's achievements show or don't
-        ["trophies", "why", title, steam] => {
-            app.session.machine()?;
-            let machine = match &app.session.home {
-                Some(home) => Some(Machine::linux(home)),
-                None => Machine::current(),
-            };
-            let folder = &app.session.folder;
-            let checks = why::of(folder, machine.as_ref(), title, steam.parse().ok());
-            println!("{}", json!({ "checks": checks }));
-            Ok(())
-        }
         // what Steam says of its own games: a list as JSON
         ["trophies", "steam", list] => {
             let list: Vec<trophies::FromSteam> =
                 serde_json::from_str(list).map_err(|e| e.to_string())?;
-            let count = trophies::from_steam(&app.session.folder, &list)?;
+            let count = trophies::from_client(&app.session.folder, &app.steam_roots(), list)?;
             println!("{}", json!({ "count": count }));
+            Ok(())
+        }
+        // whose achievements in Steam are the user's
+        ["trophies", "accounts"] => {
+            let list = accounts::list(&app.session.folder, &app.steam_roots())?;
+            println!("{}", json!({ "accounts": list }));
+            Ok(())
+        }
+        ["trophies", "accounts", "choose", ids @ ..] => {
+            let ids: Vec<u64> = ids.iter().filter_map(|id| id.parse().ok()).collect();
+            accounts::choose(&app.session.folder, ids)?;
+            // the numbers of the last time do without the list of games
+            let _ = app.session.machine();
+            let machine = match &app.session.home {
+                Some(home) => Some(Machine::linux(home)),
+                None => Machine::current(),
+            };
+            trophies::scan(&app.session.folder, machine.as_ref())?;
+            let list = accounts::list(&app.session.folder, &app.steam_roots())?;
+            println!("{}", json!({ "accounts": list }));
             Ok(())
         }
         // the whole list of one game

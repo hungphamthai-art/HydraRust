@@ -7748,6 +7748,7 @@
     "trace_backed_up": "Backed up",
     "power_down": "Game Hub is saving your game to Drive",
     "error_broken": "The save on this device looks broken: it was cut off while it was written. Choose the last good one.",
+    "steam_cloud": "Steam Cloud keeps this save here; Game Hub only sends a copy to Drive.",
     "setup_send": "Move Hydra to another device",
     "setup_description": "Sends your download sources, the games in your library and your Real-Debrid account to the other device, through your own Drive. It takes them when the app opens there, and the copy in Drive is then deleted for good.",
     "setup_confirm": "Send",
@@ -7999,9 +8000,6 @@
     "error_changed": "The game's files changed while they were sent. Close the game and the installer, then try again."
   },
   "hub_trophies": {
-    "checking": "Checking…",
-    "why_hide": "Hide the details",
-    "why": "Why do they show, or not?",
     "open_mod": "Open the mod page",
     "ways": "Ways to have it read",
     "by_hand_only": "Can't be read from the game, mark it yourself",

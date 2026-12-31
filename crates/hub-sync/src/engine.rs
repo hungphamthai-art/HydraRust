@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hub_discovery::classify::is_settings;
 use hub_discovery::fingerprint::{hash_file, is_settled};
-use hub_discovery::machine::{Environment, Install, Machine};
+use hub_discovery::machine::{Environment, Install, Machine, Store as Shop};
 use hub_discovery::manifest::{Manifest, Os};
 use hub_discovery::mapping::{Target, target};
 use hub_discovery::process::{self, Process};
@@ -212,6 +212,8 @@ pub struct Engine<'a> {
     pub store: &'a dyn Store,
     pub machine: &'a Machine,
     pub manifest: &'a Manifest,
+    /// Steam's numbers of the games whose saves Steam Cloud keeps here.
+    in_steam_cloud: Vec<u64>,
     pub processes: Vec<Process>,
     pub state: State,
     pub on_live: Option<OnLive>,
@@ -314,6 +316,7 @@ impl<'a> Engine<'a> {
             store,
             machine,
             manifest,
+            in_steam_cloud: crate::accounts::in_steam_cloud(&machine.steam_roots),
             processes,
             state,
             on_live: None,
@@ -1174,6 +1177,84 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Steam Cloud brings this game's save itself: two that write the same
+    /// files would undo each other. Only of the copy Steam installed: one
+    /// the user added by hand has nobody else.
+    fn is_steams_to_write(&self, key: &str, local: Option<&Local>) -> bool {
+        let game = key.split('/').next().unwrap_or_default();
+        self.installs_of(game)
+            .iter()
+            .filter(|i| i.store == Shop::Steam)
+            .filter_map(|i| i.id.as_deref())
+            .filter(|id| id.parse().is_ok_and(|n| self.in_steam_cloud.contains(&n)))
+            .any(|id| {
+                local.and_then(|l| l.prefix.as_ref()).is_none_or(|p| {
+                    p.components()
+                        .any(|c| c.as_os_str().to_string_lossy() == *id)
+                })
+            })
+    }
+
+    /// The same for a save that is only sent. It goes on from what this
+    /// device sent last, so another device that has something else is asked,
+    /// and nothing is written here. With the version it goes on from.
+    fn judge_to_send(
+        &self,
+        key: &str,
+        local: Option<&Local>,
+        history: &History,
+    ) -> (Status, Option<String>, Option<Version>) {
+        if let Some((status, message)) = local.and_then(|l| l.problem.clone()) {
+            return (status, Some(message).filter(|m| !m.is_empty()), None);
+        }
+        let game = key.split('/').next().unwrap_or_default();
+        if self.state.ignored.contains(game) {
+            return (Status::Ignored, None, None);
+        }
+        let heads = history.heads();
+        let Some(local) = local.filter(|l| !l.files.is_empty()) else {
+            return (Status::CloudNewer, Some("steam-cloud".into()), None);
+        };
+        let files = &local.files;
+        if heads.is_empty() {
+            return (Status::LocalNewer, None, None);
+        }
+        if !history.is_complete() {
+            let message = "part of the history has not arrived yet";
+            return (Status::Blocked, Some(message.into()), None);
+        }
+        let kept = history.kept();
+        let same = |v: &Version| same_files(files, &fit(&v.files, files));
+        // a head first: the next one goes on from it
+        let sent = heads.iter().copied().find(|v| same(v)).or_else(|| {
+            let mut all = history.versions.values();
+            all.find(|v| kept.contains(v.id.as_str()) && same(v))
+        });
+        if let Some(sent) = sent {
+            return (
+                Status::Synced,
+                Some("steam-cloud".into()),
+                Some(sent.clone()),
+            );
+        }
+        let base = self
+            .state
+            .base
+            .get(key)
+            .and_then(|id| history.versions.get(id));
+        let base_files = base.map_or_else(Vec::new, |b| fit(&b.files, files));
+        if looks_broken(local, &base_files) {
+            return (Status::Conflict, Some("broken-save".into()), None);
+        }
+        let from = base.map(|base| {
+            let again = |v: &&&Version| {
+                same_files(&fit(&v.files, files), &base_files) && history.descends(&v.id, &base.id)
+            };
+            (*heads.iter().find(again).unwrap_or(&base)).clone()
+        });
+        (Status::LocalNewer, None, from)
+    }
+
     fn describe(
         &self,
         key: &str,
@@ -1848,14 +1929,24 @@ impl<'a> Engine<'a> {
         all.dedup();
         let mut work: Vec<(usize, &String, Option<Version>)> = Vec::new();
         let mut starts: Vec<(usize, String)> = Vec::new();
+        let mut kept_by_steam: Vec<String> = Vec::new();
         for key in all {
             if only.is_some_and(|o| !key.starts_with(&format!("{o}/"))) {
                 continue;
             }
             let here = local.get(key);
             let history = histories.get(key).unwrap_or(&empty);
-            let (status, message) = self.judge(key, here, history);
-            let head = history.heads().first().map(|v| (*v).clone());
+            let steams = self.is_steams_to_write(key, here);
+            let (status, message, head) = if steams {
+                self.judge_to_send(key, here, history)
+            } else {
+                let (status, message) = self.judge(key, here, history);
+                let head = history.heads().first().map(|v| (*v).clone());
+                (status, message, head)
+            };
+            if steams {
+                kept_by_steam.push(key.clone());
+            }
             if act
                 && status == Status::Conflict
                 && let (Some(here), Some(head)) = (here, &head)
@@ -1885,6 +1976,7 @@ impl<'a> Engine<'a> {
             if act && outcome.offline.is_none() {
                 if status == Status::Conflict
                     && !self.while_playing
+                    && !steams
                     && let Some(here) = here
                     && let [head] = history.heads()[..]
                     && self.is_new_start(key, here, message.as_deref())
@@ -1895,7 +1987,7 @@ impl<'a> Engine<'a> {
                     (Status::LocalNewer, Some(_), head) => {
                         work.push((outcome.games.len(), key, head));
                     }
-                    (Status::CloudNewer, _, Some(head)) if !self.while_playing => {
+                    (Status::CloudNewer, _, Some(head)) if !self.while_playing && !steams => {
                         work.push((outcome.games.len(), key, Some(head)));
                     }
                     _ => {}
@@ -1972,7 +2064,10 @@ impl<'a> Engine<'a> {
                 let (Some(here), Some(history)) = (local.get(&key), histories.get(&key)) else {
                     continue;
                 };
-                if game.status != Status::Synced || here.files.is_empty() {
+                if game.status != Status::Synced
+                    || here.files.is_empty()
+                    || kept_by_steam.contains(&key)
+                {
                     continue;
                 }
                 let [head] = history.heads()[..] else {

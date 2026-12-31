@@ -1997,6 +1997,7 @@
     "trace_backed_up": "Đã sao lưu",
     "power_down": "Game Hub đang lưu save của bạn lên Drive",
     "error_broken": "Save trên máy này có vẻ bị hỏng vì tắt giữa lúc đang ghi. Hãy chọn bản tốt gần nhất.",
+    "steam_cloud": "Steam Cloud giữ save trên máy này, app chỉ chép lên Drive.",
     "setup_send": "Chuyển Hydra sang máy khác",
     "setup_description": "Gửi nguồn tải, danh sách game trong thư viện và tài khoản Real-Debrid của bạn sang máy kia, qua Drive của bạn. Máy kia mở app là tự nhận, nhận xong thì bản trên Drive bị xóa hẳn.",
     "setup_confirm": "Gửi",
@@ -2248,9 +2249,6 @@
     "error_changed": "File của game đổi trong lúc gửi. Đóng game và trình cài, rồi thử lại."
   },
   "hub_trophies": {
-    "checking": "Đang kiểm tra…",
-    "why_hide": "Ẩn chi tiết",
-    "why": "Vì sao hiện hoặc không hiện?",
     "open_mod": "Mở trang mod",
     "ways": "Cách để đọc được",
     "by_hand_only": "Chưa đọc được từ game, bạn tự đánh dấu",

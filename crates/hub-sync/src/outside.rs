@@ -17,6 +17,8 @@ pub struct Outside {
     pub steam: Option<u64>,
     /// `Steam`, `RPCS3`, `shadPS4`, `Xenia`.
     pub source: &'static str,
+    /// Of Steam's: whose they are.
+    pub account: Option<u64>,
     pub list: Vec<Definition>,
     /// Names and when they were reached, in milliseconds; 0: nobody knows.
     pub reached: Vec<(String, u64)>,
@@ -121,13 +123,16 @@ fn tree(file: &Path) -> Option<Node> {
 /// What `appcache/stats` says of every game Steam ever showed here.
 fn steam(root: &Path) -> Vec<Outside> {
     let folder = root.join("appcache/stats");
-    let mut out: BTreeMap<u64, Outside> = BTreeMap::new();
+    let mut out: BTreeMap<(u64, u64), Outside> = BTreeMap::new();
     for file in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
         let name = file.file_name().to_string_lossy().into_owned();
-        let Some(app) = name
+        let Some((account, app)) = name
             .strip_prefix("UserGameStats_")
             .and_then(|n| n.strip_suffix(".bin"))
-            .and_then(|n| n.rsplit('_').next()?.parse::<u64>().ok())
+            .and_then(|n| {
+                let (account, app) = n.split_once('_')?;
+                Some((account.parse::<u64>().ok()?, app.parse::<u64>().ok()?))
+            })
         else {
             continue;
         };
@@ -135,10 +140,11 @@ fn steam(root: &Path) -> Vec<Outside> {
         let (Some(own), Some(schema)) = (tree(&file.path()), tree(&schema)) else {
             continue;
         };
-        let one = out.entry(app).or_insert_with(|| Outside {
+        let one = out.entry((account, app)).or_insert_with(|| Outside {
             title: schema.said("gamename").to_string(),
             steam: Some(app),
             source: "Steam",
+            account: Some(account),
             ..Outside::default()
         });
         let stats = schema.get("stats").map(|s| s.below.as_slice());
@@ -586,7 +592,8 @@ fn success_story(bytes: &[u8]) -> Option<Outside> {
 
 // ----
 
-/// Together: of two profiles of a game, what either reached.
+/// Together: of two profiles of a game, what either reached. Not of two
+/// accounts of Steam: they may be two people.
 pub fn all(steam_roots: &[PathBuf], home: Option<&Path>) -> Vec<Outside> {
     let mut found: Vec<Outside> = steam_roots.iter().flat_map(|r| steam(r)).collect();
     for (source, root) in home.map(emulators).unwrap_or_default() {
@@ -608,9 +615,10 @@ pub fn all(steam_roots: &[PathBuf], home: Option<&Path>) -> Vec<Outside> {
     }
     let mut out: Vec<Outside> = Vec::new();
     for one in found {
-        let same = out
-            .iter_mut()
-            .find(|o| o.source == one.source && o.steam == one.steam && o.title == one.title);
+        let same = out.iter_mut().find(|o| {
+            (o.source, o.account, o.steam) == (one.source, one.account, one.steam)
+                && o.title == one.title
+        });
         match same {
             Some(old) => {
                 for (name, at) in one.reached {
@@ -717,6 +725,7 @@ mod tests {
         let found = all(&[dir.path().to_path_buf()], None);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Life is Strange");
+        assert_eq!(found[0].account, Some(77));
         assert_eq!(found[0].list.len(), 2);
         assert!(found[0].list[0].hidden && found[0].list[0].icon.ends_with("/319630/abc.jpg"));
         assert_eq!(found[0].reached, [("ACH_B".to_string(), 1_700_000_000_000)]);

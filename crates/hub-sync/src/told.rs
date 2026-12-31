@@ -43,12 +43,17 @@ pub fn read(file: &Path, list: &[String]) -> Vec<String> {
     let Ok(bytes) = std::fs::read(file) else {
         return Vec::new();
     };
-    let told = if bytes.starts_with(b"GVAS") {
+    let (told, sure) = if bytes.starts_with(b"GVAS") {
         unreal(&bytes)
     } else {
-        stardew(&bytes)
+        (stardew(&bytes), true)
     };
-    on_the_list(&told, list)
+    let found = on_the_list(&told, list);
+    // all of them: more likely the game's own list than a finished game
+    if !sure && found.len() >= list.len() {
+        return Vec::new();
+    }
+    found
 }
 
 /// The list's own names for `told`: the same, or one that ends in it
@@ -132,7 +137,16 @@ impl Bytes<'_> {
 
 /// A list, set or map of names in a property that is called after
 /// achievements.
-fn unreal(bytes: &[u8]) -> Vec<String> {
+/// Also whether they can only be the ones that were reached.
+fn unreal(bytes: &[u8]) -> (Vec<String>, bool) {
+    const REACHED: [&str; 6] = [
+        "unlocked",
+        "earned",
+        "completed",
+        "achieved",
+        "obtained",
+        "awarded",
+    ];
     const WORD: &[u8] = b"chievement";
     let mut from = 0;
     while let Some(found) = bytes[from..].windows(WORD.len()).position(|w| w == WORD) {
@@ -166,10 +180,12 @@ fn unreal(bytes: &[u8]) -> Vec<String> {
             continue;
         }
         if let Some(names) = entries(bytes, read.at, &kind) {
-            return names;
+            // a map says itself which of them were
+            let sure = kind == "MapProperty" || REACHED.iter().any(|w| lower.contains(w));
+            return (names, sure);
         }
     }
-    Vec::new()
+    (Vec::new(), false)
 }
 
 /// The names in the property whose header goes on at `from`. Versions of
@@ -246,9 +262,9 @@ mod tests {
             new.push(on);
         }
         new.extend(text("CurrentSpawnLocation"));
-        assert_eq!(unreal(&new), ["002", "001"]);
+        assert_eq!(unreal(&new).0, ["002", "001"]);
         let names = list(&["ACH_001", "ACH_002", "ACH_007", "ACH_0012"]);
-        assert_eq!(on_the_list(&unreal(&new), &names), ["ACH_002", "ACH_001"]);
+        assert_eq!(on_the_list(&unreal(&new).0, &names), ["ACH_002", "ACH_001"]);
 
         // an older Unreal, with a plain list
         let mut old = b"GVAS".to_vec();
@@ -260,10 +276,23 @@ mod tests {
         old.extend(2i32.to_le_bytes());
         old.extend(text("FIRST_BOSS"));
         old.extend(text("ALL_MAPS"));
-        assert_eq!(unreal(&old), ["FIRST_BOSS", "ALL_MAPS"]);
+        assert_eq!(unreal(&old).0, ["FIRST_BOSS", "ALL_MAPS"]);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.sav");
+        std::fs::write(&file, &old).unwrap();
+        let names = list(&["FIRST_BOSS", "ALL_MAPS"]);
+        assert_eq!(read(&file, &names).len(), 2);
+        // the same two in a list that doesn't say they were reached
+        let from = old.windows(8).position(|w| w == b"Unlocked").unwrap() - 4;
+        let mut whole = old[..from].to_vec();
+        whole.extend(text("GameAchievements"));
+        whole.extend(&old[from + 4 + "UnlockedAchievements".len() + 1..]);
+        std::fs::write(&file, &whole).unwrap();
+        assert_eq!(unreal(&whole).0.len(), 2);
+        assert!(read(&file, &names).is_empty());
         // cut off, or something else of that name
-        assert!(unreal(&old[..old.len() - 4]).is_empty());
-        assert!(unreal(b"GVAS\x10\0\0\0AchievementCount\0").is_empty());
+        assert!(unreal(&old[..old.len() - 4]).0.is_empty());
+        assert!(unreal(b"GVAS\x10\0\0\0AchievementCount\0").0.is_empty());
     }
 
     #[test]

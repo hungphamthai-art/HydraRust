@@ -9,7 +9,6 @@ use std::time::Instant;
 use ::hub_sync::play;
 use ::hub_sync::report::{Scan, Step};
 use ::hub_sync::trophies::{self, GameTrophies, How, Trophy, Way};
-use ::hub_sync::why::{self, Check, Sign};
 use chrono::{Local, TimeZone};
 use gpui::{
     AnyElement, App, Context, EventEmitter, FontWeight, IntoElement, ParentElement, Render,
@@ -58,8 +57,6 @@ pub struct TrophiesPage {
     /// What the scan is at.
     at: Option<Scan>,
     /// What was looked at for one game, by its key.
-    checks: Option<(String, Vec<Check>)>,
-    checking: bool,
     icons: HashMap<String, Option<Arc<RenderImage>>>,
 }
 
@@ -198,8 +195,6 @@ impl TrophiesPage {
             shown: LISTED,
             scanning: false,
             at: None,
-            checks: None,
-            checking: false,
             icons: HashMap::new(),
         }
     }
@@ -276,74 +271,6 @@ impl TrophiesPage {
                 }
             },
         );
-    }
-
-    fn look_why(&mut self, game: &GameTrophies, cx: &mut Context<Self>) {
-        if self.checking {
-            return;
-        }
-        if self.checks.take().is_some_and(|(key, _)| key == game.key) {
-            cx.notify();
-            return;
-        }
-        self.checking = true;
-        cx.notify();
-        let (weak, key) = (cx.entity().downgrade(), game.key.clone());
-        let (title, steam) = (game.title.clone(), game.steam);
-        ui_thread::spawn(
-            "trophies-why",
-            move || {
-                let folder = hub_sync::folder()?;
-                let machine = hub_discovery::machine::Machine::current();
-                Some(why::of(&folder, machine.as_ref(), &title, steam))
-            },
-            move |checks, cx| {
-                let _ = weak.update(cx, |page, cx| {
-                    page.checking = false;
-                    page.checks = checks.map(|c| (key, c));
-                    cx.notify();
-                });
-            },
-        );
-    }
-
-    fn why(&self, game: &GameTrophies, cx: &mut Context<Self>) -> AnyElement {
-        let shown = self.checks.as_ref().filter(|(key, _)| *key == game.key);
-        let own = game.clone();
-        let mut out = div().flex().flex_col().gap(px(8.)).child(
-            div().flex().child(
-                button("trophies-why", ButtonTheme::Outline)
-                    .label(t(if self.checking {
-                        "checking"
-                    } else if shown.is_some() {
-                        "why_hide"
-                    } else {
-                        "why"
-                    }))
-                    .disabled(self.checking)
-                    .on_click(cx.listener(move |page: &mut TrophiesPage, _, _, cx| {
-                        page.look_why(&own, cx);
-                    })),
-            ),
-        );
-        for check in shown.map(|(_, c)| c.as_slice()).unwrap_or_default() {
-            let color = match check.sign {
-                Sign::Good => theme::SUCCESS,
-                Sign::Bad => theme::WARNING,
-                Sign::Plain => theme::BODY,
-            };
-            out = out.child(
-                div()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(hex(color))
-                            .child(check.title),
-                    )
-                    .child(small(check.text.clone())),
-            );
-        }
-        out.into_any_element()
     }
 
     fn picture(
@@ -636,7 +563,6 @@ impl TrophiesPage {
                             })),
                     ),
             )
-            .child(self.why(game, cx))
             .child(div().flex().child(segmented(
                 "trophies-filter",
                 vec![

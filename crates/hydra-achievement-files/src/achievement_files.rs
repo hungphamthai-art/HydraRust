@@ -566,7 +566,10 @@ pub fn process_goldberg(json: &Value) -> Vec<Unlock> {
     let earned = |v: &Value| match v.get("earned") {
         Some(Value::Bool(b)) => *b,
         Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::String(s)) => !matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no"
+        ),
         _ => false,
     };
     let time = |v: &Value| {

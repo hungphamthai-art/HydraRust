@@ -27,7 +27,6 @@ import { SOUNDS, play as playSound } from "./sounds";
 import type { Sound } from "./sounds";
 import { toast } from "./popup";
 import { Ways } from "./ways";
-import { Why } from "./why";
 import { plain } from "./steamtime";
 import {
   change,
@@ -96,7 +95,7 @@ import {
 } from "./shared";
 import { steamTrophies } from "./steamtrophies";
 import { CUPS, Cups, Milestones, cupOf } from "./milestones";
-import { SupportCard, reads, supportOf, supportWords } from "./support";
+import { SupportLine, reads, supportOf, supportWords } from "./support";
 import { TrophyLine, learnTrophies, markTrophy } from "./trophies";
 import type { GameTrophies, Trophy } from "./trophies";
 import type { Updating } from "./update";
@@ -708,7 +707,13 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
         <ListRow
           left={<LuTrophy color={trophies ? AMBER : SUB} />}
           title="Thành tựu"
-          text={[reached, supportOf(game, state.support)?.short.replace("Thành tựu: ", "")].filter(Boolean).join(", ")}
+          text={[
+            reached,
+            // that it works needs no word
+            reads(game, state.support) === "no" && supportOf(game, state.support)?.short.replace("Thành tựu: ", ""),
+          ]
+            .filter(Boolean)
+            .join(", ")}
           open={() => go({ name: "game-trophies", key: game.key })}
         />
         <ListRow
@@ -956,7 +961,7 @@ export function Saves({ go }: { go: Go }) {
               key={`${game.game}/${game.system}`}
               left={<Small title={game.title} steam={game.steamId} />}
               title={game.title}
-              text={WORDS[game.status]}
+              text={game.message === "steam-cloud" ? "Đã chép lên Drive, Steam Cloud giữ trên máy" : WORDS[game.status]}
               color={COLORS[game.status]}
               right={<span style={{ color: SUB, fontSize: "11px", flex: "none" }}>{game.localFiles ? size(game.localSize) : ""}</span>}
               open={() => showModal(<GameModal game={game} done={loadSaves} />)}
@@ -1368,8 +1373,7 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
   if (!own) {
     return (
       <>
-        <SupportCard game={game} all={state.support} />
-      <Why game={game} />
+        <SupportLine game={game} all={state.support} />
         {asking ? (
           <Empty>Đang lấy danh sách thành tựu của {game.title}</Empty>
         ) : (
@@ -1445,50 +1449,51 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
   );
   return (
     <>
-      <Card style={line}>
-        <Art title={game.title} steam={game.steam} shape="tall" style={{ width: "46px", height: "68px", borderRadius: "8px" }} />
-        <div style={grow}>
-          <Text size={15} bold>
-            {game.title}
-          </Text>
-          <Text size={12} color={SUB}>
-            {own.complete ? `${own.unlocked} trên ${total}, ${Math.round((own.unlocked / Math.max(1, total)) * 100)}%` : `${own.unlocked} đã đạt`}
-          </Text>
-          {own.complete && (
-            <div style={{ marginTop: "6px" }}>
-              <Meter part={own.unlocked / Math.max(1, total)} />
+      <Card>
+        <div style={line}>
+          <Art title={game.title} steam={game.steam} shape="tall" style={{ width: "46px", height: "68px", borderRadius: "8px" }} />
+          <div style={grow}>
+            <div style={{ ...line, justifyContent: "space-between" }}>
+              <Text size={15} bold>
+                {game.title}
+              </Text>
+              {own.complete && (
+                <span style={{ flex: "none", fontSize: "15px", fontWeight: 700 }}>
+                  {Math.round((own.unlocked / Math.max(1, total)) * 100)}%
+                </span>
+              )}
             </div>
-          )}
+            <Text size={12} color={SUB}>
+              {own.complete ? `${own.unlocked} trên ${total} thành tựu` : `${own.unlocked} đã đạt`}
+            </Text>
+            {own.complete && (
+              <div style={{ marginTop: "7px" }}>
+                <Meter part={own.unlocked / Math.max(1, total)} />
+              </div>
+            )}
+          </div>
         </div>
+        {own.trophies.some((one) => cupOf(one)) && (
+          <div style={{ marginTop: "11px" }}>
+            <Cups trophies={own.trophies} complete={own.complete} />
+          </div>
+        )}
       </Card>
-      {own.trophies.some((one) => cupOf(one)) && (
-        <Card>
-          <Cups trophies={own.trophies} complete={own.complete} />
-        </Card>
-      )}
-      <SupportCard game={game} all={state.support} />
-      <Why game={game} />
+      <SupportLine game={game} all={state.support} />
       <Tabs
         value={filter}
         change={setFilter}
         options={[
           ["all", "Tất cả"],
           ["done", "Đã đạt"],
-          ["going", "Đang làm"],
           ["left", "Chưa đạt"],
+          // most games don't say how far one is
+          ...(own.trophies.some((one) => !one.unlock && (one.have ?? 0) > 0) ? [["going", "Đang làm"] as ["going", string]] : []),
           ["rare", "Hiếm"],
         ]}
       />
       {(asking || problem) && <Empty>{asking ? "Đang lấy tên và danh sách đầy đủ" : problem}</Empty>}
       {!list.length && <Empty>Không có thành tựu nào loại này.</Empty>}
-      {!game.steams && (
-        <ToggleField
-          label="Đánh dấu nhanh"
-          description="Bấm vào là đánh dấu luôn, không hỏi lại"
-          checked={fast}
-          onChange={setFast}
-        />
-      )}
       {official.length > 0 && lines(official)}
       {hubs.length > 0 && (
         <>
@@ -1501,6 +1506,14 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
           ? "Steam mở khóa và ghi lại, app lấy về mỗi khi có cái mới."
           : "Bấm vào cái chưa đạt để tự đánh dấu. Cái đọc từ file của game thì không sửa được."}
       </Text>
+      {!game.steams && (
+        <ToggleField
+          label="Đánh dấu nhanh"
+          description="Bấm vào là đánh dấu luôn, không hỏi lại"
+          checked={fast}
+          onChange={setFast}
+        />
+      )}
       <Milestones game={game} all={state.milestones} />
       <Ways game={game} support={steam ? state.support[steam] : undefined} />
       {!game.steams && <Button open={choose}>Sai game? Chọn lại</Button>}
@@ -1642,6 +1655,63 @@ function LookSettings() {
   );
 }
 
+interface Account {
+  id: number;
+  name: string;
+  current: boolean;
+  mine: boolean;
+}
+const steamAccounts = callable<[mine?: number[]], { accounts?: Account[]; error?: string }>("steam_accounts");
+
+/** Steam keeps the achievements of everyone who was signed in on the device. */
+function SteamAccounts() {
+  const [list, setList] = useState<Account[]>([]);
+  const [working, setWorking] = useState(false);
+  useEffect(() => {
+    steamAccounts()
+      .then((answer) => setList(answer.accounts ?? []))
+      .catch(() => undefined);
+  }, []);
+  if (!list.length) return null;
+  const pick = async (id: number, on: boolean) => {
+    const before = list;
+    const next = list.map((one) => (one.id === id ? { ...one, mine: on } : one));
+    setList(next);
+    setWorking(true);
+    const answer = await steamAccounts(next.filter((one) => one.mine).map((one) => one.id)).catch((error) => ({
+      error: String(error),
+      accounts: undefined,
+    }));
+    if (answer.error) {
+      setList(before);
+      say("Game Hub", explain(answer.error));
+    } else {
+      if (answer.accounts) setList(answer.accounts);
+      await steamTrophies(undefined, true);
+      await loadTrophies();
+    }
+    setWorking(false);
+  };
+  return (
+    <>
+      <Head>Tài khoản Steam của bạn</Head>
+      <Text size={11} color={SUB} wrap>
+        Thành tựu của tài khoản đang bật được tính hết. Tài khoản tắt (mượn, dùng chung) chỉ tính cái đạt đúng lúc bạn chơi.
+      </Text>
+      {list.map((one) => (
+        <ToggleField
+          key={one.id}
+          label={one.name || String(one.id)}
+          description={one.current ? "Đang đăng nhập" : undefined}
+          disabled={working}
+          checked={one.mine}
+          onChange={(on) => pick(one.id, on)}
+        />
+      ))}
+    </>
+  );
+}
+
 export function SettingsPage({ updates }: { updates: Updating }) {
   const { about, settings } = state;
   const { update } = updates;
@@ -1727,6 +1797,7 @@ export function SettingsPage({ updates }: { updates: Updating }) {
         Xem thử popup thành tựu
       </Button>
       {toggle("quiet", "Im lặng khi đang chơi", "Chỉ báo khi có việc cần bạn xem", false)}
+      <SteamAccounts />
       <Head>Giờ chơi</Head>
       {toggle("play", "Ghi giờ chơi", "Game ngoài Steam, trên máy này")}
       {toggle("saves", "Ghi hoạt động save")}

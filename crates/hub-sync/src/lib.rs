@@ -17,6 +17,7 @@
 //! [`clean`] frees the space old Proton folders take, and
 //! [`place`] puts files on disk so that a crash can be undone.
 
+pub mod accounts;
 pub mod clean;
 pub mod companion;
 mod database;
@@ -43,4 +44,3 @@ pub mod support;
 pub mod told;
 pub mod trace;
 pub mod trophies;
-pub mod why;

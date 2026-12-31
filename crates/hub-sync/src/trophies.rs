@@ -26,6 +26,7 @@ use hydra_achievement_files::achievement_game_files::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::accounts::{self, Sessions};
 use crate::engine::now_ms;
 use crate::model::{Result, read_json, write_json};
 use crate::outside::Outside;
@@ -33,6 +34,9 @@ use crate::packs::{self, Pack};
 use crate::play::{self, Event, Kind};
 
 const FILE: &str = "trophies.json";
+/// 1 had what every Steam account on the device reached.
+const FORMAT: u32 = 2;
+const STEAM: &str = "Steam";
 const DEFINITIONS: &str = "definitions";
 /// Steam's numbers of the games it only knows by a name the user gave.
 pub const NUMBERS: &str = "numbers.json";
@@ -118,6 +122,34 @@ struct Cabinet {
     format: u32,
     device: play::Device,
     games: BTreeMap<String, GameFile>,
+}
+
+impl Cabinet {
+    /// Takes out what Steam said: whose it is isn't known any more, and
+    /// Steam says it again.
+    fn forget_steam(&mut self) {
+        for game in self.games.values_mut() {
+            game.unlocked
+                .retain(|_, u| u.how == How::Manual || u.proof != STEAM);
+            if game.source == STEAM {
+                game.source.clear();
+            }
+        }
+        self.games.retain(|_, g| {
+            g.scanned
+                || !(g.unlocked.is_empty()
+                    && g.own.is_empty()
+                    && g.list.is_empty()
+                    && g.far.is_empty())
+        });
+    }
+
+    fn renew(&mut self) {
+        if self.format < FORMAT {
+            self.forget_steam();
+            self.format = FORMAT;
+        }
+    }
 }
 
 /// Where a game's achievement files can be.
@@ -613,7 +645,7 @@ fn change<T>(folder: &Path, work: impl FnOnce(&mut Cabinet) -> T) -> Result<T> {
     play::writing(folder, |_| {
         let path = base.join(FILE);
         let mut cabinet = open_cabinet(folder, &path)?;
-        cabinet.format = 1;
+        cabinet.renew();
         cabinet.device = device;
         let done = work(&mut cabinet);
         write_json(&path, &cabinet)?;
@@ -1090,18 +1122,52 @@ fn note(folder: &Path, title: &str, steam: Option<u64>, trophy: &Definition) {
     );
 }
 
+/// The user's own Steam accounts. What came from others goes first, once,
+/// and all of it when the user chose others.
+fn own_accounts(folder: &Path, roots: &[PathBuf]) -> Result<Vec<u64>> {
+    let (mine, new) = accounts::mine(folder, roots)?;
+    let (_, base) = own_path(folder)?;
+    let old = read_json::<Cabinet>(&base.join(FILE))
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.format < FORMAT);
+    if new || old {
+        change(folder, |cabinet| {
+            if new {
+                cabinet.forget_steam();
+            }
+        })?;
+    }
+    Ok(mine)
+}
+
 /// Looks at every game.
 pub fn scan(folder: &Path, machine: Option<&Machine>) -> Result<Vec<News>> {
     let mut out = Vec::new();
+    let mine = own_accounts(folder, machine.map_or(&[], |m| &m.steam_roots))?;
+    let sessions = Sessions::of(folder);
     for place in places(folder, machine) {
         out.extend(check(folder, &place, &mut Watched::default())?);
     }
     if let Some(machine) = machine {
-        scan_steam(folder, machine)?;
+        scan_steam(folder, machine, &mine, &sessions)?;
         let mut outside = crate::outside::all(&machine.steam_roots, machine.home.as_deref());
         if let Some(home) = &machine.home {
             outside.extend(crate::outside::playnite(home));
         }
+        for one in &mut outside {
+            if one.account.is_some_and(|a| !mine.contains(&a)) {
+                let Outside { title, steam, .. } = &*one;
+                let (title, steam) = (title.clone(), *steam);
+                one.reached
+                    .retain(|(_, at)| sessions.had(&title, steam, *at));
+            }
+        }
+        // someone else's games aren't the user's
+        outside.retain(|o| {
+            o.account
+                .is_none_or(|a| mine.contains(&a) || !o.reached.is_empty())
+        });
         out.extend(take_in(folder, &outside)?);
     }
     out.extend(scan_packs(folder));
@@ -1222,9 +1288,29 @@ pub fn from_steam(folder: &Path, games: &[FromSteam]) -> Result<usize> {
     Ok(count)
 }
 
+/// The same from the running Steam: of whoever is signed in.
+pub fn from_client(folder: &Path, roots: &[PathBuf], mut games: Vec<FromSteam>) -> Result<usize> {
+    let mine = own_accounts(folder, roots)?;
+    if !accounts::current(roots).is_some_and(|a| mine.contains(&a)) {
+        let sessions = Sessions::of(folder);
+        for game in &mut games {
+            let (title, steam) = (game.title.clone(), Some(game.steam));
+            game.reached
+                .retain(|(_, at)| sessions.had(&title, steam, *at));
+        }
+        games.retain(|g| !g.reached.is_empty());
+    }
+    from_steam(folder, &games)
+}
+
 /// The same from the files Steam keeps on this device: for the app on
 /// Windows, which can't ask Steam. They may lack some.
-pub fn scan_steam(folder: &Path, machine: &Machine) -> Result<usize> {
+fn scan_steam(
+    folder: &Path,
+    machine: &Machine,
+    mine: &[u64],
+    sessions: &Sessions,
+) -> Result<usize> {
     let mut games: BTreeMap<u64, FromSteam> = BTreeMap::new();
     for root in &machine.steam_roots {
         for user in std::fs::read_dir(root.join("userdata"))
@@ -1232,6 +1318,8 @@ pub fn scan_steam(folder: &Path, machine: &Machine) -> Result<usize> {
             .flatten()
             .flatten()
         {
+            let account = user.file_name().to_string_lossy().parse::<u64>().ok();
+            let own = account.is_some_and(|a| mine.contains(&a));
             let cache = user.path().join("config/librarycache");
             for file in std::fs::read_dir(cache).into_iter().flatten().flatten() {
                 let path = file.path();
@@ -1253,7 +1341,8 @@ pub fn scan_steam(folder: &Path, machine: &Machine) -> Result<usize> {
                 });
                 game.reached.extend(
                     list.into_iter()
-                        .map(|u| (u.name, u64::try_from(u.unlock_time).unwrap_or(0))),
+                        .map(|u| (u.name, u64::try_from(u.unlock_time).unwrap_or(0)))
+                        .filter(|(_, at)| own || sessions.had(&install.title, Some(steam), *at)),
                 );
             }
         }
@@ -1271,7 +1360,11 @@ pub(crate) fn was_read(folder: &Path, place: &Place) -> bool {
         .ok()
         .flatten()
         .and_then(|mut c| c.games.remove(&id))
-        .is_some_and(|g| g.unlocked.values().any(|u| u.how == How::Detected));
+        .is_some_and(|g| {
+            g.unlocked
+                .values()
+                .any(|u| u.how == How::Detected && u.proof != STEAM)
+        });
     if read {
         return true;
     }
@@ -1285,23 +1378,6 @@ pub(crate) fn was_read(folder: &Path, place: &Place) -> bool {
                 .components()
                 .any(|c| c.as_os_str().eq_ignore_ascii_case("steam_settings"))
     })
-}
-
-/// The files a game's achievements are read from.
-pub(crate) fn records(folder: &Path, place: &Place) -> Vec<AchievementFile> {
-    let mut watched = Watched::default();
-    watched.find(place);
-    watched.files.retain(|f| {
-        f.path.is_file()
-            && !f
-                .path
-                .components()
-                .any(|c| c.as_os_str().eq_ignore_ascii_case("steam_settings"))
-    });
-    if watched.files.is_empty() {
-        return guess_files(place, &definitions(folder, place.steam), true);
-    }
-    watched.files
 }
 
 /// Steam was asked and has none for the game.
@@ -1832,7 +1908,12 @@ pub fn all(folder: &Path) -> Vec<GameTrophies> {
     let mut games: BTreeMap<String, Merged> = BTreeMap::new();
     let cabinets: Vec<Cabinet> = play::device_folders(folder)
         .iter()
-        .filter_map(|path| read_json(&path.join(FILE)).ok().flatten())
+        .filter_map(|path| read_json::<Cabinet>(&path.join(FILE)).ok().flatten())
+        .map(|mut cabinet| {
+            // a device with an older version still sends what isn't the user's
+            cabinet.renew();
+            cabinet
+        })
         .collect();
     // one that a device knows by name only is the one with Steam's number
     let mut known = numbers(folder);
@@ -2009,6 +2090,119 @@ pub fn all(folder: &Path) -> Vec<GameTrophies> {
 mod tests {
     use super::*;
     use crate::store::Folder;
+
+    #[test]
+    fn only_the_users_own_steam_account_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, root) = (dir.path().join("sync"), dir.path().join("steam"));
+        for sub in ["config", "appcache/stats"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        std::fs::create_dir_all(&folder).unwrap();
+        let users = "\"users\" { \"76561197960265738\" { \"MostRecent\" \"0\" } \"76561197960265739\" { \"MostRecent\" \"1\" } }";
+        std::fs::write(root.join("config/loginusers.vdf"), users).unwrap();
+        let text = |kind: u8, name: &str| [&[kind], name.as_bytes(), &[0]].concat();
+        let said = |name: &str, value: &str| [text(1, name), value.into(), vec![0]].concat();
+        let count = |name: &str, n: i32| [text(2, name), n.to_le_bytes().to_vec()].concat();
+        let under =
+            |name: &str, parts: Vec<Vec<u8>>| [text(0, name), parts.concat(), vec![8]].concat();
+        let bit = |at: &str, name: &str| {
+            let title = under("name", vec![said("english", name)]);
+            under(at, vec![said("name", name), under("display", vec![title])])
+        };
+        let bits = under("bits", vec![bit("0", "A"), bit("1", "B"), bit("2", "C")]);
+        let stats = under("stats", vec![under("1", vec![bits])]);
+        let schema = under("9", vec![said("gamename", "Quest"), stats]);
+        let stats = root.join("appcache/stats");
+        std::fs::write(stats.join("UserGameStatsSchema_9.bin"), schema).unwrap();
+        // the other account has all three, two of them long ago
+        for (account, data) in [(10, 7), (11, 1)] {
+            let times = under(
+                "AchievementTimes",
+                vec![
+                    count("0", 1000),
+                    count("1", 1000),
+                    count("2", 1_700_000_000),
+                ],
+            );
+            let own = under("cache", vec![under("1", vec![count("data", data), times])]);
+            std::fs::write(stats.join(format!("UserGameStats_{account}_9.bin")), own).unwrap();
+        }
+        // what the last version wrote down
+        let game = |names: &[&str]| GameFile {
+            title: "Quest".into(),
+            steam: Some(9),
+            source: STEAM.into(),
+            unlocked: names
+                .iter()
+                .map(|n| {
+                    let unlock = Unlock {
+                        proof: STEAM.into(),
+                        ..Unlock::default()
+                    };
+                    (n.to_string(), unlock)
+                })
+                .collect(),
+            ..GameFile::default()
+        };
+        let (_, base) = own_path(&folder).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        let old = Cabinet {
+            format: 1,
+            games: [("s-9".into(), game(&["A", "B", "C"]))].into(),
+            ..Cabinet::default()
+        };
+        write_json(&base.join(FILE), &old).unwrap();
+        let machine = Machine {
+            steam_roots: vec![root],
+            installs: Vec::new(),
+            environments: Vec::new(),
+            shortcuts: Vec::new(),
+            home: None,
+        };
+        let names = || -> Vec<String> {
+            let mut out: Vec<String> = all(&folder)
+                .into_iter()
+                .flat_map(|g| g.trophies)
+                .filter(|t| t.unlock.is_some())
+                .map(|t| t.definition.name)
+                .collect();
+            out.sort();
+            out
+        };
+        assert!(names().is_empty());
+        scan(&folder, Some(&machine)).unwrap();
+        assert_eq!(names(), ["A"]);
+        // one was reached there while the user played
+        play::note(
+            &folder,
+            Event {
+                title: "Quest".into(),
+                steam: Some(9),
+                started_ms: 1_699_999_000_000,
+                ended_ms: 1_700_000_100_000,
+                ..Event::now()
+            },
+        )
+        .unwrap();
+        scan(&folder, Some(&machine)).unwrap();
+        assert_eq!(names(), ["A", "C"]);
+        accounts::choose(&folder, vec![10]).unwrap();
+        scan(&folder, Some(&machine)).unwrap();
+        assert_eq!(names(), ["A", "B", "C"]);
+        accounts::choose(&folder, Vec::new()).unwrap();
+        scan(&folder, Some(&machine)).unwrap();
+        assert_eq!(names(), ["C"]);
+        // the running Steam, signed in as somebody else
+        accounts::choose(&folder, vec![10]).unwrap();
+        let live = FromSteam {
+            title: "Quest".into(),
+            steam: 9,
+            reached: vec![("B".into(), 5_000), ("C".into(), 1_700_000_000_000)],
+        };
+        from_client(&folder, &machine.steam_roots, vec![live]).unwrap();
+        assert_eq!(names(), ["C"]);
+    }
 
     #[test]
     fn ali213_and_sovereign_are_read() {

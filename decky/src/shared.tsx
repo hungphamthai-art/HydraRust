@@ -285,6 +285,7 @@ export function explain(error: string): string {
   if (error.includes("it was stopped")) return "Đã dừng. Bấm Cài lại thì tải tiếp từ chỗ cũ.";
   if (error.includes("leads out of the game")) return "Thư mục game có liên kết ra ngoài nên app không dám ghi.";
   if (error === "broken-save") return "Save trên máy này có vẻ bị hỏng vì tắt giữa lúc đang ghi. Chọn bản tốt gần nhất ở dưới.";
+  if (error === "steam-cloud") return "Steam Cloud giữ save trên máy này, app chỉ chép lên Drive.";
   if (error === "new-install") return "Bản cài mới có save riêng, khác save cũ. Chọn bản bạn muốn chơi tiếp.";
   if (error.includes("isn't one game's own")) return "Thư mục này có thể chứa thứ khác nên app không dám xóa.";
   if (error.startsWith("app-open:")) return "App Game Hub đang mở. Đóng app đó rồi thử lại.";

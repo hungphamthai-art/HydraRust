@@ -1210,6 +1210,8 @@ pub fn explain(error: &str) -> gpui::SharedString {
         "error_not_connected"
     } else if error == "broken-save" {
         "error_broken"
+    } else if error == "steam-cloud" {
+        "steam_cloud"
     } else if error.starts_with("no-backup") {
         "error_no_backup"
     } else if error.contains("choose-folder") {

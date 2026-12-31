@@ -67,7 +67,7 @@ pub struct Machine {
 }
 
 /// Every `"…"` token, with `\\` and `\"` undone.
-fn vdf_tokens(text: &str) -> Vec<String> {
+pub fn vdf_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut chars = text.chars();
     while let Some(c) = chars.next() {

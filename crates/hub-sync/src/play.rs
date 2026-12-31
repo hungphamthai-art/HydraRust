@@ -354,8 +354,9 @@ pub fn history(folder: &Path) -> Vec<Entry> {
             .map(|e| e.path())
             .filter(|p| {
                 p.extension().is_some_and(|e| e == "json")
-                    && p.file_name()
-                        .is_some_and(|n| n != "edits.json" && n != "trophies.json")
+                    && p.file_name().is_some_and(|n| {
+                        n != "edits.json" && n != "trophies.json" && n != crate::accounts::FILE
+                    })
             })
             .collect();
         // the newest first: a device may have been given another name

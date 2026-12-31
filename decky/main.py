@@ -826,6 +826,12 @@ class Plugin:
         """Which games' achievements are read, and how."""
         return await self._run("trophies", "support", seconds=120)
 
+    async def steam_accounts(self, mine: list | None = None):
+        """Whose achievements in Steam are the user's; `mine`: these are."""
+        if mine is None:
+            return await self._run("trophies", "accounts", seconds=30)
+        return await self._run("trophies", "accounts", "choose", *[str(int(one)) for one in mine], seconds=180)
+
     async def steam_trophies(self, games: list):
         """What Steam says of its own games: kept with the rest."""
         return await self._run("trophies", "steam", json.dumps(games), seconds=180) if games else {}
@@ -875,10 +881,6 @@ class Plugin:
     async def import_pack(self, path: str):
         """Achievements with rules that somebody made for a game."""
         return await self._run("trophies", "import", path, seconds=120)
-
-    async def why_trophies(self, title: str, steam: int):
-        """What was looked at for a game's achievements, step by step."""
-        return await self._run("trophies", "why", title, str(steam) if steam else "-", seconds=90)
 
     async def scan_trophies(self):
         return await self._run("trophies", "scan")

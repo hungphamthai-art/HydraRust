@@ -18,7 +18,7 @@ interface FromSteam {
 }
 const send = callable<[games: FromSteam[]], { count?: number; error?: string }>("steam_trophies");
 
-const KEY = "gamehub-steam-trophies";
+const KEY = "gamehub-steam-trophies-2";
 /** What was sent, as `number of achievements` by game. */
 function sent(): Record<number, number> {
   try {
