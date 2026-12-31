@@ -1,0 +1,18 @@
+{
+  "format": 1,
+  "version": 1,
+  "goals": [],
+  "title": "Red Dead Redemption",
+  "steam": 2668510,
+  "names": [
+    "Red Dead Redemption 1",
+    "RDR1"
+  ],
+  "ways": [
+    {
+      "title": "Dùng mod Achievement Trigger",
+      "text": "Mod ghi thành tựu ra file mà Game Hub đọc được. Cần ScriptHookRDR. Không tính thành tựu đạt trước khi cài mod.",
+      "url": "https://www.nexusmods.com/reddeadredemption/mods/555"
+    }
+  ]
+}

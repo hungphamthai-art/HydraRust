@@ -1,0 +1,17 @@
+{
+  "format": 1,
+  "version": 1,
+  "goals": [],
+  "title": "Bully: Scholarship Edition",
+  "steam": 12200,
+  "names": [
+    "Bully"
+  ],
+  "ways": [
+    {
+      "title": "Dùng mod Achievements",
+      "text": "Mod ghi thành tựu ra file mà Game Hub đọc được.",
+      "url": "https://www.nexusmods.com/bullyscholarshipedition/mods/346"
+    }
+  ]
+}
