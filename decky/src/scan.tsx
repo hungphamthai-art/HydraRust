@@ -131,9 +131,6 @@ export function ScanCard() {
             <Text size={13} bold wrap>
               {now.games} game, {now.reached} thành tựu đã đạt{now.fresh ? `, ${now.fresh} mới` : ""}
             </Text>
-            <Text size={12} color={now.unread ? AMBER : SUB} wrap>
-              {now.unread ? `${now.unread} game chưa đọc được thành tựu` : "Game nào có thành tựu cũng đọc được"}
-            </Text>
             <Text size={12} color={SUB} wrap>
               {now.sent
                 ? "Báo cáo đã lên Drive. Mở Game Hub trên PC rồi nhắn Claude “quét xong” để soạn thành tựu cho game còn thiếu."

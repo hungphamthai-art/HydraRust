@@ -19,6 +19,7 @@
 
 pub mod clean;
 pub mod companion;
+mod database;
 pub mod elsewhere;
 pub mod engine;
 pub mod facts;

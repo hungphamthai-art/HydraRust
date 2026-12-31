@@ -149,8 +149,18 @@ pub fn folders(
         }
     }
     out.retain(|p| p.is_dir());
-    out.sort();
-    out.dedup();
+    // Windows doesn't tell `Users` from `users`
+    let name = |p: &PathBuf| {
+        let whole: PathBuf = p.components().collect();
+        let text = whole.to_string_lossy().into_owned();
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    };
+    out.sort_by_key(name);
+    out.dedup_by_key(|p| name(p));
     out
 }
 
@@ -191,7 +201,10 @@ mod tests {
         make(own.app_data.join("Steam/RUNE/78"));
         let found = folders(77, Some(&game.join("Game.exe")), &own, Some(&prefix));
         assert_eq!(found.len(), 3, "{found:?}");
-        assert!(wanted.iter().all(|w| found.contains(w)), "{found:?}");
+        // the same folder, however it is written
+        let real = |p: &PathBuf| std::fs::canonicalize(p).unwrap();
+        let found: Vec<PathBuf> = found.iter().map(real).collect();
+        assert!(wanted.iter().all(|w| found.contains(&real(w))), "{found:?}");
         let club = make(own.app_data.join("Goldberg SocialClub Emu Saves/RDR2"));
         assert_eq!(folders(1174180, None, &own, Some(&prefix)), [club]);
     }

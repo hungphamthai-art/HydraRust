@@ -23,9 +23,12 @@ ring = "0.17"
 sha2 = "0.10"
 if-addrs = "0.13"
 quick-xml = "0.41"
-rusqlite = { version = "0.37", features = ["bundled"] }
 chrono.workspace = true
 uuid = { version = "1.11.0", features = ["v4"] }
+
+# Windows has its own, and the app links that: two don't fit in a program
+[target.'cfg(not(windows))'.dependencies]
+libsqlite3-sys = { version = "0.35", features = ["bundled"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # the computer waits a moment before it sleeps or goes off

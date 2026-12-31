@@ -7,6 +7,8 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::database::Database;
+
 /// Bigger ones are worlds, not records.
 pub const MOST: u64 = 48 << 20;
 const MOST_FACTS: usize = 300_000;
@@ -385,53 +387,31 @@ fn ini(text: &str) -> Option<Facts> {
     (out.all.len() > other).then_some(out)
 }
 
-/// Every table: `table/row/column`. The file is only opened to read.
+/// Every table: `table/row/column`.
 fn sqlite(file: &Path) -> Option<Facts> {
-    use rusqlite::types::ValueRef;
-    use rusqlite::{Connection, OpenFlags};
     // a copy: the game's own is never locked
     let dir = std::env::temp_dir().join(format!("gamehub-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).ok()?;
     let copy = dir.join("save.db");
     let read = || -> Option<Facts> {
         std::fs::copy(file, &copy).ok()?;
-        let base = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-        let mut names = base
-            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
-            .ok()?;
-        let tables: Vec<String> = names
-            .query_map([], |row| row.get(0))
-            .ok()?
-            .flatten()
-            .collect();
+        let base = Database::open(&copy)?;
         let mut out = Facts {
             kind: "sqlite",
             ..Facts::default()
         };
-        for table in tables {
+        for table in base.rows("SELECT name FROM sqlite_master WHERE type='table'")? {
+            let Some((_, Fact::Text(table))) = table.first() else {
+                continue;
+            };
             let ask = format!(
                 "SELECT * FROM \"{}\" LIMIT 5000",
                 table.replace('"', "\"\"")
             );
-            let Ok(mut all) = base.prepare(&ask) else {
-                continue;
-            };
-            let columns: Vec<String> = all.column_names().into_iter().map(str::to_string).collect();
-            let Ok(mut rows) = all.query([]) else {
-                continue;
-            };
-            let mut at = 0;
-            while let Ok(Some(row)) = rows.next() {
-                for (i, column) in columns.iter().enumerate() {
-                    let fact = match row.get_ref(i) {
-                        Ok(ValueRef::Integer(n)) => Fact::Number(n as f64),
-                        Ok(ValueRef::Real(n)) => Fact::Number(n),
-                        Ok(ValueRef::Text(t)) => Fact::Text(String::from_utf8_lossy(t).into()),
-                        _ => continue,
-                    };
-                    out.add(&join(&join(&table, &at.to_string()), column), fact);
+            for (at, row) in base.rows(&ask).unwrap_or_default().into_iter().enumerate() {
+                for (column, fact) in row {
+                    out.add(&join(&join(table, &at.to_string()), &column), fact);
                 }
-                at += 1;
             }
         }
         Some(out)
@@ -834,12 +814,13 @@ pub(crate) mod tests {
     fn a_database() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("save.db");
-        let base = rusqlite::Connection::open(&file).unwrap();
-        base.execute_batch(
-            "CREATE TABLE quest(name TEXT, done INT); INSERT INTO quest VALUES('a',1),('b',0);",
-        )
-        .unwrap();
-        drop(base);
+        crate::database::make(
+            &file,
+            &[
+                "CREATE TABLE quest(name TEXT, done INT)",
+                "INSERT INTO quest VALUES('a',1),('b',0)",
+            ],
+        );
         let facts = read(&file, &[]).unwrap();
         assert_eq!(get(&facts, "quest/0/done"), Some(Fact::Number(1.)));
     }

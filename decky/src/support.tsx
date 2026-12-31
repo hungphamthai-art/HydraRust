@@ -74,6 +74,12 @@ export function supportOf(game: Whole, all: Record<number, Support>): Words | un
   return supportWords(all[steam]);
 }
 
+/** `yes`: read; `no`: not yet; `none`: it has none; nothing: not looked at. */
+export function reads(game: Whole, all: Record<number, Support>): "yes" | "no" | "none" | undefined {
+  const color = supportOf(game, all)?.color;
+  return color === GREEN ? "yes" : color === AMBER ? "no" : color ? "none" : undefined;
+}
+
 /** On top of a game's achievements: whether playing it will bring any. */
 export function SupportCard({ game, all }: { game: Whole; all: Record<number, Support> }) {
   const [working, setWorking] = useState(false);

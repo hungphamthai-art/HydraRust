@@ -12,6 +12,7 @@ import {
   Home,
   Library,
   Notices,
+  Reads,
   Saves,
   SettingsPage,
   Stats,
@@ -93,6 +94,8 @@ function Content() {
         return <TimelinePage />;
       case "trophies":
         return <Trophies go={go} />;
+      case "reads":
+        return <Reads go={go} />;
       case "stats":
         return <Stats go={go} />;
       case "clean":

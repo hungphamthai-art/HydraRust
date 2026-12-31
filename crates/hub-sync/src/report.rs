@@ -273,11 +273,12 @@ fn base64(bytes: &[u8]) -> String {
 fn saves_of(game: &Game, room: &mut u64, home: &str) -> Value {
     let hide = |path: &Path| {
         let text = path.to_string_lossy().into_owned();
-        if home.is_empty() {
+        let text = if home.is_empty() {
             text
         } else {
             text.replace(home, "~")
-        }
+        };
+        text.replace('\\', "/")
     };
     let files = packs::files(&game.places);
     let mut looked = 0;

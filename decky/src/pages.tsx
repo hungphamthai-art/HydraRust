@@ -95,13 +95,13 @@ import {
 } from "./shared";
 import { steamTrophies } from "./steamtrophies";
 import { CUPS, Cups, Milestones, cupOf } from "./milestones";
-import { SupportCard, supportOf, supportWords } from "./support";
+import { SupportCard, reads, supportOf, supportWords } from "./support";
 import { TrophyLine, learnTrophies, markTrophy } from "./trophies";
 import type { GameTrophies, Trophy } from "./trophies";
 import type { Updating } from "./update";
 
 export type Page =
-  | { name: "home" | "library" | "saves" | "viet" | "store" | "files" | "timeline" | "trophies" | "stats" | "clean" | "notices" | "settings" }
+  | { name: "home" | "library" | "saves" | "viet" | "store" | "files" | "timeline" | "trophies" | "stats" | "clean" | "notices" | "settings" | "reads" }
   | { name: "game" | "game-trophies" | "game-timeline"; key: string };
 export type Go = (page: Page) => void;
 
@@ -429,6 +429,7 @@ export function Home({ go, updates }: { go: Go; updates: Updating }) {
       <ImportCard />
       <Front go={go} />
       <Person go={go} />
+      <ReadsCard go={go} />
       <Focusable style={{ display: "flex", gap: "8px" }}>
         <Tile icon={<LuGamepad2 />} label="Thư viện" open={() => go({ name: "library" })} />
         <Tile
@@ -448,6 +449,85 @@ export function Home({ go, updates }: { go: Go; updates: Updating }) {
         <ListRow left={<LuBrush color={SUB} size={18} />} title="Dọn dẹp" open={() => go({ name: "clean" })} />
       </List>
       <Strip go={go} />
+    </>
+  );
+}
+
+/** Of the games here: whose achievements are read, and whose aren't yet. */
+const readsOf = () => {
+  const here = games().filter((game) => game.installed);
+  const of = (what: ReturnType<typeof reads>) => here.filter((game) => reads(game, state.support) === what);
+  return { yes: of("yes"), no: of("no"), none: of("none"), unknown: of(undefined) };
+};
+
+function ReadsCard({ go }: { go: Go }) {
+  const { yes, no, unknown } = readsOf();
+  if (!yes.length && !no.length) return null;
+  const all = yes.length + no.length + unknown.length;
+  return (
+    <Press open={() => go({ name: "reads" })} style={{ padding: "11px" }}>
+      <div style={{ ...line, justifyContent: "space-between", marginBottom: "7px" }}>
+        <Text size={13} bold>
+          Đọc thành tựu
+        </Text>
+        <span style={{ color: SUB, fontSize: "18px", lineHeight: "14px" }}>›</span>
+      </div>
+      <div style={{ display: "flex", height: "6px", borderRadius: "3px", overflow: "hidden", background: "#ffffff1c" }}>
+        <div style={{ width: `${(yes.length / all) * 100}%`, background: GREEN }} />
+        <div style={{ width: `${(no.length / all) * 100}%`, background: AMBER }} />
+      </div>
+      <div style={{ ...line, justifyContent: "space-between", marginTop: "6px" }}>
+        <Text size={12} color={GREEN}>
+          {yes.length} game đọc được
+        </Text>
+        <Text size={12} color={no.length ? AMBER : SUB}>
+          {no.length} game chưa được
+        </Text>
+      </div>
+    </Press>
+  );
+}
+
+export function Reads({ go }: { go: Go }) {
+  const lists = readsOf();
+  const [shown, setShown] = useState<keyof typeof lists>(lists.no.length ? "no" : "yes");
+  const all: [keyof typeof lists, string][] = [
+    ["yes", "Đọc được"],
+    ["no", "Chưa được"],
+    ["none", "Không có"],
+    ["unknown", "Chưa quét"],
+  ];
+  const options = all
+    .filter(([key]) => key === "yes" || key === "no" || lists[key].length)
+    .map(([key, name]): [keyof typeof lists, string] => [key, `${name} ${lists[key].length}`]);
+  return (
+    <>
+      <Tabs value={shown} change={setShown} options={options} />
+      {!lists[shown].length && <Empty>Không có game nào loại này.</Empty>}
+      <List>
+        {lists[shown].map((game) => {
+          const save = saveWords(game);
+          const words = supportOf(game, state.support);
+          return (
+            <ListRow
+              key={game.key}
+              left={<Small title={game.title} steam={game.steam} />}
+              title={game.title}
+              text={
+                <>
+                  <span style={{ color: words?.color ?? SUB }}>
+                    {words?.short.replace("Thành tựu: ", "").replace(/^./, (c) => c.toUpperCase()) ?? "Bấm Quét toàn bộ để xem"}
+                  </span>
+                  <br />
+                  <span style={{ color: save.color }}>Save: {save.text}</span>
+                </>
+              }
+              open={() => go({ name: "game-trophies", key: game.key })}
+            />
+          );
+        })}
+      </List>
+      <ScanCard />
     </>
   );
 }
@@ -529,6 +609,23 @@ export function Library({ go }: { go: Go }) {
               >
                 <Dot color={saveWords(game).color} />
               </div>
+              {["yes", "no"].includes(reads(game, state.support) ?? "") && (
+                <div
+                  style={{
+                    position: "absolute",
+                    left: "5px",
+                    top: "5px",
+                    padding: "3px",
+                    borderRadius: "50%",
+                    background: "#0b0d12d0",
+                    color: reads(game, state.support) === "yes" ? GREEN : AMBER,
+                    display: "flex",
+                    fontSize: "12px",
+                  }}
+                >
+                  <LuTrophy />
+                </div>
+              )}
             </div>
             <div style={{ padding: "4px 6px 0" }}>
               <Text size={11} bold>
@@ -1665,6 +1762,7 @@ export const TITLES: Record<Exclude<Page["name"], "home" | "game">, string> = {
   trophies: "Thành tựu",
   stats: "Thống kê",
   clean: "Dọn dẹp",
+  reads: "Đọc thành tựu",
   notices: "Thông báo",
   settings: "Cài đặt",
   "game-trophies": "Thành tựu",
