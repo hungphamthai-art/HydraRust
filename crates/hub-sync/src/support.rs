@@ -48,6 +48,9 @@ const STAND_INS: &[&str] = &[
     "onlinefix.ini",
     "cream_api.ini",
     "3dmgame.ini",
+    "sovereign.ini",
+    "ali213.ini",
+    "valve.ini",
 ];
 
 /// How it stands with one game.

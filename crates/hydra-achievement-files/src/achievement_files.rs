@@ -41,6 +41,7 @@ pub enum AchievementSource {
     GeometryDash,
     Silksong,
     AchievementHook,
+    Sovereign,
 }
 
 /// An unlock read from a file.
@@ -257,6 +258,7 @@ fn locations(source: AchievementSource, f: &Folders) -> Vec<(PathBuf, &'static [
         | AchievementSource::RiskOfRain2
         | AchievementSource::GeometryDash
         | AchievementSource::Silksong
+        | AchievementSource::Sovereign
         | AchievementSource::AchievementHook => Vec::new(),
     }
 }
@@ -395,6 +397,30 @@ fn process_default(ini: &Ini, achieved_key: &str, time_key: &str) -> Vec<Unlock>
         .map(|(name, values)| Unlock {
             name: name.clone(),
             unlock_time: values.get(time_key).map(|t| seconds_to_ms(t)).unwrap_or(0),
+        })
+        .collect()
+}
+
+/// `name=time` under `[Achievements]`, or `Unlocked=time` under `[name]`; a
+/// zero isn't reached.
+fn process_sovereign(ini: &Ini) -> Vec<Unlock> {
+    let one = |name: &str, time: Option<&String>| {
+        let time = seconds_to_ms(time?);
+        (time > 0).then(|| Unlock {
+            name: name.to_string(),
+            unlock_time: time,
+        })
+    };
+    ini.iter()
+        .flat_map(|(section, values)| {
+            if section.eq_ignore_ascii_case("achievements") {
+                values
+                    .iter()
+                    .filter_map(|(name, time)| one(name, Some(time)))
+                    .collect::<Vec<_>>()
+            } else {
+                one(section, values.get("Unlocked")).into_iter().collect()
+            }
         })
         .collect()
 }
@@ -698,6 +724,7 @@ pub fn parse_checked(path: &Path, source: AchievementSource) -> Option<Vec<Unloc
             | AchievementSource::UniverseLan => {
                 achievement_formats::process_sections(&ini_parse(path)?, modified_ms(path))
             }
+            AchievementSource::Sovereign => process_sovereign(&ini_parse(path)?),
             AchievementSource::Terraria
             | AchievementSource::Ff7
             | AchievementSource::AlanWake2

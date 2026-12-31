@@ -207,6 +207,7 @@ fn guess_files(place: &Place, list: &[Definition], whole: bool) -> Vec<Achieveme
         Source::CreamApi,
         Source::UserStats,
         Source::Anadius,
+        Source::Sovereign,
     ];
     const JSON: &[Source] = &[Source::Goldberg, Source::Steam];
     if list.is_empty() {
@@ -248,7 +249,7 @@ fn guess_files(place: &Place, list: &[Definition], whole: bool) -> Vec<Achieveme
                 .to_string_lossy()
                 .to_lowercase();
             let named = at < sure
-                || ["achiev", "trophy", "stats"]
+                || ["achiev", "trophy", "stats", "sovereign"]
                     .iter()
                     .any(|w| below.contains(w))
                 || below.split(['/', '\\']).any(|part| part == number);
@@ -260,6 +261,10 @@ fn guess_files(place: &Place, list: &[Definition], whole: bool) -> Vec<Achieveme
                         .any(|k| e.eq_ignore_ascii_case(k)) =>
                 {
                     INI
+                }
+                // ALI213's is a text, whatever its ending says
+                Some(e) if e.eq_ignore_ascii_case("bin") && below.ends_with("achievements.bin") => {
+                    &[Source::IniHaveAchieved]
                 }
                 _ => continue,
             };
@@ -1987,6 +1992,56 @@ pub fn all(folder: &Path) -> Vec<GameTrophies> {
 mod tests {
     use super::*;
     use crate::store::Folder;
+
+    #[test]
+    fn ali213_and_sovereign_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["ACH_A", "ACH_B"];
+        let list: Vec<Definition> = names
+            .iter()
+            .map(|n| Definition {
+                name: (*n).into(),
+                ..Definition::default()
+            })
+            .collect();
+        for (game, file, text) in [
+            (
+                "one",
+                "Profile/Me/Stats/Achievements.Bin",
+                "\u{feff}[ACH_A]\r\nHaveAchieved=1\r\nHaveAchievedTime=1700000000\r\n[ACH_B]\r\nHaveAchieved=0\r\n",
+            ),
+            (
+                "two",
+                "SOVEREIGN.ini",
+                "[Settings]\nAppID=77\n[Achievements]\nACH_A=1700000000\nACH_B=0\n",
+            ),
+            (
+                "three",
+                "achievements.ini",
+                "[ACH_A]\nUnlocked=1700000000\n[ACH_B]\nUnlocked=0\n",
+            ),
+        ] {
+            let root = dir.path().join(game);
+            let program = root.join("Game.exe");
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&program, "").unwrap();
+            std::fs::write(&file, text).unwrap();
+            let place = Place {
+                title: game.into(),
+                steam: 77,
+                executable: Some(program),
+                folders: Folders::wine(&dir.path().join("pfx"), ""),
+                prefix: None,
+            };
+            let files = guess_files(&place, &list, true);
+            assert_eq!(files.len(), 1, "{game}");
+            let read = achievement_files::parse_checked(&files[0].path, files[0].source).unwrap();
+            assert_eq!(read.len(), 1, "{game} {read:?}");
+            assert_eq!(read[0].name, "ACH_A", "{game}");
+            assert_eq!(read[0].unlock_time, 1_700_000_000_000, "{game}");
+        }
+    }
 
     #[test]
     fn a_broken_file_comes_back_and_steps_are_read() {
