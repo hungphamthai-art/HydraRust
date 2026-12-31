@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "title": "Red Dead Redemption 2",
+  "steam": 1174180,
+  "names": ["RDR2", "Red Dead Redemption II"],
+  "version": 1,
+  "ways": [
+    {
+      "title": "Dùng mod Achievement Trigger",
+      "text": "Mod ghi thành tựu ra file mà Game Hub đọc được. Cần cài ScriptHookRDR2 trước. Đây là bản thử nghiệm: trong game bấm F5 thì mod mới ghi.",
+      "url": "https://www.nexusmods.com/reddeadredemption2/mods/6054"
+    }
+  ],
+  "goals": []
+}
