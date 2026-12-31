@@ -165,6 +165,11 @@ const AES_BLOCK_BYTES: usize = 16;
 
 const ACHIEVEMENT_HOOK_APP_IDS: [&str; 6] =
     ["1174180", "271590", "3240220", "2668510", "12210", "204100"];
+/// Whether Game Hub reads them from the running game on Windows.
+pub fn is_hooked(app_id: &str) -> bool {
+    ACHIEVEMENT_HOOK_APP_IDS.contains(&app_id)
+}
+
 const ACHIEVEMENT_HOOK_FOLDER: [&str; 2] = ["gamehub", "achievement-hook"];
 const ACHIEVEMENT_HOOK_FILE: &str = "achievements.json";
 

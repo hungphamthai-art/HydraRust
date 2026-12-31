@@ -19,12 +19,15 @@ use hub_discovery::shortcuts;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{Outcome, Status, now_ms};
+use crate::milestones;
 use crate::model::{Result, State, is_safe_id, read_json, write_json};
 use crate::session::computer_name;
 use crate::store::Store;
+use crate::support::{self, Support};
 use crate::trophies::{self, News, Place, Watched};
 
 pub const LOOK_EVERY: Duration = Duration::from_secs(5);
+const MARKS_EVERY: Duration = Duration::from_secs(30);
 const TROPHIES_EVERY: Duration = Duration::from_secs(1);
 /// Looks without the game before it counts as closed: games start again by
 /// themselves.
@@ -612,6 +615,8 @@ pub struct Games {
     trophies: Vec<Place>,
     /// Steam's own, by number: only to say that they run.
     steams: HashMap<u64, String>,
+    /// Steam's numbers of games it only knows by a name.
+    numbers: BTreeMap<String, u64>,
 }
 
 impl Games {
@@ -637,6 +642,7 @@ impl Games {
             return Games {
                 known,
                 trophies: trophies::places(folder, None),
+                numbers: trophies::numbers(folder),
                 ..Games::default()
             };
         };
@@ -667,6 +673,7 @@ impl Games {
                 .filter_map(|i| Some((i.id.as_deref()?.parse().ok()?, i.title.clone())))
                 .collect(),
             trophies: trophies::places(folder, Some(&machine)),
+            numbers: trophies::numbers(folder),
             shortcuts: shortcuts::all(&machine.steam_roots).unwrap_or_default(),
         }
     }
@@ -775,6 +782,10 @@ struct Running {
     /// From before Game Hub was away, not seen since.
     unsure: bool,
     trophies: Watched,
+    /// The user heard whether its achievements are read.
+    told: bool,
+    marks: Option<milestones::Running>,
+    marked: Instant,
 }
 
 /// Counts while it is asked to [`look`](Tracker::look). One program a device
@@ -818,6 +829,9 @@ impl Tracker {
                     gone: 0,
                     unsure: true,
                     trophies: Watched::default(),
+                    told: true,
+                    marks: None,
+                    marked: Instant::now(),
                 });
             } else {
                 self.keep(Event {
@@ -901,6 +915,9 @@ impl Tracker {
             gone: 0,
             unsure: false,
             trophies: Watched::default(),
+            told: false,
+            marks: None,
+            marked: Instant::now(),
         }));
         if changed || opened || (!self.running.is_empty() && self.is_time()) {
             self.remember();
@@ -921,6 +938,56 @@ impl Tracker {
             {
                 out.extend(news);
             }
+            let steam = running
+                .event
+                .steam
+                .or_else(|| games.numbers.get(&normalize(&running.event.title)).copied());
+            let news = trophies::check_pack(
+                &self.folder,
+                &running.event.title,
+                steam,
+                Some(&running.event),
+                &mut running.trophies,
+            );
+            out.extend(news.ok().flatten());
+            if running.marks.is_some() && running.marked.elapsed() < MARKS_EVERY {
+                continue;
+            }
+            running.marked = Instant::now();
+            let marks = running.marks.get_or_insert_with(|| {
+                milestones::Running::new(history(&self.folder), &running.event)
+            });
+            let reached = marks.reached(&running.event);
+            if !reached.is_empty() {
+                out.push(News {
+                    game: running.event.title.clone(),
+                    steam: running.event.steam.unwrap_or(0),
+                    earlier: false,
+                    from_save: true,
+                    trophies: reached
+                        .iter()
+                        .map(milestones::Milestone::definition)
+                        .collect(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Whether the games that just opened have achievements that are read.
+    pub fn supports(&mut self, games: &Games) -> Vec<Support> {
+        let mut out = Vec::new();
+        for running in self.running.iter_mut().filter(|r| !r.told) {
+            running.told = true;
+            let place = games
+                .trophies
+                .iter()
+                .find(|p| same_game(&running.event, &p.title, Some(p.steam)));
+            if let Some(place) = place {
+                let one = support::of(&self.folder, place);
+                let _ = support::keep(&self.folder, &one);
+                out.push(one);
+            }
         }
         out
     }
@@ -930,12 +997,14 @@ impl Tracker {
     }
 
     /// Looks until the program ends. `closed` hears of every game's end,
-    /// `reached` of every new achievement.
+    /// `reached` of every new achievement, `opened` of every game that opened
+    /// and whether its achievements are read.
     pub fn follow(
         mut self,
         machine: impl Fn() -> Option<Machine>,
         closed: impl Fn(),
         reached: impl Fn(News),
+        opened: impl Fn(Support),
     ) {
         let mut games = Games::default();
         let mut read: Option<Instant> = None;
@@ -957,6 +1026,8 @@ impl Tracker {
             while Instant::now() < until {
                 std::thread::sleep(TROPHIES_EVERY);
                 self.trophies(&games).into_iter().for_each(&reached);
+                // once its list was asked for
+                self.supports(&games).into_iter().for_each(&opened);
             }
         }
     }

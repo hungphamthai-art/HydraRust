@@ -1,4 +1,4 @@
-import { ConfirmModal, Focusable, Navigation, SliderField, ToggleField, showModal } from "@decky/ui";
+import { ConfirmModal, DropdownItem, Focusable, Navigation, SliderField, ToggleField, showModal } from "@decky/ui";
 import { FileSelectionType, callable, openFilePicker } from "@decky/api";
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
@@ -22,6 +22,11 @@ import {
 
 import { COLORS as LOOKS, lookOf } from "./theme";
 import { removeGame } from "./remove";
+import { ScanCard } from "./scan";
+import { SOUNDS, play as playSound } from "./sounds";
+import type { Sound } from "./sounds";
+import { toast } from "./popup";
+import { Ways } from "./ways";
 import { plain } from "./steamtime";
 import {
   change,
@@ -31,6 +36,7 @@ import {
   level,
   loadPlay,
   loadSaves,
+  loadSupport,
   loadTrophies,
   playedMs,
   setNotices,
@@ -87,7 +93,10 @@ import {
   setAuto,
   size,
 } from "./shared";
-import { TrophyLine, learnTrophies, markTrophy, scanTrophies } from "./trophies";
+import { steamTrophies } from "./steamtrophies";
+import { CUPS, Cups, Milestones, cupOf } from "./milestones";
+import { SupportCard, supportOf, supportWords } from "./support";
+import { TrophyLine, learnTrophies, markTrophy } from "./trophies";
 import type { GameTrophies, Trophy } from "./trophies";
 import type { Updating } from "./update";
 
@@ -557,7 +566,7 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
   const muted = !!state.settings.muted?.includes(game.key);
   const reached = trophies
     ? trophies.complete
-      ? `${trophies.unlocked}/${trophies.trophies.length}`
+      ? `${trophies.unlocked}/${trophies.total}`
       : `${trophies.unlocked} đã đạt`
     : "Chưa đọc được";
   return (
@@ -601,7 +610,7 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
         <ListRow
           left={<LuTrophy color={trophies ? AMBER : SUB} />}
           title="Thành tựu"
-          text={reached}
+          text={[reached, supportOf(game, state.support)?.short.replace("Thành tựu: ", "")].filter(Boolean).join(", ")}
           open={() => go({ name: "game-trophies", key: game.key })}
         />
         <ListRow
@@ -625,6 +634,7 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
           {play.devices.length > 0 && <Shares list={play.devices} />}
         </>
       )}
+      <Facts game={game} />
       <Head>Riêng game này</Head>
       <ToggleField
         label="Báo khi mở game"
@@ -635,6 +645,38 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
       <Button icon={<LuTrash2 />} open={() => removeGame(game, back)}>
         {game.steams && !game.shortcut ? "Gỡ game trong Steam" : "Xóa khỏi Game Hub và Steam"}
       </Button>
+    </>
+  );
+}
+
+/** All that is known of a game, whoever said it. */
+function Facts({ game }: { game: Whole }) {
+  const { play, save, trophies } = game;
+  const versions = save?.versions ?? [];
+  const list: [string, string | undefined][] = [
+    ["Nguồn", game.steams ? "Mua trên Steam" : game.shortcut ? "Thêm vào Steam bằng tay" : game.installed ? "Cài trên máy này" : "Từ máy khác"],
+    ["Số trên Steam", game.steam ? String(game.steam) : undefined],
+    ["Chơi lần đầu", play?.firstMs ? day(play.firstMs) : undefined],
+    ["Chơi gần nhất", play?.lastMs || game.steams?.lastMs ? day(play?.lastMs || game.steams!.lastMs) : undefined],
+    ["Số phiên", play?.sessions ? String(play.sessions) : undefined],
+    ["Thành tựu", trophies ? `${trophies.unlocked} trên ${trophies.total}` : undefined],
+    ["Thành tựu lấy từ", trophies ? trophies.source || "File của game" : undefined],
+    ["Save trên máy", save?.localFiles ? `${save.localFiles} file, ${size(save.localSize)}` : undefined],
+    ["Bản save trên Drive", versions.length ? `${versions.length}, mới nhất từ ${(versions.find((one) => one.newest) ?? versions[0]).device}` : undefined],
+  ];
+  return (
+    <>
+      <Head>Thông tin</Head>
+      <Card style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+        {list
+          .filter(([, value]) => value)
+          .map(([name, value]) => (
+            <div key={name} style={{ ...line, justifyContent: "space-between", gap: "10px" }}>
+              <span style={{ fontSize: "12px", color: SUB, flex: "none" }}>{name}</span>
+              <span style={{ fontSize: "12px", textAlign: "right", minWidth: 0 }}>{value}</span>
+            </div>
+          ))}
+      </Card>
     </>
   );
 }
@@ -930,7 +972,11 @@ type Rank = { name: string; color: string };
 /** From how many players have it; the ones nobody counts have no rank. */
 export function rank(trophy: Trophy): Rank | undefined {
   const { percent } = trophy;
-  if (percent === undefined || percent === null) return undefined;
+  if (percent === undefined || percent === null) {
+    const cup = cupOf(trophy);
+    const names = { platinum: "Bạch kim", gold: "Vàng", silver: "Bạc", bronze: "Đồng" };
+    return cup && { name: names[cup], color: CUPS[cup] };
+  }
   if (percent < 5) return { name: "Cực hiếm", color: AMBER };
   if (percent < 15) return { name: "Rất hiếm", color: VIOLET };
   if (percent < 40) return { name: "Hiếm", color: BLUE };
@@ -995,20 +1041,37 @@ function RecordButton({ title }: { title?: string }) {
   );
 }
 
-function ScanButton() {
+const exportTrophies = callable<[], { file?: string; error?: string }>("export_trophies");
+const importPack = callable<[path: string], { title?: string; news?: { trophies: unknown[] }[]; error?: string }>("import_pack");
+
+/** For sets of achievements players make, and to keep one's own elsewhere. */
+function PackButtons() {
   const [working, setWorking] = useState(false);
-  const scan = async () => {
+  const take = async () => {
+    const file = await openFilePicker(FileSelectionType.FILE, "/home", true, true, undefined, ["json"]).catch(() => null);
+    if (!file) return;
     setWorking(true);
-    const answer = await scanTrophies().catch((error) => ({ error: String(error), news: undefined }));
+    const answer = await importPack(file.realpath || file.path).catch((error) => ({ error: String(error), title: "", news: [] }));
     await loadTrophies();
     setWorking(false);
     const found = (answer.news ?? []).reduce((sum, one) => sum + one.trophies.length, 0);
-    say("Thành tựu", answer.error ? explain(answer.error) : found ? `Tìm thấy thêm ${found}.` : "Không có gì mới.");
+    say(answer.title || "Thành tựu", answer.error ? "File này không phải bộ thành tựu" : `Đã nhập${found ? `, ${found} cái đã đạt sẵn` : ""}`);
+  };
+  const save = async () => {
+    setWorking(true);
+    const answer = await exportTrophies().catch((error) => ({ error: String(error), file: "" }));
+    setWorking(false);
+    say("Thành tựu", answer.error ? explain(answer.error) : `Đã lưu vào Downloads: ${answer.file?.split("/").pop()}`);
   };
   return (
-    <Button disabled={working} icon={<LuTrophy />} open={scan}>
-      {working ? "Đang đọc file của game" : "Tìm thành tựu đã đạt từ trước"}
-    </Button>
+    <Focusable style={{ display: "flex", gap: "8px" }}>
+      <Button disabled={working} open={take}>
+        Nhập bộ
+      </Button>
+      <Button disabled={working} open={save}>
+        Xuất JSON
+      </Button>
+    </Focusable>
   );
 }
 
@@ -1021,8 +1084,8 @@ export function Trophies({ go }: { go: Go }) {
   const { level: at, have, need } = level();
   const reached = all.reduce((sum, game) => sum + game.unlocked, 0);
   const whole = all.filter((game) => game.complete && game.trophies.length > 0);
-  const part = (game: GameTrophies) => (game.complete ? game.unlocked / Math.max(1, game.trophies.length) : 0);
-  const rare = all.flatMap((game) => game.trophies).filter((one) => one.unlock && (one.percent ?? 100) < 15).length;
+  const part = (game: GameTrophies) => (game.complete ? game.unlocked / Math.max(1, game.total) : 0);
+  const rare = all.flatMap((game) => game.trophies).filter((one) => one.unlock && ["gold", "platinum"].includes(cupOf(one) ?? "")).length;
   const list = [...all].sort((a, b) => {
     if (sort === "name") return a.title.localeCompare(b.title);
     if (sort === "recent") return (newest(b.trophies)[0]?.unlock?.atMs ?? 0) - (newest(a.trophies)[0]?.unlock?.atMs ?? 0);
@@ -1040,6 +1103,7 @@ export function Trophies({ go }: { go: Go }) {
   };
   return (
     <>
+      <ScanCard />
       <Card>
         <div style={{ ...line, marginBottom: "8px" }}>
           <Text size={22} bold color="var(--gh-accent2)">
@@ -1099,7 +1163,10 @@ export function Trophies({ go }: { go: Go }) {
                 {game.title}
               </Text>
               <Text size={11} color={SUB}>
-                {game.complete ? `${game.unlocked} trên ${game.trophies.length}` : `${game.unlocked} đã đạt, chưa có danh sách đủ`}
+                {game.complete ? `${game.unlocked} trên ${game.total}` : `${game.unlocked} đã đạt, chưa có danh sách đủ`}
+                {game.steam && ["none", "off", "on-windows"].includes(state.support[game.steam]?.step)
+                  ? `, ${supportWords(state.support[game.steam])?.short.replace("Thành tựu: ", "")}`
+                  : ""}
               </Text>
               {game.complete && (
                 <div style={{ marginTop: "5px" }}>
@@ -1113,14 +1180,26 @@ export function Trophies({ go }: { go: Go }) {
           </Press>
         ))}
       </Focusable>
-      <ScanButton />
       <RecordButton />
+      <PackButtons />
       {without.length > 0 && (
-        <Text size={11} color={SUB} wrap>
-          Chưa đọc được: {without.slice(0, 12).map((game) => game.title).join(", ")}
-          {without.length > 12 ? ` và ${without.length - 12} game khác` : ""}. App chỉ đọc được khi game có ghi thành tựu
-          ra file.
-        </Text>
+        <>
+          <Head right={without.length}>Chỉ có cột mốc Game Hub</Head>
+          <List>
+            {without.slice(0, 30).map((game) => {
+              const marks = state.milestones[game.key] ?? [];
+              return (
+                <ListRow
+                  key={game.key}
+                  left={<Small title={game.title} steam={game.steam} />}
+                  title={game.title}
+                  text={marks.length ? `${marks.filter((one) => one.atMs !== null).length} trên ${marks.length} cột mốc` : "Chưa chơi phiên nào"}
+                  open={() => go({ name: "game-trophies", key: game.key })}
+                />
+              );
+            })}
+          </List>
+        </>
       )}
     </>
   );
@@ -1153,62 +1232,10 @@ function Medal({ trophy }: { trophy: Trophy }) {
 /** Asked for once while the plugin runs. */
 const learned = new Set<number>();
 
-/** Games that say nothing about achievements in a copy without Steam, and what
- * players made for them. The files these write are ones Game Hub reads. */
-const MODS: Record<number, { name: string; url: string; needs: string }> = {
-  1174180: {
-    name: "Achievement Trigger for Red Dead Redemption 2",
-    url: "https://www.nexusmods.com/reddeadredemption2/mods/6054",
-    needs: "Cần ScriptHookRDR2. Bản thử nghiệm: trong game bấm F5 thì mod mới ghi thành tựu.",
-  },
-  2668510: {
-    name: "Achievement Trigger for Red Dead Redemption 1",
-    url: "https://www.nexusmods.com/reddeadredemption/mods/555",
-    needs: "Cần ScriptHookRDR. Không tính những thành tựu đạt trước khi cài mod.",
-  },
-  12200: {
-    name: "Achievements (Bully)",
-    url: "https://www.nexusmods.com/bullyscholarshipedition/mods/346",
-    needs: "Có ghi ra file mà Game Hub đọc được.",
-  },
-};
-/** Hydra reads these from the running game, on Windows. */
-const LIVE = [1174180, 271590, 3240220, 2668510, 12210, 204100];
-
-/** Why nothing shows up, and what helps. */
-function HowItCounts({ game, steam }: { game: GameTrophies; steam?: number | null }) {
-  const told = game.trophies.some((one) => one.unlock?.how === "detected");
-  const mod = steam ? MODS[steam] : undefined;
-  const live = !!steam && LIVE.includes(steam);
-  if (told || (!mod && !live)) return null;
-  return (
-    <Card>
-      <Text size={13} bold wrap>
-        Game này không tự ghi thành tựu
-      </Text>
-      <Text size={12} color={SUB} wrap>
-        {live ? "Trên PC, cứ mở Game Hub rồi chơi: app đọc thẳng từ game và đưa sang đây. " : ""}
-        {mod ? `Cộng đồng có mod ${mod.name}. ${mod.needs}` : ""}
-      </Text>
-      {mod && (
-        <>
-          <div style={{ height: "8px" }} />
-          <Button
-            open={() => {
-              Navigation.CloseSideMenus();
-              Navigation.NavigateToExternalWeb(mod.url);
-            }}
-          >
-            Xem mod trên Nexus Mods
-          </Button>
-        </>
-      )}
-    </Card>
-  );
-}
+const far = (one: Trophy) => (one.need ? (one.have ?? 0) / one.need : 0);
 
 export function GameTrophiesPage({ game }: { game: Whole }) {
-  const [filter, setFilter] = useState<"all" | "done" | "left" | "rare">("all");
+  const [filter, setFilter] = useState<"all" | "done" | "going" | "left" | "rare">("all");
   const [asking, setAsking] = useState(false);
   const [problem, setProblem] = useState("");
   const [fast, setFast] = useState(false);
@@ -1235,11 +1262,15 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
   };
   useEffect(() => {
     if (steam && !whole && !learned.has(steam)) learn();
+    // Steam may know more since the last time
+    if (game.steams) steamTrophies(game.steams.appid);
+    else if (steam && !state.support[steam]) loadSupport();
   }, [steam]);
   const choose = () => showModal(<PickGame title={game.title} />);
   if (!own) {
     return (
       <>
+        <SupportCard game={game} all={state.support} />
         {asking ? (
           <Empty>Đang lấy danh sách thành tựu của {game.title}</Empty>
         ) : (
@@ -1250,13 +1281,14 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
                 : `Không biết ${game.title} là game nào trên Steam nên chưa lấy được danh sách.`)}
           </Empty>
         )}
-        {!!steam && (
+        <Milestones game={game} all={state.milestones} />
+        {!!steam && !game.steams && (
           <Button main disabled={asking} open={learn}>
             Lấy danh sách thành tựu
           </Button>
         )}
+        <Ways game={game} support={steam ? state.support[steam] : undefined} />
         <Button open={choose}>{steam ? "Sai game? Chọn lại" : "Chọn đúng game trên Steam"}</Button>
-        <ScanButton />
       </>
     );
   }
@@ -1277,13 +1309,41 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
         onOK={() => mark(trophy)}
       />,
     );
-  const total = own.trophies.length;
+  const { total } = own;
   const list = [...own.trophies]
     .filter(
       (one) =>
-        filter === "all" || (filter === "rare" ? (one.percent ?? 100) < 15 : (filter === "done") === !!one.unlock),
+        filter === "all" ||
+        (filter === "rare"
+          ? ["gold", "platinum"].includes(cupOf(one) ?? "")
+          : filter === "going"
+            ? !one.unlock && (one.have ?? 0) > 0
+            : (filter === "done") === !!one.unlock),
     )
-    .sort((a, b) => Number(!!b.unlock) - Number(!!a.unlock) || (b.unlock?.atMs ?? 0) - (a.unlock?.atMs ?? 0));
+    .sort(
+      (a, b) =>
+        Number(!!b.unlock) - Number(!!a.unlock) ||
+        (b.unlock?.atMs ?? 0) - (a.unlock?.atMs ?? 0) ||
+        far(b) - far(a),
+    );
+  const official = list.filter((one) => !one.hub);
+  const hubs = list.filter((one) => one.hub);
+  const lines = (some: Trophy[]) => (
+    <Focusable style={{ background: CARD, border: `1px solid ${LINE}`, borderRadius: "14px", padding: "4px" }}>
+      {some.map((trophy) => (
+        <TrophyLine
+          key={trophy.name}
+          trophy={trophy}
+          tag={rank(trophy)}
+          press={
+            game.steams || own.source === "RPCS3" || trophy.unlock?.how === "detected"
+              ? undefined
+              : () => (fast ? mark(trophy) : ask(trophy))
+          }
+        />
+      ))}
+    </Focusable>
+  );
   return (
     <>
       <Card style={line}>
@@ -1302,49 +1362,48 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
           )}
         </div>
       </Card>
+      {own.trophies.some((one) => cupOf(one)) && (
+        <Card>
+          <Cups trophies={own.trophies} complete={own.complete} />
+        </Card>
+      )}
+      <SupportCard game={game} all={state.support} />
       <Tabs
         value={filter}
         change={setFilter}
         options={[
           ["all", "Tất cả"],
           ["done", "Đã đạt"],
+          ["going", "Đang làm"],
           ["left", "Chưa đạt"],
           ["rare", "Hiếm"],
         ]}
       />
       {(asking || problem) && <Empty>{asking ? "Đang lấy tên và danh sách đầy đủ" : problem}</Empty>}
-      <HowItCounts game={own} steam={steam} />
-      {own.unlocked === 0 && (
-        <Empty>
-          Chưa thấy file nào của game ghi thành tựu đã đạt. Có bản game không ghi ra file, khi đó bạn bấm vào từng cái để tự
-          đánh dấu.
-        </Empty>
-      )}
       {!list.length && <Empty>Không có thành tựu nào loại này.</Empty>}
-      <ToggleField
-        label="Đánh dấu nhanh"
-        description="Bấm vào là đánh dấu luôn, không hỏi lại"
-        checked={fast}
-        onChange={setFast}
-      />
-      {list.length > 0 && (
-        <Focusable style={{ background: CARD, border: `1px solid ${LINE}`, borderRadius: "14px", padding: "4px" }}>
-          {list.map((trophy) => (
-            <TrophyLine
-              key={trophy.name}
-              trophy={trophy}
-              tag={rank(trophy)}
-              press={trophy.unlock?.how === "detected" ? undefined : () => (fast ? mark(trophy) : ask(trophy))}
-            />
-          ))}
-        </Focusable>
+      {!game.steams && (
+        <ToggleField
+          label="Đánh dấu nhanh"
+          description="Bấm vào là đánh dấu luôn, không hỏi lại"
+          checked={fast}
+          onChange={setFast}
+        />
+      )}
+      {official.length > 0 && lines(official)}
+      {hubs.length > 0 && (
+        <>
+          <Head right={`${hubs.filter((one) => one.unlock).length} trên ${hubs.length}`}>Thành tựu Game Hub</Head>
+          {lines(hubs)}
+        </>
       )}
       <Text size={11} color={SUB} wrap>
-        Bấm vào cái chưa đạt để tự đánh dấu. Cái đọc từ file của game thì không sửa được.
+        {game.steams
+          ? "Steam mở khóa và ghi lại, app lấy về mỗi khi có cái mới."
+          : "Bấm vào cái chưa đạt để tự đánh dấu. Cái đọc từ file của game thì không sửa được."}
       </Text>
-      <Button open={choose}>Sai game? Chọn lại</Button>
-      <ScanButton />
-      <RecordButton title={game.title} />
+      <Milestones game={game} all={state.milestones} />
+      <Ways game={game} support={steam ? state.support[steam] : undefined} />
+      {!game.steams && <Button open={choose}>Sai game? Chọn lại</Button>}
     </>
   );
 }
@@ -1488,7 +1547,7 @@ export function SettingsPage({ updates }: { updates: Updating }) {
   const { update } = updates;
   const [auto, setAutoShown] = useState(about?.auto ?? true);
   const toggle = (
-    name: "play" | "saves" | "steam" | "show" | "compact" | "today" | "last" | "save" | "right" | "tellSave" | "tellTrophy" | "quiet" | "steams",
+    name: "play" | "saves" | "steam" | "show" | "compact" | "today" | "last" | "save" | "right" | "tellSave" | "tellTrophy" | "tellOpen" | "onlyRare" | "quiet" | "steams",
     label: string,
     description?: string,
     first = true,
@@ -1526,8 +1585,47 @@ export function SettingsPage({ updates }: { updates: Updating }) {
         <SignIn />
       )}
       <Head>Thông báo</Head>
-      {toggle("tellSave", "Save", "Khi mở game, khi save lên Drive")}
-      {toggle("tellTrophy", "Thành tựu")}
+      {toggle("tellOpen", "Khi mở game", "Save và game có hỗ trợ thành tựu không")}
+      {toggle("tellSave", "Khi save lên Drive")}
+      {toggle("tellTrophy", "Khi mở khóa thành tựu")}
+      {(settings.tellTrophy ?? true) && toggle("onlyRare", "Chỉ thành tựu hiếm", undefined, false)}
+      <SliderField
+        label="Popup hiện trong"
+        value={settings.popupSeconds ?? 4}
+        min={2}
+        max={10}
+        step={1}
+        showValue
+        valueSuffix=" giây"
+        onChange={(popupSeconds: number) => change({ ...state.settings, popupSeconds })}
+      />
+      <DropdownItem
+        label="Âm thanh thành tựu"
+        rgOptions={SOUNDS.map(([data, label]) => ({ data, label }))}
+        selectedOption={settings.sound ?? "chime"}
+        onChange={({ data }: { data: Sound }) => {
+          change({ ...state.settings, sound: data });
+          playSound(data);
+        }}
+      />
+      {settings.sound !== "off" && (
+        <SliderField
+          label="Âm lượng"
+          value={settings.volume ?? 60}
+          min={10}
+          max={100}
+          step={10}
+          showValue
+          onChange={(volume: number) => change({ ...state.settings, volume })}
+        />
+      )}
+      <Button
+        open={() =>
+          toast({ kind: "trophy", title: "Thử popup", text: "Mở khóa, 3.9% người chơi có", more: "Game Hub", rare: true })
+        }
+      >
+        Xem thử popup thành tựu
+      </Button>
       {toggle("quiet", "Im lặng khi đang chơi", "Chỉ báo khi có việc cần bạn xem", false)}
       <Head>Giờ chơi</Head>
       {toggle("play", "Ghi giờ chơi", "Game ngoài Steam, trên máy này")}

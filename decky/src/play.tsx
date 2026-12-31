@@ -118,6 +118,14 @@ export interface Settings {
   tellSave?: boolean;
   tellTrophy?: boolean;
   quiet?: boolean;
+  /** Only achievements few players have come over a game. */
+  onlyRare?: boolean;
+  tellOpen?: boolean;
+  sound?: "chime" | "bell" | "game" | "deep" | "off";
+  /** 0 to 100. */
+  volume?: number;
+  /** How long a popup stays, in seconds. */
+  popupSeconds?: number;
   /** Steam's own games are in the library too. */
   steams?: boolean;
   hidden?: string[];

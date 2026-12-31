@@ -14,6 +14,7 @@
 //! gamehub-sync watch                          sync when games close
 //! gamehub-sync timeline [delete <id>...]      what was played, on every device
 //! gamehub-sync timeline settings [on|off on|off]   count play time; note syncs
+//! gamehub-sync scan [last]                    look at everything, for a report
 //! gamehub-sync trophies [scan]                achievements; look for them now
 //! gamehub-sync trophies mark <title> <steam|-> <name> on|off   by hand
 //! gamehub-sync patches                        translations here and in Drive
@@ -47,7 +48,7 @@ use hub_sync::patches::{self, Moving};
 use hub_sync::play::{self, Games, Tracker};
 use hub_sync::session::{Session, cached, computer_name, default_folder};
 use hub_sync::trace;
-use hub_sync::trophies;
+use hub_sync::{milestones, outside, packs, report, support, trophies};
 use serde_json::json;
 
 const LEARN_AFTER: Duration = Duration::from_secs(90);
@@ -55,6 +56,7 @@ const LEARN_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// Entries of the history the page gets.
 const SHOWN: usize = 300;
+const CONSOLES_EVERY: Duration = Duration::from_secs(3);
 const SYNC_EVERY: Duration = Duration::from_secs(10 * 60);
 const GAMES_AGE: Duration = Duration::from_secs(60);
 /// Another sync on this device may take minutes.
@@ -149,6 +151,10 @@ impl App {
                     println!("{}", json!({ "reached": news }));
                     let _ = std::io::stdout().flush();
                 },
+                |one| {
+                    println!("{}", json!({ "support": one }));
+                    let _ = std::io::stdout().flush();
+                },
             );
         });
         played
@@ -157,6 +163,7 @@ impl App {
     /// Every game's list of achievements, and what of it was reached, without
     /// being asked.
     fn learn(&self) {
+        self.follow_consoles();
         let folder = self.session.folder.clone();
         let home = self.session.home.clone();
         std::thread::spawn(move || {
@@ -168,6 +175,7 @@ impl App {
                     None => Machine::current(),
                 };
                 // without a network what is known does
+                let _ = packs::fetch(&folder);
                 let _ = trophies::learn_all(&folder, machine.as_ref());
                 for news in trophies::scan(&folder, machine.as_ref()).unwrap_or_default() {
                     println!("{}", json!({ "reached": news }));
@@ -176,6 +184,52 @@ impl App {
                 std::thread::sleep(LEARN_EVERY);
             }
         });
+    }
+
+    /// Trophies of emulators, when their files change. Without an emulator
+    /// this looks at a few folders that aren't there.
+    fn follow_consoles(&self) {
+        let folder = self.session.folder.clone();
+        let home = self.session.home.clone();
+        std::thread::spawn(move || {
+            let Some(home) = home.or_else(|| Machine::current()?.home) else {
+                return;
+            };
+            let mut seen = None;
+            loop {
+                let now = outside::changed(&home);
+                if now != seen {
+                    seen = now;
+                    let list = outside::all(&[], Some(&home));
+                    for news in trophies::take_in(&folder, &list).unwrap_or_default() {
+                        println!("{}", json!({ "reached": news }));
+                        let _ = std::io::stdout().flush();
+                    }
+                }
+                std::thread::sleep(if now.is_some() {
+                    CONSOLES_EVERY
+                } else {
+                    CONSOLES_EVERY * 20
+                });
+            }
+        });
+    }
+
+    fn scan(&mut self, asking: bool) -> Result<()> {
+        self.session.machine()?;
+        let machine = match &self.session.home {
+            Some(home) => Some(Machine::linux(home)),
+            None => Machine::current(),
+        };
+        let news = report::scan(&mut self.session, machine.as_ref(), asking, &|now| {
+            println!("{}", json!({ "scan": now }));
+            let _ = std::io::stdout().flush();
+        })?;
+        for one in news {
+            println!("{}", json!({ "reached": one }));
+        }
+        let _ = std::io::stdout().flush();
+        Ok(())
     }
 
     fn watch(&mut self) -> Result<()> {
@@ -273,6 +327,13 @@ impl App {
                     if let Ok(true) = self.session.sync_history() {
                         println!("{}", json!({ "hours": true }));
                         let _ = std::io::stdout().flush();
+                        report::lay_out(&self.session.folder);
+                    }
+                    // the user pressed it on another device
+                    if report::is_asked(&self.session.folder)
+                        && let Err(error) = self.scan(false)
+                    {
+                        println!("{}", json!({ "error": error }));
                     }
                 }
                 if !everything && Instant::now() >= news_next {
@@ -622,8 +683,19 @@ fn run(app: &mut App) -> Result<()> {
             );
             Ok(())
         }
+        ["scan"] => app.scan(true),
+        ["scan", "last"] => {
+            println!("{}", json!({ "scan": report::last(&app.session.folder) }));
+            Ok(())
+        }
         ["trophies"] => {
-            println!("{}", json!({ "games": trophies::all(&app.session.folder) }));
+            println!(
+                "{}",
+                json!({
+                    "games": trophies::all(&app.session.folder),
+                    "milestones": milestones::all(&play::history(&app.session.folder)),
+                })
+            );
             Ok(())
         }
         // looks at every game now: also what was reached long ago
@@ -637,6 +709,36 @@ fn run(app: &mut App) -> Result<()> {
             let learned = trophies::learn_all(&app.session.folder, machine.as_ref());
             let news = trophies::scan(&app.session.folder, machine.as_ref())?;
             println!("{}", json!({ "news": news, "lists": learned.err() }));
+            Ok(())
+        }
+        // which games' achievements are read, and how
+        ["trophies", "support"] => {
+            let machine = match &app.session.home {
+                Some(home) => Some(Machine::linux(home)),
+                None => Machine::current(),
+            };
+            let games = support::all(&app.session.folder, machine.as_ref());
+            println!("{}", json!({ "games": games }));
+            Ok(())
+        }
+        ["trophies", "export", dir] => {
+            let file = trophies::export(&app.session.folder, Path::new(dir))?;
+            println!("{}", json!({ "file": file }));
+            Ok(())
+        }
+        // a pack somebody made
+        ["trophies", "import", file] => {
+            let title = packs::import(&app.session.folder, Path::new(file))?;
+            let news = trophies::scan_packs(&app.session.folder);
+            println!("{}", json!({ "title": title, "news": news }));
+            Ok(())
+        }
+        // what Steam says of its own games: a list as JSON
+        ["trophies", "steam", list] => {
+            let list: Vec<trophies::FromSteam> =
+                serde_json::from_str(list).map_err(|e| e.to_string())?;
+            let count = trophies::from_steam(&app.session.folder, &list)?;
+            println!("{}", json!({ "count": count }));
             Ok(())
         }
         // the whole list of one game

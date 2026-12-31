@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ::hub_sync::play;
-use ::hub_sync::trophies::{self, GameTrophies, How, Trophy};
+use ::hub_sync::report::{Scan, Step};
+use ::hub_sync::trophies::{self, GameTrophies, How, Trophy, Way};
 use chrono::{Local, TimeZone};
 use gpui::{
     AnyElement, App, Context, EventEmitter, FontWeight, IntoElement, ParentElement, Render,
@@ -42,6 +43,7 @@ pub fn changed(cx: &mut App) {
 struct Data {
     games: Vec<GameTrophies>,
     level: trophies::Level,
+    last: Option<Scan>,
 }
 
 pub struct TrophiesPage {
@@ -52,6 +54,8 @@ pub struct TrophiesPage {
     filter: SharedString,
     shown: usize,
     scanning: bool,
+    /// What the scan is at.
+    at: Option<Scan>,
     icons: HashMap<String, Option<Arc<RenderImage>>>,
 }
 
@@ -120,7 +124,7 @@ fn meter(part: f32) -> gpui::Div {
 
 fn part(game: &GameTrophies) -> f32 {
     if game.complete {
-        game.unlocked as f32 / game.trophies.len().max(1) as f32
+        game.unlocked as f32 / game.total.max(1) as f32
     } else {
         0.
     }
@@ -132,6 +136,14 @@ fn rank(percent: f64) -> (&'static str, u32) {
         p if p < 15. => ("rank_very", theme::WARNING),
         p if p < 40. => ("rank_rare", theme::BRAND_TEAL),
         _ => ("rank_common", theme::SUBTLE),
+    }
+}
+
+/// Few players have it, or its maker said so.
+fn is_rare(trophy: &Trophy) -> bool {
+    match trophy.definition.percent {
+        Some(percent) => percent < 15.,
+        None => matches!(trophy.definition.rarity.as_str(), "gold" | "platinum"),
     }
 }
 
@@ -181,6 +193,7 @@ impl TrophiesPage {
             filter: "all".into(),
             shown: LISTED,
             scanning: false,
+            at: None,
             icons: HashMap::new(),
         }
     }
@@ -202,7 +215,11 @@ impl TrophiesPage {
                 let games = trophies::all(&folder);
                 let played = play::summary(&play::history(&folder)).total_ms;
                 let level = trophies::level(&games, played);
-                Some(Data { games, level })
+                Some(Data {
+                    games,
+                    level,
+                    last: hub_sync::last_scan(),
+                })
             },
             move |data, cx| {
                 let _ = weak.update(cx, |page, cx| {
@@ -224,16 +241,30 @@ impl TrophiesPage {
         let weak = cx.entity().downgrade();
         ui_thread::spawn(
             "trophies-scan",
-            hub_sync::scan_trophies,
+            || {
+                hub_sync::scan_everything(true, &|now| {
+                    let now = now.clone();
+                    ui_thread::invoke(move |cx| {
+                        if let Some(page) = PAGE.with(|p| p.borrow().clone()) {
+                            let _ = page.update(cx, |page, cx| {
+                                page.at = Some(now);
+                                cx.notify();
+                            });
+                        }
+                    });
+                })
+            },
             move |found, cx| {
                 let _ = weak.update(cx, |page, cx| {
                     page.scanning = false;
+                    page.at = None;
                     page.load(cx);
                 });
                 match found {
-                    Ok(0) => toast::success(t("nothing_new"), cx),
-                    Ok(count) => {
-                        toast::success(with("found", &[("count", count.to_string().into())]), cx);
+                    Ok(scan) if scan.fresh == 0 => toast::success(t("nothing_new"), cx),
+                    Ok(scan) => {
+                        let count = scan.fresh.to_string().into();
+                        toast::success(with("found", &[("count", count)]), cx);
                     }
                     Err(error) => toast::error(hub_sync::explain(&error), cx),
                 }
@@ -320,6 +351,62 @@ impl TrophiesPage {
             .into_any_element()
     }
 
+    /// How the scan goes on, or what the last one found.
+    fn scanned(&self, data: &Data) -> Option<AnyElement> {
+        if let Some(now) = &self.at {
+            let step = match now.step {
+                Step::Games => "step_games",
+                Step::Packs => "step_packs",
+                Step::Lists => "step_lists",
+                Step::Reading => "step_reading",
+                Step::Saves => "step_saves",
+                Step::Sending | Step::Done => "step_sending",
+            };
+            let part = if now.total > 0 {
+                now.done as f32 / now.total as f32
+            } else {
+                0.
+            };
+            return Some(
+                card()
+                    .gap(px(8.))
+                    .child(div().font_weight(FontWeight::BOLD).child(t(step)))
+                    .when(now.total > 0, |d| {
+                        d.child(meter(part)).child(small(format!(
+                            "{} / {}, {}",
+                            now.done + 1,
+                            now.total,
+                            now.title
+                        )))
+                    })
+                    .into_any_element(),
+            );
+        }
+        let last = data.last.as_ref()?;
+        let day = Local.timestamp_millis_opt(last.at_ms as i64).single()?;
+        let count = |n: usize| SharedString::from(n.to_string());
+        Some(
+            card()
+                .gap(px(4.))
+                .child(div().font_weight(FontWeight::BOLD).child(with(
+                    "last_scan",
+                    &[
+                        ("games", count(last.games)),
+                        ("count", count(last.reached)),
+                        ("day", day.format("%d/%m %H:%M").to_string().into()),
+                    ],
+                )))
+                .when(last.unread > 0, |d| {
+                    d.child(
+                        small(with("unread", &[("count", count(last.unread))]))
+                            .text_color(hex(theme::WARNING)),
+                    )
+                })
+                .child(small(t("tell_claude")))
+                .into_any_element(),
+        )
+    }
+
     fn numbers(data: &Data) -> AnyElement {
         let number = |key: &str, value: usize| {
             card()
@@ -339,7 +426,7 @@ impl TrophiesPage {
             .games
             .iter()
             .flat_map(|g| &g.trophies)
-            .filter(|t| t.unlock.is_some() && t.definition.percent.is_some_and(|p| p < 15.))
+            .filter(|t| t.unlock.is_some() && is_rare(t))
             .count();
         div()
             .flex()
@@ -398,7 +485,7 @@ impl TrophiesPage {
                     "of",
                     &[
                         ("done", game.unlocked.to_string().into()),
-                        ("total", game.trophies.len().to_string().into()),
+                        ("total", game.total.to_string().into()),
                     ],
                 )
             } else {
@@ -480,6 +567,7 @@ impl TrophiesPage {
                 vec![
                     option("all"),
                     option("done"),
+                    option("going"),
                     option("left"),
                     option("rare"),
                 ],
@@ -498,17 +586,42 @@ impl TrophiesPage {
             .filter(|t| match filter.as_ref() {
                 "done" => t.unlock.is_some(),
                 "left" => t.unlock.is_none(),
-                "rare" => t.definition.percent.is_some_and(|p| p < 15.),
+                "rare" => is_rare(t),
+                "going" => t.unlock.is_none() && t.have.is_some_and(|h| h > 0.),
                 _ => true,
             })
             .collect();
-        list.sort_by_key(|t| std::cmp::Reverse(t.unlock.as_ref().map(|u| u.at_ms)));
+        // Game Hub's own come after the game's
+        list.sort_by_key(|t| (t.hub, std::cmp::Reverse(t.unlock.as_ref().map(|u| u.at_ms))));
         if list.is_empty() {
             out = out.child(div().text_color(hex(theme::BODY)).child(t("none_here")));
         }
         let count = list.len();
         for (i, trophy) in list.into_iter().take(self.shown).enumerate() {
             out = out.child(self.trophy(i, game, trophy, cx));
+        }
+        if !game.ways.is_empty() {
+            out = out.child(heading(t("ways")));
+        }
+        for (i, way) in game.ways.iter().enumerate() {
+            let url = way.url.clone();
+            out = out.child(
+                row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().font_weight(FontWeight::BOLD).child(way.title.clone()))
+                            .child(small(way.text.clone())),
+                    )
+                    .when(!url.is_empty(), |d| {
+                        d.child(
+                            button(("trophies-way", i), ButtonTheme::Outline)
+                                .label(t("open_mod"))
+                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                        )
+                    }),
+            );
         }
         out.when(count > self.shown, |d| {
             d.child(
@@ -570,6 +683,10 @@ impl TrophiesPage {
             format!("{day}, {how}, {}", trophy.device)
         });
         let own = !matches!(&trophy.unlock, Some(u) if u.how == How::Detected);
+        let far = trophy
+            .have
+            .zip(trophy.need)
+            .filter(|(_, need)| !reached && !secret && *need > 1.);
         let (marked_game, marked) = (game.clone(), trophy.clone());
         row()
             .child(art)
@@ -585,6 +702,17 @@ impl TrophiesPage {
                             .child(title),
                     )
                     .child(small(text).truncate())
+                    .when(trophy.hub, |d| {
+                        d.child(small(t("of_hub")).text_color(hex(theme::BRAND_TEAL)))
+                    })
+                    .children(far.map(|(have, need)| {
+                        row()
+                            .child(div().w(px(180.)).child(meter((have / need) as f32)))
+                            .child(small(format!("{} / {need}", have.floor())))
+                    }))
+                    .when(!reached && trophy.way == Way::Hand, |d| {
+                        d.child(small(t("by_hand_only")))
+                    })
                     .children(when.map(|w| small(w).text_color(hex(theme::SUCCESS)).truncate())),
             )
             .children(about.percent.map(|percent| {
@@ -626,6 +754,7 @@ impl Render for TrophiesPage {
             .flex_col()
             .gap(px(16.))
             .child(self.header(cx))
+            .children(self.scanned(&data))
             .child(Self::numbers(&data))
             .child(main);
         let body = self.scroll.render(now, window, content);

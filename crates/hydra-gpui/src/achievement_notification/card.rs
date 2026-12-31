@@ -705,6 +705,34 @@ pub fn render(
         // --screenshot __icon: the camera or alert glyph (28) centered on
         // rgba(255,255,255,.06) in the muted color, or the error color on
         // its 0.16 tint
+        // the game's cover, with the color of the news below it
+        Some(image) if data.is_notice() => {
+            let color = if data.variant == Some("notice-warn") {
+                theme::WARNING
+            } else {
+                theme::SUCCESS
+            };
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    img(image.clone())
+                        .size_full()
+                        .rounded(px(6.0))
+                        .object_fit(gpui::ObjectFit::Cover),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(6.0))
+                        .right(px(6.0))
+                        .bottom(px(4.0))
+                        .h(px(4.0))
+                        .rounded(px(2.0))
+                        .bg(hex(color)),
+                )
+                .into_any_element()
+        }
         _ if data.variant.is_some() => {
             let error = data.is_screenshot_error();
             let warn = data.variant == Some("notice-warn");

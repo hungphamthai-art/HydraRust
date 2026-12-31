@@ -117,6 +117,9 @@ class Plugin:
     async def _main(self):
         self.watcher = None
         self.watch_task = None
+        self.scan_task = None
+        self.scanner = None
+        self.scanned = None
         self.sign_in = None
         self.finder = None
         self.addresses = {}
@@ -140,6 +143,7 @@ class Plugin:
         await self._stop_watch()
         await self.cancel_connect()
         await self._stop(self.finder)
+        await self._stop(self.scanner)
         await self._stop(self.patcher)
         await self._close_store()
 
@@ -270,6 +274,13 @@ class Plugin:
                     continue
                 if event.get("trace"):
                     await decky.emit("trace", event["trace"])
+                    continue
+                if event.get("scan"):
+                    # asked for on another device
+                    await decky.emit("scan", event["scan"])
+                    continue
+                if event.get("support"):
+                    await decky.emit("support", event["support"])
                     continue
                 if event.get("reached"):
                     await decky.emit("reached", event["reached"])
@@ -810,6 +821,60 @@ class Plugin:
 
     async def trophies(self):
         return await self._run("trophies", seconds=60)
+
+    async def achievement_support(self):
+        """Which games' achievements are read, and how."""
+        return await self._run("trophies", "support", seconds=120)
+
+    async def steam_trophies(self, games: list):
+        """What Steam says of its own games: kept with the rest."""
+        return await self._run("trophies", "steam", json.dumps(games), seconds=180) if games else {}
+
+    async def scan_all(self):
+        """Looks at every game, save and achievement again; the other devices
+        do the same when they are on. The page hears of it by "scan"."""
+        if self.scan_task is None or self.scan_task.done():
+            self.scan_task = asyncio.create_task(self._scan())
+        return {}
+
+    async def _scan(self):
+        process = self.scanner = await self._start("scan")
+        last = {}
+        async for line in process.stdout:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            for name in ("scan", "reached"):
+                if event.get(name):
+                    await decky.emit(name, event[name])
+            last = event.get("scan") or event
+            if event.get("scan"):
+                self.scanned = event["scan"]
+        await process.wait()
+        self.scanner = None
+        if last.get("error") and not last.get("step"):
+            self.scanned = None
+            await decky.emit("scan", {"error": last["error"]})
+        elif process.returncode != 0:
+            self.scanned = None
+            await decky.emit("scan", {"error": f"exit {process.returncode}"})
+
+    async def scan_state(self):
+        running = self.scan_task is not None and not self.scan_task.done()
+        if running and self.scanned:
+            return {"running": True, "scan": self.scanned}
+        return {"running": running, **await self._run("scan", "last", seconds=20)}
+
+    async def export_trophies(self):
+        """All achievements in one file in Downloads."""
+        folder = os.path.join(decky.DECKY_USER_HOME, "Downloads")
+        os.makedirs(folder, exist_ok=True)
+        return await self._run("trophies", "export", folder, seconds=60)
+
+    async def import_pack(self, path: str):
+        """Achievements with rules that somebody made for a game."""
+        return await self._run("trophies", "import", path, seconds=120)
 
     async def scan_trophies(self):
         return await self._run("trophies", "scan")

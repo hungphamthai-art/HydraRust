@@ -19,19 +19,26 @@
 
 pub mod clean;
 pub mod companion;
+pub mod elsewhere;
 pub mod engine;
+pub mod facts;
 pub mod finder;
 pub mod guard;
 pub mod handover;
 pub mod import;
+pub mod milestones;
 pub mod model;
 pub mod near;
+pub mod outside;
 pub mod pack;
+pub mod packs;
 pub mod patches;
 pub mod place;
 pub mod play;
+pub mod report;
 pub mod session;
 pub mod store;
+pub mod support;
 pub mod told;
 pub mod trace;
 pub mod trophies;

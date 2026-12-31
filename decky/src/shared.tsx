@@ -1,5 +1,7 @@
 import { Focusable } from "@decky/ui";
-import { callable, toaster } from "@decky/api";
+import { callable } from "@decky/api";
+
+import { toast } from "./popup";
 import { useState } from "react";
 import { FaCloudDownloadAlt, FaCloudUploadAlt, FaGamepad, FaGoogleDrive, FaSearch } from "react-icons/fa";
 import type { CSSProperties, ReactNode } from "react";
@@ -526,4 +528,4 @@ export function GameRow({ game, moving, open }: { game: Game; moving: boolean; o
   );
 }
 
-export const say = (title: string, body: string) => toaster.toast({ title, body });
+export const say = (title: string, body: string) => toast({ kind: "done", title, text: body });

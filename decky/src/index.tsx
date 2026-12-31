@@ -3,7 +3,7 @@ import { addEventListener, definePlugin, removeEventListener } from "@decky/api"
 import { useEffect, useRef, useState } from "react";
 import { FaArrowLeft, FaCloudUploadAlt } from "react-icons/fa";
 
-import { notify, setNotices, startData, state, useData, useWatch } from "./data";
+import { games, notify, setNotices, setPopup, startData, state, useData, useWatch } from "./data";
 import { Press, Text, grow, line, onPad, pad } from "./kit";
 import { Clean } from "./clean";
 import {
@@ -21,10 +21,15 @@ import {
   find,
 } from "./pages";
 import type { Page } from "./pages";
+import { cupOf } from "./milestones";
 import { patchGamePage } from "./play";
+import { startScans } from "./scan";
+import { toast } from "./popup";
 import { describePlaying, describeTrace } from "./shared";
+import { supportOf, supportWords } from "./support";
 import type { Finding, Playing, Synced, Trace } from "./shared";
 import { startSteamTime } from "./steamtime";
+import { startSteamTrophies } from "./steamtrophies";
 import { startInstalls } from "./install";
 import { Folders } from "./folders";
 import { Store } from "./store";
@@ -133,45 +138,127 @@ export default definePlugin(() => {
   let told = "";
   const foundTold = new Set<string>();
   const only = (titles: string[]) => (titles.length === 1 ? titles[0] : undefined);
-  const synced = addEventListener<[Synced]>(
-    "synced",
-    ({ uploaded = [], restored = [], conflicts = [], found = [] }) => {
-      if (restored.length) notify("save", "Đã lấy save mới", restored.join(", "), only(restored));
-      if (uploaded.length) notify("save", "Đã tải save lên Drive", uploaded.join(", "), only(uploaded));
-      const now = conflicts.join(", ");
-      if (now && now !== told) notify("warn", "Save xung đột, cần bạn chọn", now);
-      told = now;
-      const fresh = found.filter((title) => !foundTold.has(title));
-      if (fresh.length) {
-        notify("warn", "Thấy chỗ có vẻ là save", `${fresh.join(", ")}. Mở Game Hub, mục Save game, để xác nhận.`);
-      }
-      fresh.forEach((title) => foundTold.add(title));
-    },
-  );
+  const steamOf = (title?: string) => (title ? games().find((game) => game.title === title)?.steam : undefined);
+  const said = (title: string, steam: number) => {
+    const game = games().find((one) => one.title === title);
+    return (game ? supportOf(game, state.support) : supportWords(state.support[steam]))?.short;
+  };
+  setPopup((popup) => toast({ ...popup, steam: popup.steam ?? steamOf(popup.game) }));
+  /** A sync's news: one game by its name and cover, several by their number. */
+  const moved = (titles: string[], long: string, short: string) => {
+    const game = only(titles);
+    notify("save", long, titles.join(", "), game, {
+      title: game ?? `${titles.length} game`,
+      text: short,
+      more: game ? undefined : titles.join(", "),
+    });
+  };
+  const synced = addEventListener<[Synced]>("synced", ({ uploaded = [], restored = [], conflicts = [], found = [] }) => {
+    // nothing to do about it: the list of messages has it
+    if (restored.length) notify("save", "Đã lấy save mới", restored.join(", "), only(restored), false);
+    if (uploaded.length) moved(uploaded, "Đã tải save lên Drive", "Save đã lên Drive");
+    const now = conflicts.join(", ");
+    if (now && now !== told) {
+      notify("warn", "Save xung đột, cần bạn chọn", now, only(conflicts), {
+        title: only(conflicts) ?? `${conflicts.length} game`,
+        text: "Hai máy có save khác nhau",
+        more: "Mở Game Hub để chọn",
+      });
+    }
+    told = now;
+    const fresh = found.filter((title) => !foundTold.has(title));
+    if (fresh.length) {
+      notify(
+        "warn",
+        "Thấy chỗ có vẻ là save",
+        `${fresh.join(", ")}. Mở Game Hub, mục Save game, để xác nhận.`,
+        only(fresh),
+        false,
+      );
+    }
+    fresh.forEach((title) => foundTold.add(title));
+  });
   const finding = addEventListener<[Finding]>("finding", ({ step, title }) => {
-    if (step === "waiting") notify("done", title, "Sẵn sàng. Mở game và lưu một lần.");
-    if (step === "found") notify("done", title, "Đã tìm thấy save. Bạn có thể đóng game.");
-    if (step === "nothing") notify("warn", title, "Chưa thấy save. Mở Game Hub để tự chọn.");
+    const text = {
+      waiting: "Mở game và lưu một lần",
+      found: "Đã thấy save, đóng game được rồi",
+      nothing: "Chưa thấy save, mở Game Hub để chọn",
+    }[step as "waiting" | "found" | "nothing"];
+    if (text) notify(step === "nothing" ? "warn" : "done", title, text, title);
   });
   const playing = addEventListener<[Playing]>("game", (game) => {
     const text = describePlaying(game);
+    if (!text) return;
     const kind = game.step === "needs-you" || game.step === "missing" ? "warn" : "save";
-    if (text) notify(kind, game.title, text, game.title);
+    const words: Partial<Record<Playing["step"], string>> = {
+      ready: game.synced ? "Save an toàn trên Drive" : "Đã có save trên máy",
+      fresh: "Đóng game rồi mở lại để lấy save cũ",
+      "needs-you": "Save cần bạn chọn trong Game Hub",
+      missing: "Chưa thấy save, mở Game Hub để chọn",
+    };
+    const short = words[game.step];
+    const steam = game.steam ?? steamOf(game.title);
+    notify(
+      kind,
+      game.title,
+      text,
+      game.title,
+      // the rest is nothing to know while playing
+      short !== undefined && (kind === "warn" || state.settings.tellOpen !== false) && {
+        text: short,
+        steam,
+        more: game.step === "ready" && steam ? said(game.title, steam) : undefined,
+      },
+    );
   });
   const traced = addEventListener<[Trace]>("trace", (one) => {
-    notify(one.what === "unsure" ? "warn" : "save", one.title, describeTrace(one), one.title);
+    notify(
+      one.what === "unsure" ? "warn" : "save",
+      one.title,
+      describeTrace(one),
+      one.title,
+      one.what === "unsure" && { text: "Thấy file giống save, cần bạn xem" },
+    );
   });
-  const reached = addEventListener<[{ game: string; earlier: boolean; trophies: { title: string }[] }]>(
-    "reached",
-    ({ game, earlier, trophies }) => {
-      if (earlier) notify("trophy", game, `Tìm thấy ${trophies.length} thành tựu bạn đã đạt từ trước.`, game);
-      else trophies.slice(0, 3).forEach((one) => notify("trophy", `Mở khóa: ${one.title}`, game, game));
-    },
-  );
+  type Reached = {
+    game: string;
+    steam: number;
+    earlier: boolean;
+    trophies: { name: string; title: string; icon: string; percent?: number; rarity?: string }[];
+  };
+  const reached = addEventListener<[Reached]>("reached", ({ game, steam, earlier, trophies }) => {
+    if (earlier) {
+      notify("trophy", game, `Tìm thấy ${trophies.length} thành tựu bạn đã đạt từ trước.`, game, false);
+    } else if (trophies.length > 2) {
+      const names = trophies.map((one) => one.title).join(", ");
+      notify("trophy", `Mở khóa ${trophies.length} thành tựu`, names, game, { text: game, more: names, steam });
+    } else {
+      for (const one of trophies) {
+        const cup = cupOf(one as any);
+        const rare = cup === "gold" || cup === "platinum";
+        notify("trophy", `Mở khóa: ${one.title}`, game, game, {
+          rare,
+          title: one.title,
+          text: one.name.startsWith("hub-")
+            ? "Cột mốc Game Hub"
+            : one.percent === undefined
+              ? one.name.startsWith("gh-")
+                ? "Thành tựu Game Hub"
+                : "Mở khóa thành tựu"
+              : `Mở khóa, ${one.percent.toFixed(1)}% người chơi có`,
+          more: game,
+          icon: one.icon,
+          steam,
+        });
+      }
+    }
+  });
   const stopData = startData();
   const stopViet = startViet();
   const stopInstalls = startInstalls();
   const stopSteamTime = startSteamTime();
+  const stopSteamTrophies = startSteamTrophies();
+  const stopScans = startScans();
   const unpatch = patchGamePage();
   return {
     name: "Game Hub",
@@ -189,6 +276,8 @@ export default definePlugin(() => {
       stopViet();
       stopInstalls();
       stopSteamTime();
+      stopSteamTrophies();
+      stopScans();
       unpatch();
     },
   };

@@ -495,6 +495,8 @@ pub fn notice(
     title: String,
     text: String,
     warn: bool,
+    // a game's picture, or nothing
+    picture: String,
     fallback: impl FnOnce() + 'static,
     cx: &mut App,
 ) {
@@ -521,7 +523,7 @@ pub fn notice(
         .to_string();
     push_batch(
         &place,
-        vec![(card, String::new())],
+        vec![(card, picture)],
         Box::new(move |_, _, _| fallback()),
         Delivery::WindowOrGame,
         cx,
@@ -753,7 +755,7 @@ fn load_icon(
             crate::images::rasterize_svg(&bytes, size)
         } else {
             media::open_bytes(&bytes).map(|img| {
-                img.resize_exact(size, size, image::imageops::FilterType::CatmullRom)
+                img.resize_to_fill(size, size, image::imageops::FilterType::CatmullRom)
                     .to_rgba8()
             })
         };

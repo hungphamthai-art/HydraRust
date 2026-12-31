@@ -1,4 +1,4 @@
-import { addEventListener, callable, removeEventListener, toaster } from "@decky/api";
+import { addEventListener, callable, removeEventListener } from "@decky/api";
 import { useEffect, useReducer } from "react";
 
 import { getSettings, saveSettings, watchers } from "./play";
@@ -30,6 +30,10 @@ interface State {
   live?: Live;
   timeline: Timeline;
   trophies: GameTrophies[];
+  /** Whether a game's achievements are read, by Steam's number. */
+  support: Record<number, Support>;
+  /** Game Hub's own marks, by game. */
+  milestones: Record<string, Milestone[]>;
   playing: Playing | null;
   settings: Settings;
   notices: Notice[];
@@ -47,7 +51,33 @@ export const RUNNER_NAME = "Game Hub: chạy file";
 export const NOT_GAMES = ["Game Hub", RUNNER_NAME];
 
 const getTimeline = callable<[], Timeline>("timeline");
-const getTrophies = callable<[], { games?: GameTrophies[] }>("trophies");
+export interface Milestone {
+  name: string;
+  title: string;
+  description: string;
+  have: number;
+  need: number;
+  /** `null`: not yet; 0: before Game Hub counted. */
+  atMs: number | null;
+}
+export type Step = "works" | "ready" | "live" | "on-windows" | "off" | "none" | "without";
+export interface Support {
+  title: string;
+  steam: number;
+  step: Step;
+}
+const getSupport = callable<[], { games?: Support[] }>("achievement_support");
+/** Reads files of every game: when a page needs it, not each time. */
+export async function loadSupport(): Promise<void> {
+  const answer = await getSupport().catch(() => undefined);
+  for (const one of answer?.games ?? []) state.support[one.steam] = one;
+  changed();
+}
+
+const getTrophies = callable<
+  [],
+  { games?: GameTrophies[]; milestones?: Record<string, Milestone[]> }
+>("trophies");
 const getNumbers = callable<[titles: string[]], Record<string, number>>("steam_numbers");
 const getNotices = callable<[], Notice[]>("notices");
 const refreshHours = callable<[], void>("refresh_hours");
@@ -58,6 +88,8 @@ export const state: State = {
   outcome: {},
   timeline: {},
   trophies: [],
+  support: {},
+  milestones: {},
   playing: null,
   settings: { play: true, saves: true },
   notices: [],
@@ -96,7 +128,9 @@ export async function loadPlay(): Promise<void> {
 }
 
 export async function loadTrophies(): Promise<void> {
-  state.trophies = (await getTrophies().catch(() => undefined))?.games ?? state.trophies;
+  const answer = await getTrophies().catch(() => undefined);
+  state.trophies = answer?.games ?? state.trophies;
+  for (const [title, list] of Object.entries(answer?.milestones ?? {})) state.milestones[plain(title)] = list;
   changed();
 }
 
@@ -192,18 +226,43 @@ export function setNotices(notices: Notice[]): void {
   saveNotices(state.notices).catch(() => undefined);
 }
 
+/** Over whatever is on the screen: few words, and the game's picture. */
+export interface Popup {
+  kind: Notice["kind"];
+  title: string;
+  text: string;
+  more?: string;
+  game?: string;
+  steam?: number | null;
+  icon?: string;
+  /** Few players have it. */
+  rare?: boolean;
+}
+let show: (popup: Popup) => void = () => undefined;
+/** The popups are drawn in popup.tsx. */
+export function setPopup(own: typeof show): void {
+  show = own;
+}
+
 /** Kept in the list of messages, and shown over whatever is on the screen
- * unless the user wants it quiet. */
-export function notify(kind: Notice["kind"], title: string, text: string, game?: string): void {
+ * unless the user wants it quiet. `popup`: other words there, or `false`: only
+ * the list has it. */
+export function notify(
+  kind: Notice["kind"],
+  title: string,
+  text: string,
+  game?: string,
+  popup: Partial<Popup> | false = {},
+): void {
   const last = state.notices[0];
   if (last && last.title === title && last.text === text && Date.now() - last.at < 60000) return;
   setNotices([{ id: Date.now() + Math.random(), at: Date.now(), kind, title, text, read: false, game }, ...state.notices]);
-  const { quiet, tellSave, tellTrophy, muted } = state.settings;
+  const { quiet, tellSave, tellTrophy, onlyRare, muted } = state.settings;
   const off =
     (kind === "save" && tellSave === false) ||
-    (kind === "trophy" && tellTrophy === false) ||
+    (kind === "trophy" && (tellTrophy === false || (!!onlyRare && popup !== false && popup.rare === false))) ||
     (kind !== "warn" && ((quiet && !!state.playing) || (!!game && muted?.includes(plain(game)))));
-  if (!off) toaster.toast({ title, body: text });
+  if (!off && popup !== false) show({ kind, title, text, game, ...popup });
 }
 
 /** Everything known of one game, from every source, under one name. */
@@ -218,7 +277,7 @@ export interface Whole {
   play?: GamePlay;
   trophies?: GameTrophies;
   /** One of Steam's own: Steam counts its hours, on every device. */
-  steams?: { minutes: number; lastMs: number };
+  steams?: { appid: number; minutes: number; lastMs: number };
 }
 
 /** In milliseconds, whoever counted. */
@@ -314,6 +373,13 @@ export function startData(): () => void {
     ["played", addEventListener("played", loadPlay)],
     ["reached", addEventListener("reached", loadTrophies)],
     [
+      "support",
+      addEventListener<[Support]>("support", (one) => {
+        state.support[one.steam] = one;
+        changed();
+      }),
+    ],
+    [
       "game",
       addEventListener<[Playing]>("game", (game) => {
         state.playing = game.step === "closed" ? null : game;
@@ -324,6 +390,7 @@ export function startData(): () => void {
     ],
   ] as const;
   loadAll();
+  setTimeout(loadSupport, 6000);
   return () => listeners.forEach(([name, listener]) => removeEventListener(name, listener as any));
 }
 

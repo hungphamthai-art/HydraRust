@@ -3,6 +3,8 @@ import { callable } from "@decky/api";
 import { useState } from "react";
 import { FaCheck, FaLock } from "react-icons/fa";
 
+import { Meter } from "./kit";
+import { cupOf } from "./milestones";
 import { AMBER, GREEN, GREY, minor, oneLine, row } from "./shared";
 
 export interface Trophy {
@@ -16,15 +18,30 @@ export interface Trophy {
   unlock: { atMs: number; how: "detected" | "manual"; proof?: string } | null;
   device: string;
   own: boolean;
+  /** Game Hub's own, not of the game's list. */
+  hub?: boolean;
+  /** `platinum`, `gold`, `silver`, `bronze`: as its maker said. */
+  rarity?: string;
+  have?: number;
+  need?: number;
+  /** Who unlocks it: the list's keeper, a save, the hours, or the user. */
+  /** How sure it is, once it is unlocked. */
+  trust?: "verified" | "detected" | "reconstructed" | "manual";
+  way?: "keeper" | "save" | "hours" | "hand";
 }
 export interface GameTrophies {
   key: string;
   title: string;
   steam: number | null;
+  /** Of the game's own list, or of Game Hub's where it has none. */
   unlocked: number;
+  total: number;
   points: number;
   /** The whole list is known, not only what was reached. */
   complete: boolean;
+  /** `Steam`, `RPCS3`, …; empty: files of the game. */
+  source?: string;
+  ways?: { title: string; text: string; url?: string }[];
   trophies: Trophy[];
 }
 
@@ -37,10 +54,17 @@ export const markTrophy = callable<
   { error?: string }
 >("mark_trophy");
 
+const short = (n: number) => (Math.floor(n * 10) / 10).toLocaleString("vi-VN");
 const when = (trophy: Trophy) => {
   if (!trophy.unlock) return "";
   const date = trophy.unlock.atMs ? new Date(trophy.unlock.atMs).toLocaleDateString("vi-VN") : "không rõ ngày";
-  const how = trophy.unlock.how === "manual" ? "bạn tự đánh dấu" : `đọc từ ${trophy.unlock.proof || "file của game"}`;
+  const from = trophy.unlock.proof || "file của game";
+  const how =
+    trophy.unlock.how === "manual"
+      ? "bạn tự đánh dấu"
+      : trophy.trust === "reconstructed"
+        ? `khôi phục từ ${from}`
+        : `đọc từ ${from}`;
   return `${date}, ${how}, ${trophy.device}`;
 };
 
@@ -56,7 +80,7 @@ export function TrophyLine({
 }) {
   const [focused, setFocused] = useState(false);
   const secret = trophy.hidden && !trophy.unlock;
-  const color = trophy.unlock ? ((trophy.percent ?? 100) < 10 ? AMBER : GREEN) : GREY;
+  const color = trophy.unlock ? (cupOf(trophy) === "gold" || cupOf(trophy) === "platinum" ? AMBER : GREEN) : GREY;
   return (
     <Focusable
       onActivate={press ?? (() => undefined)}
@@ -94,11 +118,24 @@ export function TrophyLine({
         </div>
         <div style={{ ...minor, ...oneLine }}>{secret ? "Đạt được mới biết" : trophy.description}</div>
         {trophy.unlock && <div style={{ ...minor, ...oneLine, fontSize: "10px", color }}>{when(trophy)}</div>}
+        {!trophy.unlock && !secret && (trophy.need ?? 0) > 1 && (
+          <div style={{ ...row, gap: "7px", marginTop: "4px" }}>
+            <div style={{ flex: 1 }}>
+              <Meter part={(trophy.have ?? 0) / (trophy.need ?? 1)} />
+            </div>
+            <span style={{ fontSize: "10px", color: GREY, flex: "none" }}>
+              {short(trophy.have ?? 0)}/{short(trophy.need ?? 1)}
+            </span>
+          </div>
+        )}
+        {!trophy.unlock && trophy.way === "hand" && (
+          <div style={{ ...minor, fontSize: "10px" }}>Chưa đọc được từ game, bạn tự đánh dấu</div>
+        )}
       </div>
       {tag && (
         <div style={{ flex: "none", textAlign: "right", fontSize: "10px", lineHeight: "14px", color: tag.color }}>
           <div style={{ fontWeight: 700 }}>{tag.name}</div>
-          {trophy.percent?.toFixed(1)}%
+          {typeof trophy.percent === "number" ? `${trophy.percent.toFixed(1)}%` : null}
         </div>
       )}
     </Focusable>

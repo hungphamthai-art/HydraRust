@@ -246,6 +246,7 @@ fn title(id: &str, folder: &Path, used: &Used, machine: &Machine, manifest: &Man
     let root = windows_root(folder);
     // the game whose save is in it
     let only = Machine {
+        home: None,
         steam_roots: Vec::new(),
         installs: Vec::new(),
         shortcuts: Vec::new(),

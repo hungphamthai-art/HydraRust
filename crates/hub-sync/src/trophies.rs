@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use hub_discovery::machine::{LibraryGame, Machine};
+use hub_discovery::machine::{LibraryGame, Machine, Store};
 use hub_discovery::manifest::normalize;
 use hub_discovery::shortcuts;
 use hydra_achievement_files::achievement_files::{self, AchievementFile, Folders};
@@ -28,6 +28,8 @@ use serde_json::Value;
 
 use crate::engine::now_ms;
 use crate::model::{Result, read_json, write_json};
+use crate::outside::Outside;
+use crate::packs::{self, Pack};
 use crate::play::{self, Event, Kind};
 
 const FILE: &str = "trophies.json";
@@ -40,6 +42,7 @@ const OWN_NUMBERS: &str = "own-numbers.json";
 const PLACES_AGE: Duration = Duration::from_secs(60);
 /// As long as there is none: the first achievement makes the file.
 const NO_PLACES_AGE: Duration = Duration::from_secs(10);
+const EVERYWHERE_AGE: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -79,6 +82,13 @@ pub struct Definition {
     /// Of all players, how many have it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub percent: Option<f64>,
+    /// `platinum`, `gold`, `silver`, `bronze`: as its maker said, where
+    /// nobody counts players.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub rarity: String,
+    /// `story`, `combat`, `explore`, `collect`, `challenge`, `time`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub category: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -91,6 +101,15 @@ struct GameFile {
     unlocked: BTreeMap<String, Unlock>,
     /// The user's own achievements.
     own: Vec<Definition>,
+    /// The whole list, of a game that isn't Steam's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    list: Vec<Definition>,
+    /// Who keeps them: `Steam`, `RPCS3`, …
+    #[serde(skip_serializing_if = "String::is_empty")]
+    source: String,
+    /// How far those with a rule are: have, need.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    far: BTreeMap<String, (f64, f64)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -113,7 +132,7 @@ pub struct Place {
 }
 
 /// Steam's numbers by title.
-fn numbers(folder: &Path) -> BTreeMap<String, u64> {
+pub(crate) fn numbers(folder: &Path) -> BTreeMap<String, u64> {
     let read = |name: &str| -> BTreeMap<String, u64> {
         read_json(&folder.join(name))
             .ok()
@@ -176,7 +195,7 @@ fn number_beside(executable: &Path) -> Option<u64> {
 
 /// Files that say what was reached, wherever a game's stand-in for Steam puts
 /// them. Only one whose every name is on the game's own list counts.
-fn guess_files(place: &Place, list: &[Definition]) -> Vec<AchievementFile> {
+fn guess_files(place: &Place, list: &[Definition], whole: bool) -> Vec<AchievementFile> {
     use hydra_achievement_files::achievement_files::AchievementSource as Source;
     const INI: &[Source] = &[
         Source::IniSections,
@@ -193,22 +212,29 @@ fn guess_files(place: &Place, list: &[Definition]) -> Vec<AchievementFile> {
     if list.is_empty() {
         return Vec::new();
     }
-    let mut roots: Vec<PathBuf> = place
-        .prefix
-        .iter()
-        .flat_map(|p| ["drive_c/users", "drive_c/ProgramData"].map(|below| p.join(below)))
-        .collect();
+    let mut roots: Vec<PathBuf> = crate::elsewhere::folders(
+        place.steam,
+        place.executable.as_deref(),
+        &place.folders,
+        place.prefix.as_deref(),
+    );
+    let sure = roots.len();
+    let prefix = place.prefix.iter().filter(|_| whole);
+    roots.extend(
+        prefix.flat_map(|p| ["drive_c/users", "drive_c/ProgramData"].map(|below| p.join(below))),
+    );
     roots.extend(
         place
             .executable
             .as_deref()
+            .filter(|_| whole)
             .and_then(|e| hub_discovery::machine::install_root(e, &[]))
             .filter(|d| !hub_discovery::machine::is_shared(d)),
     );
     let number = place.steam.to_string();
     let mut out = Vec::new();
     let mut tried = 0;
-    for root in roots {
+    for (at, root) in roots.into_iter().enumerate() {
         let walk = walkdir::WalkDir::new(&root)
             .max_depth(10)
             .into_iter()
@@ -221,9 +247,10 @@ fn guess_files(place: &Place, list: &[Definition]) -> Vec<AchievementFile> {
                 .unwrap_or(path)
                 .to_string_lossy()
                 .to_lowercase();
-            let named = ["achiev", "trophy", "stats"]
-                .iter()
-                .any(|w| below.contains(w))
+            let named = at < sure
+                || ["achiev", "trophy", "stats"]
+                    .iter()
+                    .any(|w| below.contains(w))
                 || below.split(['/', '\\']).any(|part| part == number);
             let kinds = match path.extension().and_then(|e| e.to_str()) {
                 Some(e) if e.eq_ignore_ascii_case("json") => JSON,
@@ -266,7 +293,7 @@ fn key(title: &str, steam: Option<u64>) -> String {
 }
 
 /// The first quoted or plain word of a shortcut's command.
-fn program(command: &str) -> Option<PathBuf> {
+pub(crate) fn program(command: &str) -> Option<PathBuf> {
     let text = command.trim_start();
     let word = match text.strip_prefix('"') {
         Some(rest) => rest.split('"').next()?,
@@ -366,18 +393,47 @@ pub fn places(folder: &Path, machine: Option<&Machine>) -> Vec<Place> {
     out
 }
 
+/// Goldberg's file also says how far the ones with several steps are.
+fn steps_in(file: &Path) -> BTreeMap<String, (f64, f64)> {
+    if file.extension().is_none_or(|e| e != "json") {
+        return BTreeMap::new();
+    }
+    let all: BTreeMap<String, Value> = read_json(file).ok().flatten().unwrap_or_default();
+    all.into_iter()
+        .filter_map(|(name, one)| {
+            let need = one.get("max_progress")?.as_f64().filter(|n| *n > 1.)?;
+            Some((name, (one.get("progress")?.as_f64()?.min(need), need)))
+        })
+        .collect()
+}
+
 /// A game's files, remembered between looks.
 #[derive(Default)]
 pub struct Watched {
     files: Vec<AchievementFile>,
     looked: Option<Instant>,
     seen: HashMap<PathBuf, i64>,
-    guessed: bool,
+    /// When it was looked for everywhere, and in the likely folders.
+    guessed: Option<Instant>,
+    guessed_near: Option<Instant>,
     cache: LocationsCache,
     /// The game's own saves, which may say it too, and the names to look for.
     saves: Option<(Vec<PathBuf>, Vec<String>)>,
     /// It was written down that this game was looked at.
     scanned: bool,
+    /// How far the ones with several steps are, when that was just read.
+    steps: Option<BTreeMap<String, (f64, f64)>>,
+    pack: Option<PackLook>,
+}
+
+/// A game's pack while it is looked at.
+struct PackLook {
+    pack: Option<Pack>,
+    since: Instant,
+    places: Vec<PathBuf>,
+    saves: packs::Saves,
+    before: Vec<Event>,
+    counted: Option<Instant>,
 }
 
 impl Watched {
@@ -391,7 +447,7 @@ impl Watched {
             return;
         }
         let nested = find_nested(&place.folders);
-        self.files = collect_game_files(
+        let found = collect_game_files(
             &GameFilesQuery {
                 shop: "steam",
                 object_id: &place.steam.to_string(),
@@ -405,6 +461,10 @@ impl Watched {
             },
             &mut self.cache,
         );
+        // one found by its content stays
+        if !found.is_empty() || !self.files.iter().all(|f| f.path.is_file()) {
+            self.files = found;
+        }
         self.looked = Some(Instant::now());
     }
 
@@ -472,6 +532,10 @@ impl Watched {
                 continue;
             };
             self.seen.insert(file.path.clone(), modified);
+            let steps = steps_in(&file.path);
+            if !steps.is_empty() {
+                self.steps.get_or_insert_default().extend(steps);
+            }
             for unlock in list {
                 let at = u64::try_from(unlock.unlock_time).unwrap_or(0);
                 out.entry(unlock.name).or_insert(Unlock {
@@ -497,12 +561,53 @@ fn own_path(folder: &Path) -> Result<(play::Device, PathBuf)> {
     Ok((device, path))
 }
 
+const BACKUPS: &str = "trophy-backups";
+const BACKUPS_KEPT: usize = 7;
+
+/// This device's part, after a copy of it was put away once a day. One that
+/// a full disk or a crash broke comes back from the last copy.
+fn open_cabinet(folder: &Path, path: &Path) -> Result<Cabinet> {
+    let store = folder.join(BACKUPS);
+    let mut copies: Vec<PathBuf> = std::fs::read_dir(&store)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    copies.sort();
+    let broken = match read_json::<Cabinet>(path) {
+        Ok(None) => return Ok(Cabinet::default()),
+        Ok(Some(cabinet)) => {
+            let day = chrono::Local::now().format("%Y-%m-%d");
+            let copy = store.join(format!("{day}.json"));
+            if !copy.is_file() && !cabinet.games.is_empty() {
+                std::fs::create_dir_all(&store)
+                    .and_then(|()| std::fs::copy(path, &copy))
+                    .map_err(|e| e.to_string())?;
+                copies.push(copy);
+                let old = copies.len().saturating_sub(BACKUPS_KEPT);
+                for one in &copies[..old] {
+                    let _ = std::fs::remove_file(one);
+                }
+            }
+            return Ok(cabinet);
+        }
+        Err(error) => error,
+    };
+    copies
+        .iter()
+        .rev()
+        .find_map(|c| read_json(c).ok().flatten())
+        .ok_or(broken)
+}
+
 /// Changes this device's part.
 fn change<T>(folder: &Path, work: impl FnOnce(&mut Cabinet) -> T) -> Result<T> {
     let (device, base) = own_path(folder)?;
     play::writing(folder, |_| {
         let path = base.join(FILE);
-        let mut cabinet: Cabinet = read_json(&path)?.unwrap_or_default();
+        let mut cabinet = open_cabinet(folder, &path)?;
         cabinet.format = 1;
         cabinet.device = device;
         let done = work(&mut cabinet);
@@ -519,6 +624,8 @@ pub struct News {
     pub steam: u64,
     /// Reached before Game Hub looked for the first time.
     pub earlier: bool,
+    /// Only the game's save says it: nothing else will have told the user.
+    pub from_save: bool,
     pub trophies: Vec<Definition>,
 }
 
@@ -526,21 +633,31 @@ pub struct News {
 /// returned.
 pub fn check(folder: &Path, place: &Place, watched: &mut Watched) -> Result<Option<News>> {
     watched.find(place);
-    if watched.files.is_empty() && !watched.guessed {
+    // the first achievement makes the file: it may come while playing
+    let due = |at: Option<Instant>, age| at.is_none_or(|t| t.elapsed() > age);
+    if watched.files.is_empty() && due(watched.guessed_near, NO_PLACES_AGE) {
         let list = definitions(folder, place.steam);
-        watched.guessed = !list.is_empty();
-        watched.files = guess_files(place, &list);
+        let whole = due(watched.guessed, EVERYWHERE_AGE);
+        if !list.is_empty() {
+            watched.guessed_near = Some(Instant::now());
+            if whole {
+                watched.guessed = Some(Instant::now());
+            }
+        }
+        watched.files = guess_files(place, &list, whole);
     }
     let mut found = watched.read();
     // the first look into the saves tells of the past
     let past = watched.saves.is_none() && found.is_empty();
+    let from_save = found.is_empty();
     for (name, unlock) in watched.read_saves(folder, place) {
         found.entry(name).or_insert(unlock);
     }
     // looked at every second while the game runs: most times there is nothing
-    if found.is_empty() && watched.scanned {
+    if found.is_empty() && watched.scanned && watched.steps.is_none() {
         return Ok(None);
     }
+    let steps = watched.steps.take().unwrap_or_default();
     watched.scanned = true;
     let (_, base) = own_path(folder)?;
     let known: Cabinet = read_json(&base.join(FILE))?.unwrap_or_default();
@@ -553,7 +670,10 @@ pub fn check(folder: &Path, place: &Place, watched: &mut Watched) -> Result<Opti
             before.is_none_or(|g| g.unlocked.get(name).is_none_or(|u| u.how == How::Manual))
         })
         .collect();
-    if new.is_empty() && !first {
+    let further = steps
+        .iter()
+        .any(|(n, f)| before.is_none_or(|g| g.far.get(n) != Some(f)));
+    if new.is_empty() && !first && !further {
         return Ok(None);
     }
     keep_local_definitions(folder, place)?;
@@ -579,6 +699,7 @@ pub fn check(folder: &Path, place: &Place, watched: &mut Watched) -> Result<Opti
         game.title.clone_from(&place.title);
         game.steam = Some(place.steam);
         game.scanned = true;
+        game.far.extend(steps);
         game.unlocked.extend(new);
     })?;
     let definitions = definitions(folder, place.steam);
@@ -600,8 +721,355 @@ pub fn check(folder: &Path, place: &Place, watched: &mut Watched) -> Result<Opti
         game: place.title.clone(),
         steam: place.steam,
         earlier,
+        from_save,
         trophies,
     }))
+}
+
+/// A pack may have come meanwhile, and a save place been found.
+const PACK_AGE: Duration = Duration::from_secs(60);
+const COUNT_EVERY: Duration = Duration::from_secs(30);
+
+fn save_places(folder: &Path, title: &str, steam: Option<u64>) -> Vec<PathBuf> {
+    crate::session::cached(folder)
+        .outcome
+        .games
+        .into_iter()
+        .filter(|g| {
+            steam.is_some() && g.steam_id == steam || normalize(&g.title) == normalize(title)
+        })
+        .flat_map(|g| g.places)
+        .collect()
+}
+
+/// Where a game is installed, and the user's folder it knows: the one in its
+/// prefix, or the real one.
+fn homes(
+    folder: &Path,
+    title: &str,
+    steam: Option<u64>,
+    saves: &[PathBuf],
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let library: Vec<LibraryGame> = read_json(&folder.join("library.json"))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let install = library
+        .iter()
+        .find(|g| {
+            steam.is_some() && play::steam_of(g) == steam || normalize(&g.title) == normalize(title)
+        })
+        .and_then(|g| hub_discovery::machine::install_root(g.executable.as_deref()?, &[]))
+        .filter(|d| !hub_discovery::machine::is_shared(d));
+    let user = saves
+        .iter()
+        .find_map(|save| {
+            save.ancestors()
+                .find(|a| {
+                    a.parent()
+                        .and_then(Path::file_name)
+                        .is_some_and(|n| n.eq_ignore_ascii_case("users"))
+                })
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| dirs::home_dir().filter(|_| cfg!(windows)));
+    (install, user)
+}
+
+/// The user's achievements of every game, for other programs or safekeeping.
+pub fn export(folder: &Path, to: &Path) -> Result<PathBuf> {
+    let day = chrono::Local::now().format("%Y-%m-%d");
+    let file = to.join(format!("gamehub-achievements-{day}.json"));
+    let whole = serde_json::json!({
+        "format": 1,
+        "atMs": now_ms(),
+        "games": all(folder),
+    });
+    write_json(&file, &whole)?;
+    Ok(file)
+}
+
+/// Looks whether a game's pack has something new. `now`: the session that
+/// runs, which the history doesn't have yet.
+pub fn check_pack(
+    folder: &Path,
+    title: &str,
+    steam: Option<u64>,
+    now: Option<&Event>,
+    watched: &mut Watched,
+) -> Result<Option<News>> {
+    if watched
+        .pack
+        .as_ref()
+        .is_none_or(|l| l.since.elapsed() > PACK_AGE)
+    {
+        let pack = packs::of(folder, title, steam);
+        let old = watched.pack.take();
+        let same = old.as_ref().is_some_and(|o| o.pack == pack);
+        let old = old.filter(|_| same);
+        let before = if pack.is_none() {
+            Vec::new()
+        } else {
+            play::history(folder)
+                .into_iter()
+                .map(|e| e.event)
+                .filter(|e| {
+                    now.is_none_or(|n| n.id != e.id)
+                        && (steam.is_some() && e.steam == steam
+                            || normalize(&e.title) == normalize(title))
+                })
+                .collect()
+        };
+        let (saves, counted) = old.map_or_else(Default::default, |o| (o.saves, o.counted));
+        watched.pack = Some(PackLook {
+            places: match &pack {
+                None => Vec::new(),
+                Some(pack) => {
+                    let mut all = save_places(folder, title, steam);
+                    if !pack.places.is_empty() {
+                        let (install, user) = homes(folder, title, steam, &all);
+                        packs::more_places(pack, install.as_deref(), user.as_deref(), &mut all);
+                    }
+                    all
+                }
+            },
+            pack,
+            since: Instant::now(),
+            saves,
+            before,
+            counted,
+        });
+    }
+    let Some(look) = watched.pack.as_mut() else {
+        return Ok(None);
+    };
+    let Some(pack) = &look.pack else {
+        return Ok(None);
+    };
+    let changed = look.saves.look(pack, &look.places);
+    if !changed && look.counted.is_some_and(|t| t.elapsed() < COUNT_EVERY) {
+        return Ok(None);
+    }
+    look.counted = Some(Instant::now());
+    let id = key(title, steam);
+    let (_, base) = own_path(folder)?;
+    let mut known: Cabinet = read_json(&base.join(FILE))?.unwrap_or_default();
+    let own = known.games.remove(&id).unwrap_or_default();
+    let reached = |name: &str| own.unlocked.get(name).is_some_and(|u| !u.undone);
+    let events: Vec<&Event> = look.before.iter().chain(now).collect();
+    let far = packs::far(pack, &look.saves, packs::Counted::of(&events), &reached);
+    // the first look tells of the past, also after new goals came
+    let seen = |name: &str| own.far.contains_key(name) || reached(name);
+    let found_ms = now_ms();
+    let mut new = BTreeMap::new();
+    let mut past = BTreeMap::new();
+    for (name, (one, at)) in &far {
+        let old = own.unlocked.get(name);
+        if !one.done || old.is_some_and(|u| u.how == How::Detected) {
+            continue;
+        }
+        let earlier = !seen(name);
+        let unlock = Unlock {
+            // an older save doesn't say when
+            at_ms: match (earlier, *at) {
+                (true, _) => 0,
+                (false, 0) => found_ms,
+                (false, at) => at,
+            },
+            found_ms,
+            how: How::Detected,
+            proof: if one.proof.is_empty() {
+                "giờ chơi".into()
+            } else {
+                one.proof.clone()
+            },
+            undone: false,
+        };
+        if earlier { &mut past } else { &mut new }.insert(name.clone(), unlock);
+    }
+    let ways: BTreeMap<String, (f64, f64)> = far
+        .iter()
+        .map(|(name, (one, _))| (name.clone(), (one.have.min(one.need), one.need)))
+        .collect();
+    if new.is_empty() && past.is_empty() && ways.iter().all(|(n, f)| own.far.get(n) == Some(f)) {
+        return Ok(None);
+    }
+    let earlier = new.is_empty();
+    let told: Vec<String> = if earlier { &past } else { &new }.keys().cloned().collect();
+    let elsewhere = reached_of(folder, &id);
+    change(folder, |cabinet| {
+        let game = cabinet.games.entry(id).or_default();
+        if game.title.is_empty() {
+            game.title = title.into();
+        }
+        game.steam = game.steam.or(steam);
+        game.unlocked.extend(new);
+        game.unlocked.extend(past);
+        game.far.extend(ways);
+    })?;
+    let mut list: Vec<Definition> = pack.goals.iter().map(|g| g.definition.clone()).collect();
+    if let Some(steam) = steam {
+        // one of the game's own list has its picture there
+        let official = definitions(folder, steam);
+        for one in &mut list {
+            if let Some(own) = official.iter().find(|o| o.name == one.name) {
+                *one = own.clone();
+            }
+        }
+    }
+    let trophies: Vec<Definition> = told
+        .iter()
+        .filter(|name| !elsewhere.contains(&name.to_lowercase()))
+        .map(|name| describe(name, &list))
+        .collect();
+    if trophies.is_empty() {
+        return Ok(None);
+    }
+    if !earlier {
+        for trophy in &trophies {
+            note(folder, title, steam, trophy);
+        }
+    }
+    Ok(Some(News {
+        game: title.into(),
+        steam: steam.unwrap_or(0),
+        earlier,
+        from_save: true,
+        trophies,
+    }))
+}
+
+/// What any device has of a game, in small letters.
+fn reached_of(folder: &Path, id: &str) -> Vec<String> {
+    all(folder)
+        .into_iter()
+        .find(|g| g.key == id)
+        .map(|g| {
+            g.trophies
+                .into_iter()
+                .filter(|t| t.unlock.is_some())
+                .map(|t| t.definition.name.to_lowercase())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every game that has a pack, whether it runs or not.
+pub fn scan_packs(folder: &Path) -> Vec<News> {
+    let games: Vec<(String, Option<u64>)> = {
+        let numbers = numbers(folder);
+        let mut all: BTreeMap<String, (String, Option<u64>)> = BTreeMap::new();
+        let saves = crate::session::cached(folder).outcome;
+        let mut add = |title: &str, steam: Option<u64>| {
+            let name = normalize(title);
+            let steam = steam.or_else(|| numbers.get(&name).copied());
+            let one = all.entry(name).or_insert_with(|| (title.into(), steam));
+            one.1 = one.1.or(steam);
+        };
+        saves.games.iter().for_each(|g| add(&g.title, g.steam_id));
+        saves
+            .without_saves
+            .iter()
+            .for_each(|g| add(&g.title, g.steam_id));
+        for entry in play::history(folder) {
+            add(&entry.event.title, entry.event.steam);
+        }
+        all.into_values().collect()
+    };
+    let packs = packs::all(folder);
+    games
+        .iter()
+        .filter(|(title, steam)| packs.iter().any(|p| p.is_for(title, *steam)))
+        .filter_map(|(title, steam)| {
+            check_pack(folder, title, *steam, None, &mut Watched::default())
+                .ok()
+                .flatten()
+        })
+        .collect()
+}
+
+/// Keeps what others keep on this device (see [`crate::outside`]). News only
+/// of games that were here before, and not of Steam's: Steam tells itself.
+pub fn take_in(folder: &Path, list: &[Outside]) -> Result<Vec<News>> {
+    let (_, base) = own_path(folder)?;
+    let known: Cabinet = read_json(&base.join(FILE))?.unwrap_or_default();
+    let mut out = Vec::new();
+    for one in list {
+        let id = key(&one.title, one.steam);
+        let before = known.games.get(&id);
+        if one.steam.is_some() && one.reached.is_empty() && before.is_none() {
+            // Steam knows thousands that were never played
+            continue;
+        }
+        let new: Vec<_> = one
+            .reached
+            .iter()
+            .filter(|(name, _)| {
+                let old = before.and_then(|g| g.unlocked.get(name));
+                old.is_none_or(|u| u.how == How::Manual)
+            })
+            .collect();
+        if let Some(steam) = one.steam
+            && definitions(folder, steam).is_empty()
+        {
+            play::writing(folder, |_| {
+                let path = base.join(DEFINITIONS).join(format!("{steam}.json"));
+                write_json(&path, &one.list)
+            })?;
+        }
+        let keeps_list = one.steam.is_none();
+        let same = before.is_some_and(|b| {
+            b.source == one.source && (!keeps_list || b.list == one.list) && new.is_empty()
+        });
+        if same {
+            continue;
+        }
+        let elsewhere = reached_of(folder, &id);
+        let trophies: Vec<Definition> = new
+            .iter()
+            .filter(|(name, _)| !elsewhere.contains(&name.to_lowercase()))
+            .map(|(name, _)| describe(name, &one.list))
+            .collect();
+        change(folder, |cabinet| {
+            let game = cabinet.games.entry(id).or_default();
+            if game.title.is_empty() {
+                game.title.clone_from(&one.title);
+            }
+            game.steam = one.steam;
+            game.source = one.source.into();
+            if keeps_list {
+                game.list.clone_from(&one.list);
+            }
+            for (name, at) in new {
+                game.unlocked.insert(
+                    name.clone(),
+                    Unlock {
+                        at_ms: *at,
+                        found_ms: now_ms(),
+                        how: How::Detected,
+                        proof: one.source.into(),
+                        undone: false,
+                    },
+                );
+            }
+        })?;
+        if keeps_list && !trophies.is_empty() {
+            let earlier = before.is_none();
+            if !earlier {
+                for trophy in &trophies {
+                    note(folder, &one.title, None, trophy);
+                }
+            }
+            out.push(News {
+                game: one.title.clone(),
+                steam: 0,
+                earlier,
+                from_save: true,
+                trophies,
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn note(folder: &Path, title: &str, steam: Option<u64>, trophy: &Definition) {
@@ -623,6 +1091,15 @@ pub fn scan(folder: &Path, machine: Option<&Machine>) -> Result<Vec<News>> {
     for place in places(folder, machine) {
         out.extend(check(folder, &place, &mut Watched::default())?);
     }
+    if let Some(machine) = machine {
+        scan_steam(folder, machine)?;
+        let mut outside = crate::outside::all(&machine.steam_roots, machine.home.as_deref());
+        if let Some(home) = &machine.home {
+            outside.extend(crate::outside::playnite(home));
+        }
+        out.extend(take_in(folder, &outside)?);
+    }
+    out.extend(scan_packs(folder));
     Ok(out)
 }
 
@@ -679,6 +1156,141 @@ pub fn set_own(
     })
 }
 
+// ---- Steam's own games
+
+/// What Steam says of one of its own games.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FromSteam {
+    pub title: String,
+    pub steam: u64,
+    /// Names and when they were reached, in milliseconds.
+    pub reached: Vec<(String, u64)>,
+}
+
+/// Steam unlocks these itself and shows it; here they are only kept with the
+/// rest. How many weren't known.
+pub fn from_steam(folder: &Path, games: &[FromSteam]) -> Result<usize> {
+    let (_, base) = own_path(folder)?;
+    let known: Cabinet = read_json(&base.join(FILE))?.unwrap_or_default();
+    let mut count = 0;
+    for game in games.iter().filter(|g| g.steam > 0 && !g.title.is_empty()) {
+        let id = key(&game.title, Some(game.steam));
+        let before = known.games.get(&id);
+        let new: Vec<_> = game
+            .reached
+            .iter()
+            .filter(|(name, _)| {
+                let old = before.and_then(|g| g.unlocked.get(name));
+                !name.is_empty() && old.is_none_or(|u| u.how == How::Manual)
+            })
+            .collect();
+        if new.is_empty() && before.is_some() {
+            continue;
+        }
+        if definitions(folder, game.steam).is_empty() {
+            let _ = fetch_definitions(folder, game.steam);
+        }
+        // a game without achievements needs no page
+        if new.is_empty() && definitions(folder, game.steam).is_empty() {
+            continue;
+        }
+        count += new.len();
+        change(folder, |cabinet| {
+            let own = cabinet.games.entry(id.clone()).or_default();
+            own.title.clone_from(&game.title);
+            own.steam = Some(game.steam);
+            for (name, at) in new {
+                own.unlocked.insert(
+                    name.clone(),
+                    Unlock {
+                        at_ms: *at,
+                        found_ms: now_ms(),
+                        how: How::Detected,
+                        proof: "Steam".into(),
+                        undone: false,
+                    },
+                );
+            }
+        })?;
+    }
+    Ok(count)
+}
+
+/// The same from the files Steam keeps on this device: for the app on
+/// Windows, which can't ask Steam. They may lack some.
+pub fn scan_steam(folder: &Path, machine: &Machine) -> Result<usize> {
+    let mut games: BTreeMap<u64, FromSteam> = BTreeMap::new();
+    for root in &machine.steam_roots {
+        for user in std::fs::read_dir(root.join("userdata"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let cache = user.path().join("config/librarycache");
+            for file in std::fs::read_dir(cache).into_iter().flatten().flatten() {
+                let path = file.path();
+                let id = path.file_stem().and_then(|s| s.to_str());
+                let Some(steam) = id.and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let install = machine
+                    .installs
+                    .iter()
+                    .find(|i| i.store == Store::Steam && i.id == Some(steam.to_string()));
+                let Some(install) = install else { continue };
+                let source = achievement_files::AchievementSource::Steam;
+                let list = achievement_files::parse_checked(&path, source).unwrap_or_default();
+                let game = games.entry(steam).or_insert_with(|| FromSteam {
+                    title: install.title.clone(),
+                    steam,
+                    reached: Vec::new(),
+                });
+                game.reached.extend(
+                    list.into_iter()
+                        .map(|u| (u.name, u64::try_from(u.unlock_time).unwrap_or(0))),
+                );
+            }
+        }
+    }
+    games.retain(|_, g| !g.reached.is_empty());
+    from_steam(folder, &games.into_values().collect::<Vec<_>>())
+}
+
+/// Whether an achievement of the game was read on this device, or the file
+/// for them is there.
+pub(crate) fn was_read(folder: &Path, place: &Place) -> bool {
+    let id = key(&place.title, Some(place.steam));
+    let read = own_path(folder)
+        .and_then(|(_, base)| read_json::<Cabinet>(&base.join(FILE)))
+        .ok()
+        .flatten()
+        .and_then(|mut c| c.games.remove(&id))
+        .is_some_and(|g| g.unlocked.values().any(|u| u.how == How::Detected));
+    if read {
+        return true;
+    }
+    let mut watched = Watched::default();
+    watched.find(place);
+    // the list that comes with the game says nothing was reached
+    watched.files.iter().any(|f| {
+        f.path.is_file()
+            && !f
+                .path
+                .components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case("steam_settings"))
+    })
+}
+
+/// Steam was asked and has none for the game.
+pub(crate) fn has_none(folder: &Path, steam: u64) -> bool {
+    let none: BTreeMap<u64, u64> = read_json(&folder.join(NONE))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    none.contains_key(&steam) && definitions(folder, steam).is_empty()
+}
+
 // ---- what they are called
 
 fn definition(value: &Value) -> Option<Definition> {
@@ -717,6 +1329,7 @@ fn definition(value: &Value) -> Option<Definition> {
             .map(|p| p as i64),
         percent: value.get("globalUnlockPercentage").and_then(Value::as_f64),
         name,
+        ..Definition::default()
     })
 }
 
@@ -778,7 +1391,7 @@ fn keep_local_definitions(folder: &Path, place: &Place) -> Result<()> {
 }
 
 const STEAM_API: &str = "https://api.steampowered.com";
-const STEAM_PICTURES: &str =
+pub(crate) const STEAM_PICTURES: &str =
     "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps";
 const DEFINITIONS_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// A game without achievements is asked about again after this.
@@ -786,7 +1399,7 @@ const NONE_AGE_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 const NONE: &str = "no-achievements.json";
 
 /// A public page, through rclone: it is there on every device anyway.
-fn get(folder: &Path, address: &str) -> Result<Vec<u8>> {
+pub(crate) fn get(folder: &Path, address: &str) -> Result<Vec<u8>> {
     let to = folder.join(format!("page-{}.tmp", uuid::Uuid::new_v4().simple()));
     let mut command = std::process::Command::new(crate::store::rclone_program());
     crate::store::without_window(&mut command);
@@ -832,8 +1445,8 @@ fn from_player_service(text: &[u8], steam: u64) -> Vec<Definition> {
                     format!("{STEAM_PICTURES}/{steam}/{icon}")
                 },
                 hidden: one.get("hidden").and_then(Value::as_bool) == Some(true),
-                points: None,
                 percent: number(one.get("player_percent_unlocked")),
+                ..Definition::default()
             })
         })
         .collect()
@@ -914,8 +1527,8 @@ fn from_pages(page: &str, percentages: &[u8]) -> Vec<Definition> {
                 hidden: description.is_empty(),
                 description: description.clone(),
                 icon: icon.clone(),
-                points: None,
                 percent: Some(*share),
+                ..Definition::default()
             }
         })
         .collect()
@@ -1077,6 +1690,43 @@ pub struct Trophy {
     pub device: String,
     /// The user made it.
     pub own: bool,
+    /// Game Hub's own, not of the game's list.
+    pub hub: bool,
+    /// How far it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub have: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub need: Option<f64>,
+    pub way: Way,
+    /// How sure it is; nothing while it isn't unlocked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust: Option<Trust>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Trust {
+    /// Who keeps the game's list says so: Steam, its stand-in, a console.
+    Verified,
+    /// A rule of Game Hub saw it happen in the save or the hours.
+    Detected,
+    /// The save says so, from before it was watched: nobody knows when.
+    Reconstructed,
+    /// The user says so.
+    Manual,
+}
+
+/// How one is unlocked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Way {
+    /// Whoever keeps the list says it.
+    #[default]
+    Keeper,
+    Save,
+    Hours,
+    /// Nothing says it: the user can.
+    Hand,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1085,10 +1735,17 @@ pub struct GameTrophies {
     pub key: String,
     pub title: String,
     pub steam: Option<u64>,
+    /// Of the game's own list; of Game Hub's where it has none. The two are
+    /// never counted together.
     pub unlocked: usize,
+    pub total: usize,
     pub points: i64,
     /// The whole list is known, not only what was reached.
     pub complete: bool,
+    /// Who says so: `Steam`, `RPCS3`, …; empty: files of the game.
+    pub source: String,
+    /// What the user can do so that more is read.
+    pub ways: Vec<packs::Way>,
     pub trophies: Vec<Trophy>,
 }
 
@@ -1151,11 +1808,28 @@ pub fn all(folder: &Path) -> Vec<GameTrophies> {
         by: HashMap<String, String>,
     }
     let mut games: BTreeMap<String, Merged> = BTreeMap::new();
-    for path in play::device_folders(folder) {
-        let Ok(Some(cabinet)) = read_json::<Cabinet>(&path.join(FILE)) else {
-            continue;
-        };
+    let cabinets: Vec<Cabinet> = play::device_folders(folder)
+        .iter()
+        .filter_map(|path| read_json(&path.join(FILE)).ok().flatten())
+        .collect();
+    // one that a device knows by name only is the one with Steam's number
+    let mut known = numbers(folder);
+    for game in cabinets.iter().flat_map(|c| c.games.values()) {
+        if let Some(steam) = game.steam {
+            known.entry(normalize(&game.title)).or_insert(steam);
+        }
+    }
+    for cabinet in cabinets {
         for (id, file) in cabinet.games {
+            // a console's version of a game has a list of its own
+            let steam = file.steam.or_else(|| {
+                known
+                    .get(&normalize(&file.title))
+                    .copied()
+                    .filter(|_| file.list.is_empty())
+            });
+            let id = steam.map_or(id, |s| format!("s-{s}"));
+            let file = GameFile { steam, ..file };
             let merged = games.entry(id).or_insert_with(|| Merged {
                 file: GameFile {
                     title: file.title.clone(),
@@ -1180,6 +1854,18 @@ pub fn all(folder: &Path) -> Vec<GameTrophies> {
                     merged.file.unlocked.insert(name, unlock);
                 }
             }
+            if merged.file.source.is_empty() || !file.source.is_empty() {
+                merged.file.source = file.source;
+            }
+            if file.list.len() > merged.file.list.len() {
+                merged.file.list = file.list;
+            }
+            for (name, far) in file.far {
+                let old = merged.file.far.entry(name).or_insert(far);
+                if far.0 > old.0 {
+                    *old = far;
+                }
+            }
             for trophy in file.own {
                 if !merged.file.own.iter().any(|t| t.name == trophy.name) {
                     merged.file.own.push(trophy);
@@ -1187,39 +1873,84 @@ pub fn all(folder: &Path) -> Vec<GameTrophies> {
             }
         }
     }
+    let packs = packs::all(folder);
     let mut out: Vec<GameTrophies> = games
         .into_iter()
         .map(|(key, Merged { mut file, by })| {
             file.unlocked.retain(|_, u| !u.undone);
-            let list = file.steam.map_or_else(Vec::new, |s| definitions(folder, s));
+            let mut list = file.steam.map_or_else(Vec::new, |s| definitions(folder, s));
+            if list.is_empty() {
+                list = std::mem::take(&mut file.list);
+            }
             let complete = !list.is_empty();
+            let pack = packs.iter().find(|p| p.is_for(&file.title, file.steam));
+            let far = std::mem::take(&mut file.far);
             let mut trophies: Vec<Trophy> = Vec::new();
-            let take = |definition: Definition, own: bool, unlocked: &mut BTreeMap<_, _>| {
-                let name = unlocked
-                    .keys()
-                    .find(|k: &&String| k.eq_ignore_ascii_case(&definition.name))
-                    .cloned();
-                Trophy {
-                    device: name
-                        .as_ref()
-                        .and_then(|n| by.get(n).cloned())
-                        .unwrap_or_default(),
-                    unlock: name.and_then(|n| unlocked.remove(&n)),
-                    definition,
-                    own,
-                }
-            };
+            let take =
+                |definition: Definition, own: bool, unlocked: &mut BTreeMap<String, Unlock>| {
+                    let name = unlocked
+                        .keys()
+                        .find(|k: &&String| k.eq_ignore_ascii_case(&definition.name))
+                        .cloned();
+                    let goal = pack.and_then(|p| {
+                        p.goals
+                            .iter()
+                            .find(|g| g.definition.name == definition.name)
+                    });
+                    let rule = goal.and_then(|g| g.rule.as_ref());
+                    let far = far.get(&definition.name);
+                    let unlock = name.as_ref().and_then(|n| unlocked.remove(n));
+                    Trophy {
+                        trust: unlock.as_ref().map(|u| match (u.how, rule) {
+                            (How::Manual, _) => Trust::Manual,
+                            (_, Some(_)) if u.at_ms == 0 => Trust::Reconstructed,
+                            (_, Some(_)) => Trust::Detected,
+                            _ => Trust::Verified,
+                        }),
+                        hub: false,
+                        have: far.map(|f| f.0),
+                        need: far.map(|f| f.1),
+                        way: match (rule, goal) {
+                            (Some(rule), _) if rule.is_of_saves() => Way::Save,
+                            (Some(_), _) => Way::Hours,
+                            (None, Some(_)) => Way::Hand,
+                            _ => Way::Keeper,
+                        },
+                        device: name
+                            .as_ref()
+                            .and_then(|n| by.get(n).cloned())
+                            .unwrap_or_default(),
+                        unlock,
+                        definition,
+                        own,
+                    }
+                };
             for definition in list {
                 trophies.push(take(definition, false, &mut file.unlocked));
             }
             for definition in file.own {
                 trophies.push(take(definition, true, &mut file.unlocked));
             }
+            // Game Hub's own; one with the title of the game's is that one
+            for goal in pack.map(|p| p.goals.as_slice()).unwrap_or_default() {
+                let same = |t: &Trophy| {
+                    t.definition.name == goal.definition.name
+                        || normalize(&t.definition.title) == normalize(&goal.definition.title)
+                };
+                if trophies.iter().any(same) {
+                    file.unlocked.remove(&goal.definition.name);
+                    continue;
+                }
+                let mut one = take(goal.definition.clone(), false, &mut file.unlocked);
+                one.hub = true;
+                trophies.push(one);
+            }
             // reached, but on no list; an own one that was removed is gone
             let rest: Vec<String> = file
                 .unlocked
                 .keys()
-                .filter(|n| !n.starts_with("own-"))
+                // so is Game Hub's whose pack isn't here now
+                .filter(|n| !n.starts_with("own-") && !n.starts_with("gh-"))
                 .cloned()
                 .collect();
             for name in rest {
@@ -1230,14 +1961,19 @@ pub fn all(folder: &Path) -> Vec<GameTrophies> {
                 let at = t.unlock.as_ref().map(|u| u.at_ms.max(1));
                 (at.is_none(), std::cmp::Reverse(at))
             });
-            let reached = trophies.iter().filter(|t| t.unlock.is_some());
+            let has_own = trophies.iter().any(|t| !t.hub);
+            let counted = trophies.iter().filter(|t| t.hub != has_own);
+            let reached = counted.clone().filter(|t| t.unlock.is_some());
             GameTrophies {
                 key,
                 title: file.title,
                 steam: file.steam,
                 unlocked: reached.clone().count(),
+                total: counted.count(),
                 points: reached.filter_map(|t| t.definition.points).sum(),
-                complete,
+                complete: complete || !has_own,
+                source: file.source,
+                ways: pack.map(|p| p.ways.clone()).unwrap_or_default(),
                 trophies,
             }
         })
@@ -1251,6 +1987,30 @@ pub fn all(folder: &Path) -> Vec<GameTrophies> {
 mod tests {
     use super::*;
     use crate::store::Folder;
+
+    #[test]
+    fn a_broken_file_comes_back_and_steps_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("sync");
+        std::fs::create_dir_all(&folder).unwrap();
+        mark(&folder, "Stray", None, "a", true).unwrap();
+        // the first change of a day puts away what was there
+        mark(&folder, "Stray", None, "b", true).unwrap();
+        let (_, base) = own_path(&folder).unwrap();
+        std::fs::write(base.join(FILE), "{ half").unwrap();
+        mark(&folder, "Stray", None, "c", true).unwrap();
+        let game = &all(&folder)[0];
+        assert!(game.trophies.iter().any(|t| t.definition.name == "a"));
+        assert!(game.trophies.iter().all(|t| t.trust == Some(Trust::Manual)));
+
+        let file = dir.path().join("achievements.json");
+        std::fs::write(
+            &file,
+            r#"{"A":{"earned":false,"progress":3,"max_progress":10},"B":{"earned":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(steps_in(&file), BTreeMap::from([("A".into(), (3., 10.))]));
+    }
 
     /// A copy of a game in a prefix, with a Goldberg file.
     fn place(root: &Path) -> Place {
@@ -1300,10 +2060,10 @@ mod tests {
         )
         .unwrap();
         std::fs::write(odd.join("stats.ini"), "[Other]\nAchieved=1\n").unwrap();
-        let found = guess_files(&place, &list(&["AchFirstRun", "AchTen"]));
+        let found = guess_files(&place, &list(&["AchFirstRun", "AchTen"]), true);
         assert_eq!(found.len(), 1);
         assert!(found[0].path.ends_with("achievements.ini"));
-        assert!(guess_files(&place, &list(&["Something"])).is_empty());
+        assert!(guess_files(&place, &list(&["Something"]), true).is_empty());
         let exe = place.executable.clone().unwrap();
         assert_eq!(number_beside(&exe), Some(1145360));
     }

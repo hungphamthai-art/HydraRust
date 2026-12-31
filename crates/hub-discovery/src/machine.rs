@@ -62,6 +62,8 @@ pub struct Machine {
     pub environments: Vec<Environment>,
     /// The prefixes of games the user added to Steam by hand, by title.
     pub shortcuts: Vec<(String, PathBuf)>,
+    /// The user's folder.
+    pub home: Option<PathBuf>,
 }
 
 /// Every `"…"` token, with `\\` and `\"` undone.
@@ -577,7 +579,10 @@ impl Machine {
 
     /// A Linux desktop, Bazzite included, whose home is `home`.
     pub fn linux(home: &Path) -> Machine {
-        let mut out = Machine::default();
+        let mut out = Machine {
+            home: Some(home.to_path_buf()),
+            ..Machine::default()
+        };
         out.environments.push(Environment {
             label: "Linux".into(),
             os: Os::Linux,
@@ -642,7 +647,10 @@ impl Machine {
     /// A Windows user whose drive is `drive` and home `home`, without the
     /// registry (which [`Machine::current`] adds).
     pub fn windows(drive: &Path, home: &Path, steam: Option<&Path>) -> Machine {
-        let mut out = Machine::default();
+        let mut out = Machine {
+            home: Some(home.to_path_buf()),
+            ..Machine::default()
+        };
         out.environments.push(Environment {
             label: "Windows".into(),
             os: Os::Windows,

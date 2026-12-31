@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use hub_discovery::machine::{LibraryGame, Machine};
 use hub_discovery::process;
-use hub_sync::companion::{Arrivals, Companion, Note, Step, sync_games};
+use hub_sync::companion::{Companion, Note, Step, sync_games};
 use hub_sync::engine::{Live, Outcome, Phase, Status};
 use hub_sync::finder::{self, Finding, Step as FindStep};
 use hub_sync::guard;
@@ -18,11 +18,12 @@ use hub_sync::model::{read_json, write_json};
 use hub_sync::near::Near;
 use hub_sync::patches;
 use hub_sync::play::{self, Games};
+use hub_sync::report::{self, Scan};
 use hub_sync::session::{Session, cached, default_folder};
 use hub_sync::store::Store;
 use hub_sync::trace;
 pub use hub_sync::trace::What;
-use hub_sync::trophies;
+use hub_sync::{outside, packs, support, trophies};
 use hydra_db::{Db, keys};
 use serde_json::{Value, json};
 
@@ -30,6 +31,7 @@ use crate::app::{tr, tr_with};
 use crate::components::toast;
 use crate::ui_thread;
 
+const CONSOLES_EVERY: Duration = Duration::from_secs(3);
 const SYNC_EVERY: Duration = Duration::from_secs(10 * 60);
 /// The game's own last writes come first.
 /// A game that seems to be closed is looked at again this soon.
@@ -74,7 +76,6 @@ struct Shared {
     view: Mutex<View>,
     /// The conflicts already told, so that each is said once.
     told: Mutex<Vec<String>>,
-    arrivals: Mutex<Arrivals>,
     near: Mutex<Option<Arc<Near>>>,
 }
 
@@ -162,7 +163,6 @@ pub fn start(db: Arc<Db>) {
         session: Mutex::new(session),
         view: Mutex::new(first),
         told: Mutex::default(),
-        arrivals: Mutex::default(),
         near: Mutex::default(),
     };
     if SHARED.set(shared).is_err() {
@@ -210,6 +210,25 @@ fn count_play_time() {
         log::warn!("[Play time] {error}");
     }
     ui_thread::invoke(crate::pages::timeline::changed);
+    // which games' achievements are read, before one opens; and what Steam
+    // knows of its own
+    let state = shared.folder.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        let machine = Machine::current();
+        if let Err(error) = packs::fetch(&state) {
+            log::warn!("[Achievements] packs: {error}");
+        }
+        let _ = trophies::learn_all(&state, machine.as_ref());
+        if let Err(error) = trophies::scan(&state, machine.as_ref()) {
+            log::warn!("[Achievements] {error}");
+        }
+        support::all(&state, machine.as_ref());
+        ui_thread::invoke(crate::pages::timeline::changed);
+        if let Some(home) = machine.and_then(|m| m.home) {
+            follow_consoles(&state, &home);
+        }
+    });
     play::Tracker::new(&shared.folder).follow(
         Machine::current,
         || {
@@ -219,20 +238,50 @@ fn count_play_time() {
         |news| {
             ui_thread::invoke(move |cx| {
                 crate::pages::timeline::changed(cx);
+                // what the game's files say Hydra shows itself, with its picture
+                if news.earlier || !news.from_save {
+                    return;
+                }
+                super::achievements::play_sound();
                 let names: Vec<&str> = news.trophies.iter().map(|t| t.title.as_str()).collect();
-                let title = if news.earlier {
-                    "hub_timeline.reached_before"
-                } else {
-                    "hub_timeline.reached"
-                };
-                super::notify::over_games(
-                    crate::app::tr_with_string(title, &[("game", news.game.clone().into())]),
+                super::notify::over_games_of(
                     names.join(", "),
+                    crate::app::tr_with_string(
+                        "hub_timeline.reached",
+                        &[("game", news.game.clone().into())],
+                    ),
                     false,
+                    Some(news.steam).filter(|id| *id > 0),
                 );
             });
         },
+        |one| {
+            log::info!("[Achievements] {}: {:?}", one.title, one.step);
+        },
     );
+}
+
+/// Trophies of emulators, when their files change.
+fn follow_consoles(folder: &std::path::Path, home: &std::path::Path) {
+    let mut seen = outside::changed(home);
+    loop {
+        std::thread::sleep(CONSOLES_EVERY * if seen.is_some() { 1 } else { 20 });
+        let now = outside::changed(home);
+        if now == seen {
+            continue;
+        }
+        seen = now;
+        let list = outside::all(&[], Some(home));
+        for news in trophies::take_in(folder, &list).unwrap_or_default() {
+            if news.earlier {
+                continue;
+            }
+            super::achievements::play_sound();
+            let names: Vec<&str> = news.trophies.iter().map(|t| t.title.as_str()).collect();
+            super::notify::over_games(names.join(", "), news.game, false);
+        }
+        ui_thread::invoke(crate::pages::timeline::changed);
+    }
 }
 
 /// What the app counted before: (game, milliseconds, last time).
@@ -357,16 +406,31 @@ pub fn with_drive<T>(
     work(&folder, store.as_ref())
 }
 
-/// Reads every game's achievement files now; how many are new. Blocking.
-pub fn scan_trophies() -> Result<usize, String> {
-    let folder = folder().ok_or("no folder")?;
-    let machine = Machine::current();
-    if let Err(error) = trophies::learn_all(&folder, machine.as_ref()) {
-        log::warn!("[Achievements] lists: {error}");
+/// How the last scan went.
+pub fn last_scan() -> Option<Scan> {
+    report::last(&folder()?)
+}
+
+static SCANNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Looks at every game, save and achievement again, and writes the report
+/// Claude makes achievements from. `asking`: the other devices should too.
+/// Blocking, for minutes.
+pub fn scan_everything(asking: bool, tell: &dyn Fn(&Scan)) -> Result<Scan, String> {
+    use std::sync::atomic::Ordering;
+    let shared = SHARED.get().ok_or("no folder")?;
+    if SCANNING.swap(true, Ordering::Relaxed) {
+        return Err("busy: scanning".into());
     }
-    let news = trophies::scan(&folder, machine.as_ref())?;
-    sync_history();
-    Ok(news.iter().map(|n| n.trophies.len()).sum())
+    keep_library();
+    let done = Session::new(shared.folder.clone()).and_then(|mut session| {
+        let machine = session.machine()?;
+        report::scan(&mut session, Some(&machine), asking, tell)
+    });
+    SCANNING.store(false, Ordering::Relaxed);
+    done?;
+    ui_thread::invoke(crate::pages::timeline::changed);
+    last_scan().ok_or_else(|| "no result".into())
 }
 
 /// What the watch has for the thread that syncs.
@@ -404,10 +468,13 @@ fn watch_games(todo: &std::sync::mpsc::Sender<Todo>) {
                 entry.from,
                 entry.to
             );
-            ui_thread::invoke(move |_| {
-                let warn = entry.what == What::Unsure;
-                super::notify::over_games(entry.title.clone(), describe(&entry).to_string(), warn);
-            });
+            // the rest is on the page of the game's save
+            if entry.what == What::Unsure {
+                ui_thread::invoke(move |_| {
+                    let text = crate::app::tr_string("hub_saves.popup_unsure");
+                    super::notify::over_games(entry.title, text, true);
+                });
+            }
         }
         let now = view();
         if !now.connected {
@@ -513,6 +580,13 @@ fn keep_watch() {
                     // what was played on the other devices meanwhile
                     sync_history();
                     share_lists(shared);
+                    report::lay_out(&shared.folder);
+                    // the user pressed it on another device
+                    if report::is_asked(&shared.folder)
+                        && let Err(error) = scan_everything(false, &|_| {})
+                    {
+                        log::warn!("[Scan] {error}");
+                    }
                 }
             }
             if now.auto && Instant::now() >= news_next {
@@ -571,12 +645,35 @@ fn tell_game(note: &Note) {
         Step::Closed => return,
     };
     log::info!("[Save sync] {}: {key}", note.title);
+    // nothing the user has to know while playing
+    if matches!(note.step, Step::Searching | Step::Found | Step::Written) {
+        return;
+    }
+    let steam = note.steam;
+    let ready = note.step == Step::Ready;
     let title = note.title.clone();
     let warn = matches!(note.step, Step::NeedsYou | Step::Missing);
     ui_thread::invoke(move |_| {
         let text = crate::app::tr_string(&format!("hub_saves.{key}"));
-        super::notify::over_games(title, text, warn);
+        let counted = steam
+            .filter(|_| ready)
+            .and_then(|id| support::last(&folder()?, id))
+            .map(|s| crate::app::tr_string(&format!("hub_saves.{}", support_key(s.step))));
+        let text = match counted {
+            Some(more) => format!("{text}\n{more}"),
+            None => text,
+        };
+        super::notify::over_games_of(title, text, warn, steam);
     });
+}
+
+fn support_key(step: support::Step) -> &'static str {
+    match step {
+        support::Step::Works | support::Step::Ready | support::Step::Live => "support_yes",
+        support::Step::Off => "support_off",
+        support::Step::OnWindows | support::Step::None => "support_no",
+        support::Step::Without => "support_without",
+    }
 }
 
 /// What became of a save, in a sentence.
@@ -672,7 +769,10 @@ fn tell_step(now: &Finding) {
 /// the screen: mostly the game.
 fn say(text: gpui::SharedString, warn: bool, cx: &mut gpui::App) {
     if !crate::shell::main_window_active(cx) {
-        super::notify::over_games("Game Hub".into(), text.to_string(), warn);
+        // "God of War: …" has its name on top
+        let text = text.to_string();
+        let (title, rest) = text.split_once(": ").unwrap_or(("Game Hub", &text));
+        super::notify::over_games(title.into(), rest.into(), warn);
     }
     if warn {
         toast::warning(text, cx);
@@ -814,8 +914,7 @@ fn tell(shared: &Shared, outcome: &Outcome) {
         *told = conflicts;
         new
     };
-    let arrived = lock(&shared.arrivals).new_ones(&outcome.restored);
-    let (restored, uploaded) = (arrived.join(", "), outcome.uploaded.join(", "));
+    let uploaded = outcome.uploaded.join(", ");
     ui_thread::invoke(move |cx| {
         if !new.is_empty() {
             say(
@@ -824,12 +923,6 @@ fn tell(shared: &Shared, outcome: &Outcome) {
                     &[("games", new.join(", ").into())],
                 ),
                 true,
-                cx,
-            );
-        } else if !restored.is_empty() {
-            say(
-                tr_with("hub_saves.toast_restored", &[("games", restored.into())]),
-                false,
                 cx,
             );
         } else if !uploaded.is_empty() {

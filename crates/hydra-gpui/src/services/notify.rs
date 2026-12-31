@@ -246,6 +246,16 @@ pub fn show_silent(title: String, body: String) {
 /// Over a game that plays too, else a silent notification of the system. Any
 /// thread.
 pub fn over_games(title: String, body: String, warn: bool) {
+    over_games_of(title, body, warn, None);
+}
+
+/// The same about one of Steam's games, with its picture.
+pub fn over_games_of(title: String, body: String, warn: bool, steam: Option<u64>) {
+    let picture = steam.map_or_else(String::new, |id| {
+        format!(
+            "https://shared.steamstatic.com/store_item_assets/steam/apps/{id}/library_600x900.jpg"
+        )
+    });
     crate::ui_thread::invoke(move |cx| {
         if cfg!(windows) && blocked_in_test(&title, &body) {
             return;
@@ -255,6 +265,7 @@ pub fn over_games(title: String, body: String, warn: bool) {
             title,
             body,
             warn,
+            picture,
             move || show_silent(named, said),
             cx,
         );
