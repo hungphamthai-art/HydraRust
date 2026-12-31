@@ -231,7 +231,7 @@ pub fn of(bytes: &[u8]) -> Option<Facts> {
 
 fn text_of(bytes: &[u8]) -> Option<String> {
     let wide = |bytes: &[u8], from: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = bytes.chunks_exact(2).map(|p| from([p[0], p[1]])).collect();
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|p| from(*p)).collect();
         String::from_utf16(&units).ok()
     };
     match bytes {
@@ -498,8 +498,10 @@ mod unreal {
             if length < 0 {
                 let units = self.take(usize::try_from(length.checked_neg()?).ok()? * 2)?;
                 let units: Vec<u16> = units
-                    .chunks_exact(2)
-                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|p| u16::from_le_bytes(*p))
                     .take_while(|u| *u != 0)
                     .collect();
                 return String::from_utf16(&units).ok();

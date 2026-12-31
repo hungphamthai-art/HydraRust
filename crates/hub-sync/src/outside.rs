@@ -141,11 +141,8 @@ fn steam(root: &Path) -> Vec<Outside> {
             source: "Steam",
             ..Outside::default()
         });
-        for (number, stat) in &schema
-            .get("stats")
-            .map(|s| &s.below[..])
-            .unwrap_or_default()[..]
-        {
+        let stats = schema.get("stats").map(|s| s.below.as_slice());
+        for (number, stat) in stats.unwrap_or_default() {
             let Some(bits) = stat.get("bits") else {
                 continue;
             };
