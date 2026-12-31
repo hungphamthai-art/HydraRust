@@ -1287,6 +1287,23 @@ pub(crate) fn was_read(folder: &Path, place: &Place) -> bool {
     })
 }
 
+/// The files a game's achievements are read from.
+pub(crate) fn records(folder: &Path, place: &Place) -> Vec<AchievementFile> {
+    let mut watched = Watched::default();
+    watched.find(place);
+    watched.files.retain(|f| {
+        f.path.is_file()
+            && !f
+                .path
+                .components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case("steam_settings"))
+    });
+    if watched.files.is_empty() {
+        return guess_files(place, &definitions(folder, place.steam), true);
+    }
+    watched.files
+}
+
 /// Steam was asked and has none for the game.
 pub(crate) fn has_none(folder: &Path, steam: u64) -> bool {
     let none: BTreeMap<u64, u64> = read_json(&folder.join(NONE))
@@ -1665,7 +1682,7 @@ pub fn learn_all(folder: &Path, machine: Option<&Machine>) -> Result<()> {
     Ok(())
 }
 
-fn definitions(folder: &Path, steam: u64) -> Vec<Definition> {
+pub(crate) fn definitions(folder: &Path, steam: u64) -> Vec<Definition> {
     play::device_folders(folder)
         .iter()
         .filter_map(|d| {

@@ -100,16 +100,16 @@ pub fn is_asked(folder: &Path) -> bool {
 
 /// Everything known of one game on this device.
 #[derive(Default)]
-struct Game {
-    title: String,
-    steam: Option<u64>,
-    store: String,
-    executable: Option<PathBuf>,
+pub(crate) struct Game {
+    pub title: String,
+    pub steam: Option<u64>,
+    pub store: String,
+    pub executable: Option<PathBuf>,
     dir: Option<PathBuf>,
-    places: Vec<PathBuf>,
+    pub places: Vec<PathBuf>,
 }
 
-fn gather(folder: &Path, machine: Option<&Machine>) -> Vec<Game> {
+pub(crate) fn gather(folder: &Path, machine: Option<&Machine>) -> Vec<Game> {
     let numbers = trophies::numbers(folder);
     let mut all: BTreeMap<String, Game> = BTreeMap::new();
     let mut of = |title: &str, steam: Option<u64>, add: &mut dyn FnMut(&mut Game)| {

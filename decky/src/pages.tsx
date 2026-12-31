@@ -27,6 +27,7 @@ import { SOUNDS, play as playSound } from "./sounds";
 import type { Sound } from "./sounds";
 import { toast } from "./popup";
 import { Ways } from "./ways";
+import { Why } from "./why";
 import { plain } from "./steamtime";
 import {
   change,
@@ -1368,6 +1369,7 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
     return (
       <>
         <SupportCard game={game} all={state.support} />
+      <Why game={game} />
         {asking ? (
           <Empty>Đang lấy danh sách thành tựu của {game.title}</Empty>
         ) : (
@@ -1465,6 +1467,7 @@ export function GameTrophiesPage({ game }: { game: Whole }) {
         </Card>
       )}
       <SupportCard game={game} all={state.support} />
+      <Why game={game} />
       <Tabs
         value={filter}
         change={setFilter}

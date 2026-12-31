@@ -7999,6 +7999,9 @@
     "error_changed": "The game's files changed while they were sent. Close the game and the installer, then try again."
   },
   "hub_trophies": {
+    "checking": "Checking…",
+    "why_hide": "Hide the details",
+    "why": "Why do they show, or not?",
     "open_mod": "Open the mod page",
     "ways": "Ways to have it read",
     "by_hand_only": "Can't be read from the game, mark it yourself",

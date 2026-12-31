@@ -48,7 +48,7 @@ use hub_sync::patches::{self, Moving};
 use hub_sync::play::{self, Games, Tracker};
 use hub_sync::session::{Session, cached, computer_name, default_folder};
 use hub_sync::trace;
-use hub_sync::{milestones, outside, packs, report, support, trophies};
+use hub_sync::{milestones, outside, packs, report, support, trophies, why};
 use serde_json::json;
 
 const LEARN_AFTER: Duration = Duration::from_secs(90);
@@ -731,6 +731,18 @@ fn run(app: &mut App) -> Result<()> {
             let title = packs::import(&app.session.folder, Path::new(file))?;
             let news = trophies::scan_packs(&app.session.folder);
             println!("{}", json!({ "title": title, "news": news }));
+            Ok(())
+        }
+        // why a game's achievements show or don't
+        ["trophies", "why", title, steam] => {
+            app.session.machine()?;
+            let machine = match &app.session.home {
+                Some(home) => Some(Machine::linux(home)),
+                None => Machine::current(),
+            };
+            let folder = &app.session.folder;
+            let checks = why::of(folder, machine.as_ref(), title, steam.parse().ok());
+            println!("{}", json!({ "checks": checks }));
             Ok(())
         }
         // what Steam says of its own games: a list as JSON

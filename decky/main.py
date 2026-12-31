@@ -876,6 +876,10 @@ class Plugin:
         """Achievements with rules that somebody made for a game."""
         return await self._run("trophies", "import", path, seconds=120)
 
+    async def why_trophies(self, title: str, steam: int):
+        """What was looked at for a game's achievements, step by step."""
+        return await self._run("trophies", "why", title, str(steam) if steam else "-", seconds=90)
+
     async def scan_trophies(self):
         return await self._run("trophies", "scan")
 
