@@ -1866,8 +1866,51 @@ impl<'a> Engine<'a> {
             place.user_id.as_deref(),
             environment,
             base,
+            false,
         ) {
             Target::Exact(path) => Ok(path),
+            Target::EveryAccount(paths) => paths
+                .into_iter()
+                .next()
+                .ok_or_else(|| Miss::Other("no place here".into())),
+            Target::ChooseAccount(here) => Err(Miss::Account(here)),
+            Target::Confirm(_) | Target::Unknown => {
+                Err(Miss::Other(format!("no place here for {}", place.portable)))
+            }
+        }
+    }
+
+    /// Every folder a place maps to here. One, except a save kept per account
+    /// id: then every id folder, so one save serves them all.
+    fn folders_for(
+        &self,
+        (game, index): (&str, usize),
+        known: &HashMap<Place, &Path>,
+        version: &Version,
+        place: &Place,
+        (environment, base): (&Environment, Option<&Path>),
+    ) -> std::result::Result<Vec<PathBuf>, Miss> {
+        if let Some(path) = known.get(place) {
+            return Ok(vec![path.to_path_buf()]);
+        }
+        if let Some(path) = self.picked(game, version, place) {
+            return Ok(vec![path]);
+        }
+        if place.portable.starts_with("<custom>") {
+            return Err(Miss::Other("choose-folder".into()));
+        }
+        match target(
+            &self.manifest.games[index],
+            &place.portable,
+            place.user_id.as_deref(),
+            environment,
+            base,
+            // one save for every account id: the "share across all IDs" the
+            // user asked for
+            true,
+        ) {
+            Target::Exact(path) => Ok(vec![path]),
+            Target::EveryAccount(paths) => Ok(paths),
             Target::ChooseAccount(here) => Err(Miss::Account(here)),
             Target::Confirm(_) | Target::Unknown => {
                 Err(Miss::Other(format!("no place here for {}", place.portable)))
@@ -1908,19 +1951,19 @@ impl<'a> Engine<'a> {
             _ => None,
         };
         let known = known_places(local);
-        let mut places: HashMap<&Place, PathBuf> = HashMap::new();
+        let mut places: HashMap<&Place, Vec<PathBuf>> = HashMap::new();
         for file in &version.files {
             if places.contains_key(&file.place) {
                 continue;
             }
-            let path = match self.place_here(
+            let paths = match self.folders_for(
                 (game, index),
                 &known,
                 version,
                 &file.place,
                 (environment, base),
             ) {
-                Ok(path) => path,
+                Ok(paths) => paths,
                 Err(Miss::Account(here)) => {
                     return Err(format!(
                         "the save belongs to another account (here: {})",
@@ -1929,19 +1972,20 @@ impl<'a> Engine<'a> {
                 }
                 Err(Miss::Other(error)) => return Err(error),
             };
-            places.insert(&file.place, path);
+            places.insert(&file.place, paths);
         }
 
         // no rule names these places: this device has to know them too
         let remember: Vec<PathBuf> = if version.chosen {
             let mut all: BTreeSet<PathBuf> = BTreeSet::new();
             for file in &version.files {
-                let folder = &places[&file.place];
-                all.insert(if version.only_files.contains(&file.place.portable) {
-                    folder.join(&file.relative)
-                } else {
-                    folder.clone()
-                });
+                for folder in &places[&file.place] {
+                    all.insert(if version.only_files.contains(&file.place.portable) {
+                        folder.join(&file.relative)
+                    } else {
+                        folder.clone()
+                    });
+                }
             }
             all.into_iter().collect()
         } else {
@@ -1954,14 +1998,18 @@ impl<'a> Engine<'a> {
         let files: Vec<NewFile> = version
             .files
             .iter()
-            .map(|f| NewFile {
-                target: f
-                    .relative
-                    .split('/')
-                    .fold(places[&f.place].clone(), |path, part| path.join(part)),
-                source: staging.join(&f.hash),
-                hash: f.hash.clone(),
-                modified_ms: f.modified_ms,
+            .flat_map(|f| {
+                let (hash, relative, modified_ms) =
+                    (f.hash.clone(), f.relative.clone(), f.modified_ms);
+                let source = staging.join(&hash);
+                places[&f.place].iter().map(move |folder| NewFile {
+                    target: relative
+                        .split('/')
+                        .fold(folder.clone(), |path, part| path.join(part)),
+                    source: source.clone(),
+                    hash: hash.clone(),
+                    modified_ms,
+                })
             })
             .collect();
         // files the version doesn't have would mix two saves

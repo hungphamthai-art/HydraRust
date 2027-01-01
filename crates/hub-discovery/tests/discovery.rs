@@ -367,7 +367,7 @@ fn windows_to_proton_and_back() {
     let found = find(&report, "ELDEN RING");
     let location = &found.locations[0];
     let game = &manifest.games[manifest.by_steam(1245620).unwrap()];
-    let to = |environment, id| target(game, &location.portable, id, environment, None);
+    let to = |environment, id| target(game, &location.portable, id, environment, None, false);
     let there = proton_home.join(format!("AppData/Roaming/EldenRing/{account}"));
     assert_eq!(to(prefix, Some(account)), Target::Exact(there.clone()));
     assert_eq!(
@@ -402,13 +402,14 @@ fn windows_to_native_linux_asks() {
             "<winAppData>/StardewValley/Saves",
             None,
             &linux.environments[0],
-            None
+            None,
+            false
         ),
         Target::Confirm(home.path().join(".config/StardewValley/Saves"))
     );
     for bad in ["<winAppData>/../../etc", "<base>/x", "C:/Users/me/Saves"] {
         assert_eq!(
-            target(game, bad, None, &linux.environments[0], None),
+            target(game, bad, None, &linux.environments[0], None, false),
             match bad {
                 "<winAppData>/../../etc" =>
                     Target::Confirm(home.path().join(".config/StardewValley/Saves")),
@@ -423,7 +424,8 @@ fn windows_to_native_linux_asks() {
             "<winAppData>/../../etc",
             None,
             &windows.environments[0],
-            None
+            None,
+            false
         ),
         Target::Unknown
     );
