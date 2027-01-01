@@ -1,3 +1,4 @@
+import { Lab } from "./lab";
 import { HealthPage, startHealth } from "./healthpage";
 import { startCups } from "./autocups";
 import { Focusable, Spinner } from "@decky/ui";
@@ -353,6 +354,7 @@ function Content() {
         return <TrophyTools go={go} />;
       case "reads":
         return <Reads go={go} />;
+      case "lab": return <Lab go={go} />;
       case "stats":
         return <Stats go={go} />;
       case "clean":

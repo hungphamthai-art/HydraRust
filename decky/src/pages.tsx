@@ -632,6 +632,7 @@ export const TITLES: Record<Exclude<Page["name"], "home" | "game">, string> = {
   files: "Quản lý file",
   timeline: "Lịch sử",
   trophies: "Cúp",
+  lab: "Game Doctor",
   stats: "Thống kê",
   clean: "Dọn dung lượng",
   reads: "Đọc thành tựu",

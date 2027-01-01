@@ -753,6 +753,7 @@ class Graphics:
     def __init__(self, home, seven=""):
         self.home = home
         self.seven = seven
+        self.bundle = None
         self.base = os.path.join(home, ".config/gamehub/graphics")
         self.packages = os.path.join(home, ".local/share/gamehub/graphics")
         self.cancelled = set()
@@ -842,6 +843,16 @@ class Graphics:
             raise Refused("NO_SPACE")
         for id_ in want:
             one = CATALOGUE[id_]
+            local = os.path.join(self.bundle, one["file"]) if self.bundle else None
+            if local and os.path.isfile(local):
+                if os.path.getsize(local)!=one["size"] or digest(local)!=one["sha256"]:
+                    raise Refused("PACKAGE_UNKNOWN",one["name"])
+                tell({"name":one["name"],"part":before/total,"unpacking":True})
+                self._unpack(id_,local)
+                added.append(id_)
+                before+=one["size"]
+                tell({"name":one["name"],"part":before/total,"unpacking":True})
+                continue
             handle, copy = tempfile.mkstemp(dir=self.packages, suffix=".part")
             try:
                 out, got = hashlib.sha256(), 0
@@ -1065,6 +1076,8 @@ class Graphics:
         if self._gone(found):
             out["status"] = "moved"
         elif found.get("fg") in ("xefg", "xemfg-mod") and found["state"] in ("committed", "verified"):
+            if found.get("proofVersion") != 2 or not os.path.isfile(os.path.join(found["folder"], "OptiScaler.ini")):
+                out.update(status="installed-unverified", model="")
             with contextlib.suppress(OSError):
                 with open(os.path.join(found["folder"], "OptiScaler.ini"), "rb") as file:
                     raw = file.read()
@@ -1545,6 +1558,9 @@ class Graphics:
         if receipt["fg"] == "mako":
             out["missing"].append("SEE_MAKO_STATUS")
             return out
+        if receipt["state"] == "verified":
+            receipt.update(state="committed", model="", evidence=[], verifiedAtMs=0)
+            write_json(self.receipt_file(id_), receipt)
         broken = [one["path"] for one in receipt["files"] if one["path"] != "OptiScaler.ini" and not os.path.isfile(os.path.join(receipt["folder"], one["path"]))]
         if broken:
             return {**out, "status": "failed", "missing": ["FILES_GONE"], "evidence": broken[:3]}
@@ -1559,8 +1575,8 @@ class Graphics:
             return out
         with open(log, "rb") as file:
             if info.st_size > 24 << 20:
-                # the start, where it says what it loaded, and the end
-                text = file.read(16 << 20) + b"\n"
+                # Never combine old activation with the latest session
+                text = b""
                 file.seek(-(8 << 20), os.SEEK_END)
                 text += file.read()
             else:
@@ -1574,8 +1590,11 @@ class Graphics:
         if want == 1:
             out["missing"].append("FG_OFF")
         elif out["active"] and out["multiplier"] == want:
+            if now["sr"] == "fsr4" and not out["model"]:
+                out["missing"].append("FSR_UNPROVEN")
+                return out
             out["status"] = "active-verified"
-            receipt.update(sr=now["sr"], multiplier=want, model=out["model"], state="verified", evidence=out["evidence"], verifiedAtMs=int(time.time() * 1000))
+            receipt.update(sr=now["sr"], multiplier=want, model=out["model"], state="verified", proofVersion=2, evidence=out["evidence"], verifiedAtMs=int(time.time() * 1000))
             write_json(self.receipt_file(id_), receipt)
         elif out["active"]:
             out["missing"].append("MULTIPLIER_UNPROVEN")
@@ -1590,13 +1609,19 @@ def read_log(text, wanted=2):
     begin = text.rfind("XeFGProxy::InitXeFG Loaded from")
     evidence, active, count, most, refused = [], False, None, None, False
     note = lambda words: evidence.append(words.strip()[:160]) if len(evidence) < 6 else None
-    for row in text[max(0, begin):].splitlines():
+    text = text[max(0, begin):]
+    for row in text.splitlines():
         if found := re.search(r"XeFG Version: v[\d.]+", row):
             note(found[0])
         elif found := re.search(r"XeFG_Dx12::Activate SetEnabled: true, result: (.*)", row):
-            if re.search(r"SUCCESS|\(0\)|^0\b", found[1], re.I) and "ERROR" not in found[1].upper():
+            active = False
+            if re.search(r"\b(?:XEFG_SWAPCHAIN_RESULT_)?SUCCESS\b|\(0\)|^0\b", found[1], re.I) and "ERROR" not in found[1].upper():
                 active = True
                 note(found[0])
+            else:
+                count = None
+        elif re.search(r"XeFG_Dx12::\S+ SetEnabled: false", row):
+            active, count = False, None
         elif found := re.search(r"XeFG_Dx12::\S+ Max supported interpolations: (\d+)", row):
             most = int(found[1])
             note(found[0])
@@ -1604,20 +1629,15 @@ def read_log(text, wanted=2):
             count = int(found[1])
             note(found[0])
         elif found := re.search(r"XeFG_Dx12::Dispatch Requested interpolation count is higher than max supported, setting to max: (\d+)", row):
-            count = most = int(found[1])
+            most, count = int(found[1]), None
             note(found[0])
         elif found := re.search(r"XeFG_Dx12::\S+ (?:Invalid XeFG interpolation count.*|Dispatch SetNumInterpolatedFrames error.*)", row):
             refused = True
             note(found[0])
         elif re.search(r"XeFG_Dx12::Dispatch SetNumInterpolatedFrames error", row):
             refused = True
-    if count is None and most is not None and not refused:
-        # its swapchain is only made with a count it accepts
-        count = min(wanted - 1, most)
     model = "FSR 4" if re.search(r"FSR4DriverProviderDx12::CreateContext Created driver upscaler context, result: (?:0\b|OK|S_OK|FFX_API_RETURN_OK)", text) else ""
-    if not model and re.search(r"Upscaler support - fsr4: int8", text) and (found := re.search(r"FfxApi Dx12 version: (4\.\d+\.\d+)", text)) and "TryCreateOptiFeature Creating" in text:
-        model = f"FSR {found[1]} INT8"
-    return {"most": most + 1 if most else None, "active": active, "multiplier": count + 1 if active and count is not None and not refused else None, "model": model, "evidence": evidence}
+    return {"most": most + 1 if most else None, "active": active, "multiplier": count + 1 if active and count is not None and (most is None or count <= most) and not refused else None, "model": model, "evidence": evidence}
 
 
 def path_is_zip(path):

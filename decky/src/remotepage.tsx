@@ -155,7 +155,7 @@ export function RemotePage() {
   if (!pc) {
     return (
       <>
-        <Guide rows={["Bật PC, mở Sunshine.", "Bấm nút dưới. Chọn PC trong Moonlight, nó hiện 4 số.", "Trên PC, mở trang Sunshine, mục PIN, nhập 4 số đó."]} />
+        <Guide rows={[state.client === "bundled" ? "Moonlight 6.2.0 có sẵn. Mở Sunshine trên PC." : "Đã thấy Moonlight trên máy. Mở Sunshine trên PC.", "Bấm nút dưới. Chọn PC trong Moonlight, nó hiện 4 số.", "Trên PC, mở trang Sunshine, mục PIN, nhập 4 số đó."]} />
         <Pill main icon={<LuMonitor />} open={() => void openMoonlight()}>Mở Moonlight để ghép PC</Pill>
         <Pill icon={<LuRefreshCw />} open={() => void loadRemote()}>Đã ghép, kiểm tra lại</Pill>
       </>
@@ -265,7 +265,7 @@ export function RemotePage() {
         <T size={11} color={DIM}>Start + Select + LB + RB: ngắt stream, giữ game</T>
       </Box>
       {pc.woke.lan && <T size={11} color={DIM} lines={2}>{`Lần bật thành công gần nhất: ${ago(pc.woke.lan.atMs)}, mất ${pc.woke.lan.seconds} giây, qua LAN`}</T>}
-      <Item left={<Icon><LuMonitor /></Icon>} title="Mở Moonlight" text="Ghép PC khác, chỉnh sâu hơn" open={() => void openMoonlight()} />
+      <Item left={<Icon><LuMonitor /></Icon>} title="Mở Moonlight" text={state.client === "bundled" ? "Bản tích hợp 6.2.0 · ghép PC khác" : "Dùng bản trên máy · ghép PC khác"} open={() => void openMoonlight()} />
       {hub.known[pc.uuid] && <Item left={<Icon><LuInfo /></Icon>} title="Hủy ghép với Game Hub trên PC" open={() => unpair(pc)} />}
     </>
   );

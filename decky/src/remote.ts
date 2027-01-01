@@ -59,7 +59,7 @@ export interface Last {
   fault?: string;
 }
 export interface RemoteState {
-  client: "flatpak" | "system" | "appimage" | null;
+  client: "flatpak" | "system" | "appimage" | "bundled" | null;
   tailscale: boolean | null;
   hosts: Pc[];
   last: Last;

@@ -1,0 +1,59 @@
+import { useState } from "react";
+import { LuHeartPulse, LuActivity, LuShieldCheck, LuTrophy, LuAlertTriangle, LuHistory, LuMonitorUp } from "react-icons/lu";
+import { callable } from "./calls";
+import { games,state } from "./data";
+import { judge } from "./verdict";
+import { Head, List, Nav, Text, GREEN, AMBER } from "./kit";
+import type { Go,Page } from "./parts";
+
+type Row={name:string;avg?:number;low?:number;peak?:number;samples?:number;match?:boolean;error?:string};
+const inspect=callable<[mode:string],Row[]>("lab_read");
+export function Lab({go}:{go:Go}){
+ const [note,set]=useState(""),[rows,show]=useState<Row[]>([]),[busy,lock]=useState(false);
+ const [limit,more]=useState(15);
+ const issues: {name:string;reason:string;page:Page}[]=[];
+ const list=games();
+ for(const g of list){
+   const s=g.save, key=g.key, profile=state.graphics[String(g.shortcut||g.steams?.appid||0)];
+   if(s && ["blocked","conflict","needs-confirmation","local-missing","cloud-newer"].includes(s.status))
+    issues.push({name:g.title,reason:({blocked:"Đang bị chặn",conflict:"Xung đột save","needs-confirmation":"Chọn nguồn save","local-missing":"Thiếu bản trên máy","cloud-newer":"Drive có bản mới"} as Record<string,string>)[s.status],page:{name:"game",key}});
+   if(profile && ["pending","moved","installed-unverified"].includes(profile.status) && state.settings.graphics!==false)
+    issues.push({name:g.title,reason:profile.status==="pending"?"Cài đặt dang dở":profile.status==="moved"?"Đã đổi thư mục":"Chưa xác minh đồ họa",page:{name:"graphics-game",key}});
+ }
+ async function run(mode:string){
+  if(busy)return;
+  lock(true);show([]);set("Đang đọc trên máy…");
+  try{const data=await inspect(mode);show(data);set(mode==="bundle" && data.length ? data.filter(r=>r.match).length+"/"+data.length+" file đúng mã kiểm tra" : data.length?"":"Chưa có file phù hợp hoặc đang có tác vụ khác.");}
+  catch{set("Không đọc được. Kiểm tra quyền truy cập thư mục.");}finally{lock(false);}
+ }
+ const simulate=()=>{
+  const base={received:0,readable:true,list:true,keeper:"RUNE",ground:{prefix:true,writable:true,free:1e9}};
+  const results=[judge({...base,reachedMs:Date.now()-120000}),judge({...base,received:1}),judge({...base,ground:{prefix:true,writable:false}})];
+  set("Mô phỏng · "+results.map(x=>x.title).join(" / "));show([]);
+ };
+ return <>
+ <Head>Game Doctor · {list.length} game</Head>
+ <List>
+ <Nav icon={<LuShieldCheck/>} title="Kiểm tra gói Full" text="Moonlight, đồ họa và runtime · chỉ đọc" open={()=>void run("bundle")}/>
+ <Nav icon={<LuActivity/>} title="Đọc benchmark" text="12 CSV mới nhất · ~/GameHub-Bench" open={()=>void run("bench")}/>
+ <Nav icon={<LuShieldCheck/>} title="So khớp SHA-256" text="Cặp file .sha256 mới nhất · ~/Downloads" open={()=>void run("hash")}/>
+ <Nav icon={<LuTrophy/>} title="Thử nhận cúp" text="Ba tình huống giả lập · không ghi dữ liệu" open={simulate}/>
+ </List>
+ {note&&<Text size={12} wrap>{note}</Text>}
+ {rows.map(r=><div key={r.name} style={{padding:10,marginTop:6,background:"#172636",borderRadius:8,overflowWrap:"anywhere"}}>
+ <Text size={12} bold wrap>{r.name}</Text>
+ <Text size={12} color={r.error||r.match===false?AMBER:GREEN} wrap>{r.error??(r.avg?`${r.avg} FPS · 1% thấp ${r.low} · ${r.samples} mẫu${r.peak?" · "+r.peak+"°C":""}`:r.match?"SHA-256 trùng":"Sai SHA-256 · không cài")}</Text>
+ </div>)}
+ <Head>{issues.length} mục cần xem</Head>
+ {!issues.length && <Text size={12} wrap>Chưa có cảnh báo save hay đồ họa trong dữ liệu đã quét.</Text>}
+ <List>
+ <Nav icon={<LuHeartPulse/>} title="Kiểm tra ứng dụng" open={()=>go({name:"health"})}/>
+ <Nav icon={<LuMonitorUp/>} title="Kết nối PC" open={()=>go({name:"remote"})}/>
+ <Nav icon={<LuHistory/>} title="Xem tải xuống" open={()=>go({name:"downloads"})}/>
+ </List>
+ <List>{issues.slice(0,limit).map(i=><Nav key={i.name+i.reason+JSON.stringify(i.page)} icon={<LuAlertTriangle/>} title={i.name} text={i.reason} color={AMBER} open={()=>go(i.page)}/>)}
+ {issues.length>limit && <Nav icon={<LuAlertTriangle/>} title={"Xem thêm · còn "+(issues.length-limit)} open={()=>more(limit+15)}/>}
+ <Nav icon={<LuHistory/>} title="Lịch sử save" open={()=>go({name:"timeline"})}/>
+ {state.settings.graphics!==false&&<Nav icon={<LuMonitorUp/>} title="Quét đồ họa" open={()=>go({name:"graphics"})}/>}</List>
+ </>
+}

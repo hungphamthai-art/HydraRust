@@ -81,7 +81,7 @@ export function linesOf(
   else if (!exe) add("File chạy", "bad", "Chưa chọn file .exe", "program");
   else if (seen && !seen.program) add("File chạy", "bad", `${file} không còn ở chỗ cũ. Ổ đĩa có thể đang tháo`, "program");
   else if (told?.role && !["game", "launcher"].includes(told.role)) add("File chạy", "bad", `${file} là file phụ, không phải game`, "program");
-  else if (told?.product && !told.belongs) add("File chạy", "bad", `${file} ghi tên “${told.product}”. Có thể nhầm game`, "program");
+  else if (told?.product && !told.belongs && !(game.steam === 1593500 && /^gow$/i.test(told.product) && /^gow\.exe$/i.test(file ?? ""))) add("File chạy", "bad", `${file} ghi tên “${told.product}”. Có thể nhầm game`, "program");
   else add("File chạy", "good", file ?? "Đúng");
   add("Trong Steam", steams || game.shortcut ? "good" : "bad", steams ? "Game của Steam" : game.shortcut ? "Đã thêm" : "Chưa thêm vào Steam", "program");
   if (game.steam || found.epic) add("Số của game", "good", [game.steam ? `Steam ${game.steam}` : "", found.epic ? "Epic đã khớp" : ""].filter(Boolean).join(", "));
@@ -100,13 +100,18 @@ export function linesOf(
     );
   }
   const saved = game.save;
-  if (saved?.localFiles) add("Save", "good", `${saved.localFiles} file, lưu ${ago(saved.localModifiedMs)}`);
+  const sample = seen?.files ?? [];
+  const likely = sample.filter(f=> f.bytes && !/(^|\/)(logs?|config|crashreportclient|krash|pbzcrashes|album|preferences|system|01realtimebackup)(\/|$)|\.(log|ini|jpg|png|vdf|upipelinecache|bak\d*|backup\d*)$|^(psouploadenv\.txt|profilesettings|player|settings\.celeste|savestoragemanifest.*\.json)$/i.test(f.file));
+  if (saved?.localFiles && sample.length && !likely.length) add("Save","none","Mẫu quét chỉ có file phụ. Chưa xác nhận tiến độ");
+  else if (saved?.localFiles) add("Save", "good", `${saved.localFiles} file được quản lý · cập nhật ${ago(saved.localModifiedMs)}`);
   else if (saved?.versions.length) add("Save", "bad", "Chỉ có trên Drive, máy này chưa có", "save");
   else add("Save", "bad", game.missing?.suggested.length ? "Thấy chỗ có vẻ đúng, cần bạn xác nhận" : "Chưa tìm thấy", game.missing ? "save" : undefined);
   if (seen?.registry) add("Registry", "none", `${seen.registry.values} mục game tự ghi${seen.registry.engine === "Unity" ? " (Unity PlayerPrefs)" : ""}`);
-  if (!found.connected) add("Đồng bộ", "bad", "Chưa kết nối Google Drive", "drive");
+  if (saved?.status === "ignored") add("Đồng bộ","none","Đang bỏ qua game này");
+  else if (!found.connected) add("Đồng bộ", "bad", "Chưa kết nối Google Drive", "drive");
   else if (saved && ["conflict", "needs-confirmation"].includes(saved.status)) add("Đồng bộ", "bad", "Save cần bạn chọn", "save");
-  else add("Đồng bộ", saved ? "good" : "none", saved ? (found.syncedMs ? `Lần cuối ${ago(found.syncedMs)}` : "Đã bật") : "Chưa có save để đồng bộ");
+  else if (saved && saved.status !== "synced") add("Đồng bộ", saved.status === "busy" ? "none" : "bad", ({"local-newer":"Máy có bản mới","cloud-newer":"Drive có bản mới","local-missing":"Thiếu bản trên máy","not-installed":"Chưa cài game",busy:"Đang xử lý",blocked:"Đã chặn đồng bộ"} as {[key:string]:string})[saved.status] ?? "Chưa xác nhận", "save");
+  else add("Đồng bộ",saved?"good":"none",saved?"Đã đồng bộ":"Chưa có save để đồng bộ");
   if (tried) {
     const count = Math.max(tried.list ?? 0, game.trophies?.complete ? game.trophies.total : 0);
     const without = tried.record === "without";
@@ -119,18 +124,19 @@ export function linesOf(
     const reached = game.trophies?.trophies.filter((one) => one.unlock && !one.hub && !one.own).length ?? 0;
     const locked = seen?.files.some((one) => one.kind === "locked");
     if (reached) add("Bằng chứng mở khóa", "good", `${reached} mục`);
-    else if (records?.some((one) => one.state === "empty")) add("Bằng chứng mở khóa", "none", "Có file ghi, chưa đạt mục nào");
+    else if (records?.some((one) => one.state === "empty")) add("Bằng chứng mở khóa", "none", "File hiện trống, chưa xác nhận cúp");
     else if (records?.some((one) => ["binary", "unknown", "large"].includes(one.state)))
       add("Bằng chứng mở khóa", "bad", "Có file ghi, chưa hỗ trợ định dạng này");
     else if (!without && beside && !beside.keepers.length && !steams)
-      add("Bằng chứng mở khóa", "bad", "Bản này không kèm bộ ghi thành tựu. Chỉ còn cách đọc từ save");
+      add("Bằng chứng mở khóa", "bad", "Chưa tìm thấy nguồn ghi cúp trong lần quét này");
+    else if (steams && !without) add("Bằng chứng mở khóa","none","Chưa nhận được cúp từ Steam");
     else if (!without) add("Bằng chứng mở khóa", "bad", "Chưa thấy file ghi thành tựu");
-    if (steams) add("Đọc từ save", "none", "Không cần, Steam ghi sẵn");
+    if (steams) add("Đọc từ save", "none", "Ưu tiên dữ liệu Steam");
     // it has them from elsewhere: that its save tells nothing is no trouble
     else if (reached && !tried.fromSave && !tried.epicMatched && !tried.matched) add("Đọc từ save", "none", "Không cần, đã có nguồn khác");
     else if (tried.fromSave || tried.epicMatched || tried.matched) add("Đọc từ save", "good", "Có bộ đọc cho game này");
     else if (tried.read) add("Đọc từ save", "bad", "Đọc được save, chưa có bộ đọc thành tựu");
-    else if (locked) add("Đọc từ save", "bad", "Save bị khóa hoặc nén kín, chưa đọc được");
+    else if (locked) add("Đọc từ save", "bad", "Chưa đọc được nội dung file");
     else if (saved?.localFiles) add("Đọc từ save", "bad", "Chưa hỗ trợ loại save này");
     const step = game.steam ? state.support[game.steam]?.step : undefined;
     if (step === "live") add("Nhận lúc đang chơi", "good", "Đã bật");

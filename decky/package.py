@@ -37,6 +37,7 @@ def main():
     for name in ("sync", "store", "torrent", "rclone", "manifest", "wine", "out"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--version")
+    parser.add_argument("--full", type=Path, help="Local unpacked Full package with bin/7zzs and bundled/")
     args = parser.parse_args()
     # a package once went out with last week's pages in it
     page = HERE / "dist/index.js"
@@ -54,6 +55,7 @@ def main():
         "package.json": (HERE / "package.json", 0o644),
         "main.py": (HERE / "main.py", 0o644),
         "py_modules/gamehub_graphics.py": (HERE / "py_modules/gamehub_graphics.py", 0o644),
+        "py_modules/gamehub_lab.py": (HERE / "py_modules/gamehub_lab.py", 0o644),
         "py_modules/gamehub_record.py": (HERE / "py_modules/gamehub_record.py", 0o644),
         "py_modules/gamehub_uplay.json": (HERE.parent / "crates/hydra-achievement-files/assets/uplay-steam.json", 0o644),
         "py_modules/gamehub_session.py": (HERE / "py_modules/gamehub_session.py", 0o644),
@@ -81,6 +83,22 @@ def main():
         "hydra_achievement_hook32.dll",
     ):
         files[f"live/{name}"] = (args.wine / name, 0o644)
+    if args.full:
+        import hashlib
+        folder = args.full / "bundled"
+        info = HERE / "BUNDLE.txt"
+        files["BUNDLE.txt"] = (info, 0o644)
+        files["bin/7zzs"] = (args.full / "bin/7zzs", 0o755)
+        for line in info.read_text().splitlines():
+            fields = line.split()
+            if len(fields) == 3 and re.fullmatch("[a-f0-9]{64}", fields[1]):
+                name, expected, _ = fields
+                local = folder / name
+                if local.is_symlink() or hashlib.sha256(local.read_bytes()).hexdigest() != expected:
+                    sys.exit(f"Invalid offline dependency: {name}")
+                files[f"bundled/{name}"] = (local, 0o755 if name.endswith(".AppImage") else 0o644)
+        if sum(k.startswith("bundled/") for k in files) != 8:
+            sys.exit("Incomplete Full catalogue")
     missing = [str(path) for path, _ in files.values() if not path.is_file()]
     if missing:
         sys.exit("missing: " + ", ".join(missing))

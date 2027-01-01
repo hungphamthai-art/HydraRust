@@ -63,10 +63,11 @@ export function judge(one: Facts): Verdict {
   }
   // reached in the game, a minute went by, and nothing came
   if (one.reachedMs) {
-    const written = !!one.fileMs && one.fileMs > one.reachedMs - 2 * MINUTES;
-    if (written && !one.readable) return { sure: "yes", title: "Game có ghi, app chưa đọc được", text: "File cúp đổi đúng lúc bạn đạt cúp, nhưng ở dạng app chưa hiểu.", advice: "Giữ bản này. Gửi file ghi lỗi để thêm cách đọc." };
+    const written = !!one.fileMs && one.fileMs >= one.reachedMs && one.fileMs <= one.reachedMs + 2 * MINUTES;
+    if (written && !one.readable) return { sure: "waiting", title: "File thay đổi, chưa đọc được cúp", text: "File cúp đổi đúng lúc bạn đạt cúp, nhưng ở dạng app chưa hiểu.", advice: "Giữ bản này. Gửi file ghi lỗi để thêm cách đọc." };
     if (written) return { sure: "likely", title: "Game vừa ghi file", text: "File cúp đổi đúng lúc bạn đạt cúp, app đang đọc.", advice: "Chờ một phút rồi bấm Kiểm tra lại." };
-    return { sure: "no", title: "Chắc chắn không ghi", text: "Bạn đã đạt cúp trong game mà không có gì được ghi.", advice: one.keeper && !one.list ? "Bật ghi cúp rồi thử lại một lần. Vẫn vậy thì đổi bản khác." : "Nên đổi bản khác." };
+    return { sure: "waiting", title: "Chưa thấy cúp mới", text: "Có thể game chỉ ghi khi thoát hoặc đang dùng hồ sơ khác.", advice: one.keeper && !one.list ? "Bật ghi cúp rồi thử lại." : "Thoát game, kiểm tra đúng tài khoản rồi quét lại." };
+
   }
   if (!one.keeper) {
     return (one.playedMs ?? 0) >= 10 * MINUTES

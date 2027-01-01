@@ -16,7 +16,7 @@ import { Styles } from "./theme";
 /** What more than one page needs to say or do about a game. */
 
 export type Page =
-  | { name: "health" | "remote" | "home" | "library" | "discover" | "downloads" | "sources" | "tools" | "saves" | "viet" | "files" | "timeline" | "trophies" | "stats" | "clean" | "notices" | "settings" | "reads" | "trophy-tools" | "marks" | "graphics" | "packages" | "record" }
+  | { name: "lab" | "health" | "remote" | "home" | "library" | "discover" | "downloads" | "sources" | "tools" | "saves" | "viet" | "files" | "timeline" | "trophies" | "stats" | "clean" | "notices" | "settings" | "reads" | "trophy-tools" | "marks" | "graphics" | "packages" | "record" }
   | { name: "game" | "game-trophies" | "game-timeline" | "game-download" | "game-files" | "graphics-game" | "conflict"; key: string };
 export type Go = (page: Page) => void;
 /** Which part of the settings opens next. */

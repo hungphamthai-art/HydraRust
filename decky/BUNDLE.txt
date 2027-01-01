@@ -1,0 +1,13 @@
+Game Hub Full • GPD WIN 5 • Optional local dependencies
+Moonlight Qt 6.2.0, unmodified Linux AppImage, GPL-3.0. Source and releases
+https://github.com/moonlight-stream/moonlight-qt/tree/v6.2.0
+https://github.com/moonlight-stream/moonlight-qt/releases/tag/v6.2.0
+The original packages and their respective licenses are retained.
+OptiScaler_v10.0.1-pre1_20261231_248994c9.7z b242b9df1a7311bacdc3f0bac102183c1e515133ce45fb84ef038be9a38427c0 https://github.com/optiscaler/OptiScaler-nightly/releases/download/nightly-20261231/OptiScaler_v10.0.1-pre1_20261231_248994c9.7z
+MFGUnlocker-v1.8.2.zip b8cd74e4aed75478e0a93e81e66c26fcb3e4ee22ea4533e3d95df4b2f16c1a35 https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.8.2/MFGUnlocker-v1.8.2.zip
+OptiPatcher_rolling.asi 88b9e1be3559737cd205fdf5f2c8550cf1923fb1def4c603e5bf03c3e84131b1 https://github.com/xXJSONDeruloXx/OptiScaler-Bleeding-Edge/releases/download/bins-for-optipatcher-rolling/OptiPatcher_rolling.asi
+MAKO-Decky-v5.9.0.zip 0447f2e9ec15a5cdbd6cf45edadbeb566132d9f8ef9c05c9db1a7876c555baca https://github.com/eugeniosegala/MAKO/releases/download/plugin-v5.9.0/MAKO-Decky-v5.9.0.zip
+vc_redist.x64.exe cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b https://aka.ms/vs/17/release/vc_redist.x64.exe
+vc_redist.x86.exe 0c09f2611660441084ce0df425c51c11e147e6447963c3690f97e0b25c55ed64 https://aka.ms/vs/17/release/vc_redist.x86.exe
+directx_Jun2010_redist.exe 053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe
+Moonlight-6.2.0-x86_64.AppImage 787b0dcbd42ae90620e76fb8d77d7c441ba6473a91c2d7fc3a0fc2466f992437 https://github.com/moonlight-stream/moonlight-qt/releases/tag/v6.2.0

@@ -89,6 +89,7 @@ interface Left {
   undone: { installId: string; app: number; oldOptions: string; newOptions: string }[];
 }
 
+const exportMako = callable<[], {name?:string; error?:string}>("export_mako");
 const getState = callable<[], Refused & { packages?: Pack[]; left?: Left }>("graphics_state");
 const scanAll = callable<[games: object[]], { jobId: string; total: number }>("graphics_scan");
 const cancelScan = callable<[job: string], void>("graphics_cancel");
@@ -143,7 +144,8 @@ export const REASON: Record<string, string> = {
   OLD_LOG: "Log cũ hơn lần cài này. Chạy game một lần rồi xác minh lại.",
   FG_OFF: "Frame Gen đang tắt, chỉ dùng nâng ảnh.",
   FG_NOT_SEEN: "Log chưa cho thấy Frame Generation chạy. Trong game phải bật Frame Generation, và chọn DLSS nếu nguồn là DLSS.",
-  MULTIPLIER_UNPROVEN: "Frame Generation có chạy nhưng chưa đạt mức nhân đã chọn.",
+  MULTIPLIER_UNPROVEN: "Đã bật XeFG. Log chưa xác nhận đúng hệ số đã chọn.",
+  FSR_UNPROVEN: "Đã xác nhận hệ số XeFG. Chưa thấy FSR 4 khởi tạo thành công trong cùng phiên.",
   FILES_GONE: "Thiếu file đã cài, có thể game vừa cập nhật. Hoàn tác rồi cài lại.",
   SEE_MAKO_STATUS: "Xem Live Status trong plugin MAKO khi game đang chạy.",
 };
@@ -435,15 +437,22 @@ export function Packages() {
       ) : (
         lacks.length > 0 && (
           <Button main icon={<LuDownload />} open={download}>
-            Tải tự động, {size(lacks.reduce((sum, one) => sum + one.size, 0))}
+            Chuẩn bị gói, {size(lacks.reduce((sum, one) => sum + one.size, 0))}
           </Button>
         )
       )}
+      <Button disabled={working || !!now} icon={<LuPackage />} open={async () => {
+        setWorking(true);
+        try {
+          const answer = await exportMako();
+          say("MAKO",answer.error || "Đã có " + answer.name + " trong Downloads. Cài bằng Decky → Developer → Install from ZIP.");
+        } catch { say("MAKO","Chưa xuất được gói."); } finally { setWorking(false); }
+      }}>Xuất MAKO vào Downloads</Button>
       <Button disabled={working || !!now} icon={<LuFolderOpen />} open={take}>
         {working ? "Đang kiểm tra và giải nén" : "Nhập từ file ZIP có sẵn"}
       </Button>
       <Text size={12} color={SUB} wrap>
-        Tải từ trang của chính tác giả. File tải hay file nhập đều được đối chiếu mã SHA-256 trước khi dùng.
+        Ưu tiên gói đi kèm, kiểm tra SHA-256 trước khi dùng. Chỉ tải nếu thiếu file.
       </Text>
       {!packs && <Empty>Đang xem</Empty>}
       <List>
@@ -702,7 +711,7 @@ export function GraphicsGame({ game, go }: { game: Whole; go: Go }) {
             <Line1 gap={6} style={{ height: "21px", overflow: "hidden" }}>
               <Tag>{!off ? words(profile) : { dx12: "DX12", "dx12?": "DX12?", dx11: "DX11", vulkan: "Vulkan" }[seen.apiSeen ?? ""] ?? "Chưa rõ DX"}</Tag>
               {off ? (
-                <Tag icon={<LuPackage />} color={seen.packages.optiscaler ? FINE : undefined}>{seen.packages.optiscaler ? "Đủ gói" : "Tự tải khi cài"}</Tag>
+                <Tag icon={<LuPackage />} color={seen.packages.optiscaler ? FINE : undefined}>{seen.packages.optiscaler ? "Đủ gói" : "Chưa chuẩn bị"}</Tag>
               ) : (
                 <Tag icon={profile.status === "active-verified" ? <LuCheck /> : <LuAlertTriangle />} color={profile.status === "active-verified" ? FINE : WARN}>{status}</Tag>
               )}
@@ -738,12 +747,20 @@ export function GraphicsGame({ game, go }: { game: Whole; go: Go }) {
         )}
         {tab === "main" && off && (
           <>
+            <Box>
+              <T size={12.5} bold>GPD WIN 5 · Chọn nhanh</T>
+              <Choice value={branch === "mako" ? "m" : sr === "fsr4" ? String(times) : ""} options={[["2","FSR4 ×2"],["3","FSR4 ×3"],["4","×4 thử"],["m","MAKO"]]} change={(v) => {
+                setBranch(v === "m" ? "mako" : "dx12");
+                if (v !== "m") { setSr("fsr4"); setTimes(Number(v)); }
+              }} />
+              <T size={11} color={DIM}>{branch === "mako" ? "Game thường · dùng renderer riêng" : "XeFG · xem điều kiện trước khi cài"}</T>
+            </Box>
             <Box style={{ borderColor: "var(--gh-accent)", background: "var(--gh-soft)", paddingBottom: "10px" }}>
               <Line1 gap={6}>
                 <Icon size={15} color="var(--gh-accent)"><LuZap /></Icon>
                 <T size={12.5} bold={700} style={{ flex: 1 }}>Frame Gen</T>
                 <T size={10.5} color={branch === "mako" ? (seen.makoReady ? DIM : WARN) : old || times > 3 ? WARN : DIM}>
-                  {branch === "mako" ? (seen.makoReady ? "Mức Balanced" : "Cần cài plugin MAKO") : old ? "Cần DX12, hãy chọn MAKO" : times > 3 ? "Trễ hơn, nên có 60 FPS gốc" : times === 3 ? "×3 đã chạy trên GPD WIN 5" : "Ít trễ nhất"}
+                  {branch === "mako" ? (seen.makoReady ? "Mức Balanced" : "Cần cài plugin MAKO") : old ? "Cần DX12, hãy chọn MAKO" : times > 3 ? "Trễ hơn, nên có 60 FPS gốc" : times === 3 ? "×3 · cần kiểm tra sau khi chơi" : "Ít trễ nhất"}
                 </T>
               </Line1>
               <Choice value={branch === "mako" ? "mako" : String(times)} options={[...TIMES.slice(1), ["mako", "MAKO"]]} change={(one) => { setBranch(one === "mako" ? "mako" : "dx12"); if (one !== "mako") setTimes(Number(one)); }} />

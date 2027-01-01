@@ -37,6 +37,7 @@ import decky
 # Decky adds this folder itself; a test, or another loader, may not
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "py_modules"))
 import gamehub_facts as facts  # noqa: E402
+import gamehub_lab
 import gamehub_graphics as graphics  # noqa: E402
 import gamehub_pc as pc  # noqa: E402
 import gamehub_record as record  # noqa: E402
@@ -713,6 +714,7 @@ class Plugin:
         self.playing = None
         self.bin = self._programs()
         self.graphics = graphics.Graphics(decky.DECKY_USER_HOME, os.path.join(self.bin, "7zzs"))
+        self.graphics.bundle = os.path.join(decky.DECKY_PLUGIN_DIR,"bundled")
         self.graphics_lock = asyncio.Lock()
         self.beside_known = {}
         self.numbers = facts.Numbers()
@@ -723,6 +725,8 @@ class Plugin:
         self.watch_since = 0
         self.rest_lock = asyncio.Lock()
         self.remote = remote.Remote(decky.DECKY_USER_HOME, self._environment())
+        with contextlib.suppress(OSError):
+            self.remote.bundled = await asyncio.to_thread(remote.bundled_client, os.path.join(decky.DECKY_PLUGIN_DIR,"bundled",remote.MOON),self.remote.folder)
         self.remote_lock = asyncio.Lock()
         self.pc = pc.Pc(decky.DECKY_USER_HOME, self.remote.places, self._device_key)
         self.rest = rest.Rest(os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "screen.json"))
@@ -2285,6 +2289,32 @@ class Plugin:
             decky.logger.error("graphics: %r", error)
             return {"error": "DISK", "detail": type(error).__name__}
 
+    def _verify_bundle(self):
+        hashes = {**BROUGHT, remote.MOON: remote.MOON_HASH}
+        hashes.update({item["file"]:item["sha256"] for item in graphics.CATALOGUE.values()})
+        result = []
+        for name, digest in hashes.items():
+            path = os.path.join(decky.DECKY_PLUGIN_DIR, "bundled", name)
+            try:
+                if os.path.islink(path) or not os.path.isfile(path):
+                    result.append({"name": name, "error": "Không có trong bản cài"})
+                else:
+                    result.append({"name": name, "match": self._hash(path) == digest})
+            except OSError:
+                result.append({"name": name, "error": "Không đọc được file"})
+        return result
+
+    async def lab_read(self, mode: str):
+        if mode not in ("bench","hash","bundle") or getattr(self, "_lab_busy", False):
+            return []
+        self._lab_busy = True
+        try:
+            if mode == "bundle":
+                return await asyncio.to_thread(self._verify_bundle)
+            return await asyncio.to_thread(gamehub_lab.inspect, decky.DECKY_USER_HOME, mode)
+        finally:
+            self._lab_busy = False
+
     async def graphics_state(self):
         left, self.graphics_left = self.graphics_left, {"waiting": self.graphics_left["waiting"], "undone": []}
         packages = await self._graphics(self.graphics.list_packages, lock=False)
@@ -2315,6 +2345,32 @@ class Plugin:
     async def graphics_cancel(self, job: str):
         if one := self.graphics_jobs.get(job):
             one["gone"] = True
+
+    async def export_mako(self):
+        def export():
+            info=graphics.CATALOGUE["mako"]
+            src=os.path.join(decky.DECKY_PLUGIN_DIR,"bundled",info["file"])
+            folder=os.path.join(decky.DECKY_USER_HOME,"Downloads")
+            os.makedirs(folder,exist_ok=True)
+            dest=os.path.join(folder,info["file"])
+            with tempfile.NamedTemporaryFile(dir=folder,delete=False) as tmp:
+                name=tmp.name
+            try:
+                shutil.copyfile(src,name)
+                if self._hash(name)!=info["sha256"]:
+                    return {"error":"Sai mã kiểm tra MAKO"}
+                try:
+                    os.link(name,dest)
+                except FileExistsError:
+                    if os.path.islink(dest) or not os.path.isfile(dest) or self._hash(dest)!=info["sha256"]:
+                        return {"error":"Trùng tên trong Downloads. Hãy đổi tên file cũ."}
+                return {"name":info["file"]}
+            finally:
+                os.unlink(name)
+        try:
+            return await asyncio.to_thread(export)
+        except OSError:
+            return {"error":"Không thể xuất MAKO. Kiểm tra dung lượng và thư mục Downloads."}
 
     async def graphics_import(self, path: str):
         """GameHub-Graphics.zip, GameHub-Runtime.zip, or one package."""
@@ -2680,7 +2736,21 @@ class Plugin:
                     continue
                 _, address, options, known = MICROSOFT[id_]
                 file = os.path.join(own, address.rsplit("/", 1)[1])
-                if not os.path.isfile(file) or (known and self._hash(file) != known):
+                bundled=os.path.join(getattr(decky,"DECKY_PLUGIN_DIR","/nonexistent"),"bundled",os.path.basename(file))
+                if os.path.isfile(bundled):
+                    expected=BROUGHT[os.path.basename(file)]
+                    if self._hash(bundled)!=expected:
+                        raise ValueError("bundled runtime damaged")
+                    if not os.path.isfile(file) or self._hash(file)!=expected:
+                        with tempfile.NamedTemporaryFile(dir=own,delete=False) as temp:
+                            name=temp.name
+                        try:
+                            shutil.copyfile(bundled,name)
+                            os.replace(name,file)
+                        finally:
+                            with contextlib.suppress(FileNotFoundError):
+                                os.unlink(name)
+                elif not os.path.isfile(file) or (known and self._hash(file) != known):
                     self._bring(address, file, known)
                 rows.append((file, options))
                 if id_ == "dx9":

@@ -34,6 +34,7 @@ export function Tools({ go }: { go: Go }) {
         <Nav icon={<LuGem />} color={AMBER} title="Dấu ấn" text="Thử thách trên toàn bộ sưu tập" open={() => go({ name: "marks" })} />
       </List>
       <List>
+        <Nav icon={<LuStethoscope />} title="Game Doctor" text="Benchmark, SHA-256, thử cúp" open={() => go({name:"lab"})} />
         <Nav icon={<LuStethoscope />} color={GREEN} title="Chẩn đoán tất cả game" text="Kiểm tra và gửi báo cáo lên Drive" open={openAllDiagnosis} />
         <Nav icon={<LuRefreshCw />} title="Nguồn đọc thành tựu" text="Game nào đọc được, sao lưu thành tựu" open={() => go({ name: "trophy-tools" })} />
       </List>

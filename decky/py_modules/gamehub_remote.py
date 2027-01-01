@@ -30,6 +30,30 @@ WAIT = 2.5
 SHORTCUT = "Game Hub: Remote PC"
 
 
+MOON = "Moonlight-6.2.0-x86_64.AppImage"
+MOON_HASH = "787b0dcbd42ae90620e76fb8d77d7c441ba6473a91c2d7fc3a0fc2466f992437"
+
+def bundled_client(path, folder):
+    """Prefer the packaged executable. Restore its execute bit via a private copy if needed."""
+    import tempfile
+    with open(path,"rb") as f:
+        if hashlib.file_digest(f,"sha256").hexdigest()!=MOON_HASH:
+            return None
+    if os.access(path,os.X_OK):
+        return path
+    os.makedirs(folder,mode=0o700,exist_ok=True)
+    target=os.path.join(folder,MOON)
+    with tempfile.NamedTemporaryFile(dir=folder,delete=False) as tmp:
+        name=tmp.name
+    try:
+        shutil.copyfile(path,name)
+        os.chmod(name,0o700)
+        os.replace(name,target)
+        return target
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name)
+
 def clients(home):
     """Every Moonlight there is here, with where it keeps its hosts."""
     out = []
@@ -360,7 +384,7 @@ def apps(run, uuid, env):
     """Asks the PC, through Moonlight, what it offers. Opens no window."""
     told = [*run[:2], "--env=QT_QPA_PLATFORM=offscreen", *run[2:]] if run[0].endswith("flatpak") else run
     try:
-        done = subprocess.run([*told, "list", uuid, "--csv"], capture_output=True, text=True, timeout=40, env={**env, "QT_QPA_PLATFORM": "offscreen"})
+        done = subprocess.run([*told, "list", uuid, "--csv"], capture_output=True, text=True, timeout=40, env={**env, "QT_QPA_PLATFORM": "xcb" if "--appimage-extract-and-run" in run else "offscreen"})
     except (OSError, subprocess.SubprocessError) as error:
         return {"error": type(error).__name__}
     rows = list(csv.reader(io.StringIO(done.stdout), skipinitialspace=True))
@@ -376,6 +400,7 @@ class Remote:
 
     def __init__(self, home, env):
         self.home, self.env = home, env
+        self.bundled = None
         self.file = os.path.join(home, ".config/gamehub/remote.json")
         self.folder = os.path.join(home, ".local/share/gamehub/remote")
         self.net, self.net_at = None, 0.0
@@ -402,6 +427,10 @@ class Remote:
     def client(self):
         """The Moonlight that has a PC, else the first one there is."""
         found = clients(self.home)
+        if self.bundled and os.access(self.bundled, os.X_OK):
+            # Keep existing paired clients and put the bundled copy before arbitrary downloads.
+            index = next((i for i,c in enumerate(found) if c["kind"]=="appimage"),len(found))
+            found.insert(index,{"kind":"bundled","run":["/usr/bin/env","QT_QPA_PLATFORM=xcb",self.bundled,"--appimage-extract-and-run"],"conf":os.path.join(self.home,".config",CONF)})
         return next((one for one in found if hosts(one["conf"])), found[0] if found else None)
 
     def host(self, uuid):
