@@ -457,6 +457,43 @@ impl SettingsPage {
         }
         // settings-context-panel__group: h3, the description, the button
         if cfg!(windows) {
+            if let Some(root) = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("Offline")))
+                .filter(|d| d.is_dir())
+            {
+                let mut panel =
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .map(super::group_box)
+                        .child(group_title(SharedString::from("Game Hub Full")))
+                        .child(div().text_color(hex(theme::BODY)).child(
+                            "Mở thư mục để chọn bộ cài. Nếu đã dùng được, bạn có thể bỏ qua.",
+                        ));
+                for (id, name, label) in [
+                    ("full-remote", "Remote", "Sunshine · Kết nối PC với GPD"),
+                    ("full-runtime", "Runtime", "Visual C++ và DirectX"),
+                    ("full-graphics", "Graphics", "OptiScaler và công cụ đồ họa"),
+                ] {
+                    let folder = root.join(name);
+                    panel = panel.child(
+                        div().flex().child(
+                            button(id, ButtonTheme::Outline)
+                                .label(label)
+                                .disabled(!folder.is_dir())
+                                .on_click(move |_, _, _| {
+                                    let path = folder.clone();
+                                    std::thread::spawn(move || {
+                                        hydra_launch::open_folder(&path.to_string_lossy());
+                                    });
+                                }),
+                        ),
+                    );
+                }
+                out = out.child(panel);
+            }
             let installing = self.compat.installing;
             out = out.child(
                 div()

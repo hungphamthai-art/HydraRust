@@ -748,9 +748,7 @@ pub fn learn(game: String, system: String, version: String) {
     let Some(shared) = SHARED.get() else { return };
     let now = view();
     if now.work.is_some() || now.learning.is_some() || now.finding.is_some() {
-        ui_thread::invoke(|cx| {
-            toast::warning("Chờ đồng bộ xong và đóng lượt dò cũ trước.".into(), cx)
-        });
+        ui_thread::invoke(|cx| toast::warning("Chờ đồng bộ xong và đóng lượt dò cũ trước.", cx));
         return;
     }
     if let Err(e) = write_json(&shared.folder.join("settings.json"), &json!({"auto":false})) {
@@ -1221,7 +1219,7 @@ pub fn share(game: String) {
 
 pub fn set_auto(auto: bool) {
     if auto && view().learning.is_some() {
-        ui_thread::invoke(|cx| toast::warning("Hãy kết thúc học vị trí save trước.".into(), cx));
+        ui_thread::invoke(|cx| toast::warning("Hãy kết thúc học vị trí save trước.", cx));
         return;
     }
     let Some(shared) = SHARED.get() else {
