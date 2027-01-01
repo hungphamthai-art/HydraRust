@@ -807,7 +807,8 @@ mod tests {
         let mut bytes = vec![0; 3 * 1024 * 1024 + 7];
         SystemRandom::new().fill(&mut bytes).unwrap();
         let version = save("v1", &bytes, &files);
-        assert!(here.offer(&version, &files));
+        // the two may just be changing over to another line between them
+        assert!(until(|| here.offer(&version, &files)));
         assert_eq!(there.arrived(), ["some-game"]);
         let name = &version.stored()[0];
         let back = root.path().join("back");

@@ -383,7 +383,11 @@ mod tests {
         let nobody = of(&folder, None, "Who", None);
         assert_eq!((nobody.len(), nobody[0].sign), (1, Sign::Bad));
 
-        // its first achievement
+        // its first achievement: only there the folders of Windows are in a
+        // prefix, on Windows itself they are the user's own
+        if cfg!(windows) {
+            return;
+        }
         let file = prefix.join("drive_c/users/Public/Documents/Steam/RUNE/11/achievements.ini");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "[A]\nAchieved=1\nUnlockTime=1700000000\n").unwrap();
