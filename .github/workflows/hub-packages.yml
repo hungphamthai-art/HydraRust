@@ -94,15 +94,23 @@ jobs:
           Expand-Archive $zip.FullName "$env:RUNNER_TEMP\app"
           $exe = Get-ChildItem "$env:RUNNER_TEMP\app" -Recurse -Filter "Game Hub.exe" | Select-Object -First 1
           $env:APPDATA = "$env:RUNNER_TEMP\data"; New-Item -ItemType Directory $env:APPDATA | Out-Null
-          $one = Start-Process $exe.FullName -WorkingDirectory $exe.DirectoryName -PassThru
-          Start-Sleep 40
-          $one.Refresh()
-          "ended: $($one.HasExited) code: $($one.ExitCode) window: '$($one.MainWindowTitle)' memory: $($one.WorkingSet64)"
-          Get-ChildItem $env:APPDATA -Recurse -File | Select-Object -First 40 -ExpandProperty FullName
-          Get-ChildItem $env:APPDATA -Recurse -Filter *.log* | ForEach-Object { Get-Content $_.FullName -Tail 40 }
-          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001; StartTime = (Get-Date).AddMinutes(-3) } -ErrorAction SilentlyContinue | Select-Object -First 2 -ExpandProperty Message
-          if ($one.HasExited) { throw "Game Hub ended by itself" }
-          Stop-Process $one -Force
+          # the first page, and the two that are the hub's own: one that
+          # breaks ends the program, and only that of the PC's door opens it
+          foreach ($path in "", "/trophies", "/remote") {
+            $words = @("--locale", "vi"); if ($path) { $words += @("--path", $path) }
+            $one = Start-Process $exe.FullName -ArgumentList $words -WorkingDirectory $exe.DirectoryName -PassThru
+            Start-Sleep 30
+            $one.Refresh()
+            $door = [bool](Get-NetTCPConnection -State Listen -LocalPort 48123 -ErrorAction SilentlyContinue)
+            "page '$path' ended: $($one.HasExited) code: $($one.ExitCode) window: '$($one.MainWindowTitle)' memory: $($one.WorkingSet64) door: $door"
+            if ($one.HasExited) {
+              Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001; StartTime = (Get-Date).AddMinutes(-3) } -ErrorAction SilentlyContinue | Select-Object -First 2 -ExpandProperty Message
+              throw "Game Hub ended by itself"
+            }
+            if (($path -eq "/remote") -ne $door) { throw "the door for other devices is not as it should be" }
+            Stop-Process $one -Force
+            Start-Sleep 5
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gamehub-windows-x64
