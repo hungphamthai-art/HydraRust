@@ -146,6 +146,16 @@ fn change(how: impl FnOnce(&mut Desk) + Send + 'static) {
     });
 }
 
+fn open_door() {
+    std::thread::spawn(|| {
+        if let Some(remote) = remote::get() {
+            remote.open();
+            remote.pairing().open = true;
+        }
+        ui_thread::invoke(changed);
+    });
+}
+
 impl RemotePage {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let weak = cx.entity().downgrade();
@@ -166,13 +176,7 @@ impl RemotePage {
     /// The page is shown: from now on a new device may ask, until it is left.
     pub fn on_enter(&mut self, cx: &mut Context<Self>) {
         self.drawn = Instant::now();
-        std::thread::spawn(|| {
-            if let Some(remote) = remote::get() {
-                remote.open();
-                remote.pairing().open = true;
-            }
-            ui_thread::invoke(changed);
-        });
+        open_door();
         if self.wake.is_none() {
             let weak = cx.entity().downgrade();
             ui_thread::spawn(
@@ -224,6 +228,10 @@ impl RemotePage {
 
     /// Whether a device waits for its digits.
     fn look(&mut self, cx: &mut Context<Self>) {
+        // the page can be there before the rest of the app has started
+        if remote::get().is_some_and(|r| !r.pairing().open) {
+            open_door();
+        }
         let waiting = remote::get()
             .and_then(|r| r.pairing().waiting().map(|(name, ..)| name.to_string()));
         if waiting.is_none() {
