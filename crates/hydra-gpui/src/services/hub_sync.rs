@@ -1320,6 +1320,23 @@ pub fn disconnect() {
 
 /// The engine's messages are English codes; the user reads these.
 pub fn explain(error: &str) -> gpui::SharedString {
+    if error.contains("rclone: drive-auth") {
+        return "Phiên Google đã hết hạn hoặc bị thu hồi. Đăng nhập lại bằng đúng tài khoản và ứng dụng Google cũ.".into();
+    }
+    if error.contains("rclone: drive-quota") {
+        return "Google Drive đã hết dung lượng. Giải phóng chỗ rồi thử lại.".into();
+    }
+    if error.contains("rclone: drive-rate") {
+        return "Google đang giới hạn số yêu cầu. Đợi vài phút rồi thử lại.".into();
+    }
+    if error.contains("rclone: drive-permission") {
+        return "Google từ chối truy cập. Kiểm tra quyền và Drive API của ứng dụng đang dùng."
+            .into();
+    }
+    if error.contains("rclone: drive-network") {
+        return "Không kết nối được với Google. Kiểm tra mạng và thử lại.".into();
+    }
+
     let key = if error.starts_with("not-connected") {
         "error_not_connected"
     } else if error == "broken-save" {

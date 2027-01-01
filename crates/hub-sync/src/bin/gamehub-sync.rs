@@ -806,6 +806,27 @@ fn run(app: &mut App) -> Result<()> {
         }
         ["take-back", game, backup] => app.session.take_back(game, backup),
         ["ignore", game] => app.session.link(game, false),
+        ["drive-check"] => {
+            let store = app.session.open_store()?;
+            let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let src = tmp.path().join("upload");
+            let dst = tmp.path().join("readback");
+            std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&dst).map_err(|e| e.to_string())?;
+            let name = format!("{}.json", uuid::Uuid::new_v4());
+            let data = json!({"check":uuid::Uuid::new_v4().to_string()}).to_string();
+            std::fs::write(src.join(&name), &data).map_err(|e| e.to_string())?;
+            store.push_new(&src, "diagnostics")?;
+            let result = store.fetch("diagnostics", std::slice::from_ref(&name), &dst);
+            let verified = std::fs::read_to_string(dst.join(&name)).is_ok_and(|v| v == data);
+            let cleaned = store.remove(&format!("diagnostics/{name}")).is_ok();
+            result?;
+            if !verified {
+                return Err("drive-readback".into());
+            }
+            println!("{}", json!({"verified":true,"cleaned":cleaned}));
+            Ok(())
+        }
         ["connect"] => app.connect(None),
         ["connect", file] => app.connect(Some(file)),
         ["watch"] => app.watch(),

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { LuHeartPulse, LuActivity, LuShieldCheck, LuTrophy, LuAlertTriangle, LuHistory, LuMonitorUp } from "react-icons/lu";
+import { explain } from "./shared";
 import { callable } from "./calls";
 import { games,state } from "./data";
 import { judge } from "./verdict";
@@ -7,6 +8,7 @@ import { Head, List, Nav, Text, GREEN, AMBER } from "./kit";
 import type { Go,Page } from "./parts";
 
 type Row={name:string;avg?:number;low?:number;peak?:number;samples?:number;match?:boolean;error?:string};
+const driveTest=callable<[],{verified?:boolean;cleaned?:boolean;error?:string}>("test_drive");
 const inspect=callable<[mode:string],Row[]>("lab_read");
 export function Lab({go}:{go:Go}){
  const [note,set]=useState(""),[rows,show]=useState<Row[]>([]),[busy,lock]=useState(false);
@@ -20,6 +22,17 @@ export function Lab({go}:{go:Go}){
    if(profile && ["pending","moved","installed-unverified"].includes(profile.status) && state.settings.graphics!==false)
     issues.push({name:g.title,reason:profile.status==="pending"?"Cài đặt dang dở":profile.status==="moved"?"Đã đổi thư mục":"Chưa xác minh đồ họa",page:{name:"graphics-game",key}});
  }
+ async function checkDrive(){
+  if(busy)return;
+  lock(true);show([]);set("Đang tải tệp thử lên Drive rồi đọc lại…");
+  try {
+   const r=await driveTest();
+   set(r.error ? explain(r.error) : !r.verified ? "Chưa xác minh được. Kiểm tra phiên bản app." :
+    r.cleaned ? "Drive đã tải lên, đọc lại đúng và xóa tệp thử. Save của bạn được giữ nguyên." :
+    "Đọc lại đúng. Tệp thử vẫn còn trong GameHub/diagnostics.");
+  } catch {set("Chưa nhận được kết quả từ Drive. Kiểm tra kết nối.");}
+  finally {lock(false);}
+ }
  async function run(mode:string){
   if(busy)return;
   lock(true);show([]);set("Đang đọc trên máy…");
@@ -27,19 +40,22 @@ export function Lab({go}:{go:Go}){
   catch{set("Không đọc được. Kiểm tra quyền truy cập thư mục.");}finally{lock(false);}
  }
  const simulate=()=>{
+  if(busy)return;
   const base={received:0,readable:true,list:true,keeper:"RUNE",ground:{prefix:true,writable:true,free:1e9}};
   const results=[judge({...base,reachedMs:Date.now()-120000}),judge({...base,received:1}),judge({...base,ground:{prefix:true,writable:false}})];
   set("Mô phỏng · "+results.map(x=>x.title).join(" / "));show([]);
  };
  return <>
  <Head>Game Doctor · {list.length} game</Head>
+ {note&&<Text size={12} wrap>{note}</Text>}
  <List>
+ <Nav icon={<LuShieldCheck/>} title="Thử Google Drive" text="Gửi, đọc lại và xóa tệp thử" open={()=>void checkDrive()}/>
  <Nav icon={<LuShieldCheck/>} title="Kiểm tra gói Full" text="Moonlight, đồ họa và runtime · chỉ đọc" open={()=>void run("bundle")}/>
  <Nav icon={<LuActivity/>} title="Đọc benchmark" text="12 CSV mới nhất · ~/GameHub-Bench" open={()=>void run("bench")}/>
  <Nav icon={<LuShieldCheck/>} title="So khớp SHA-256" text="Cặp file .sha256 mới nhất · ~/Downloads" open={()=>void run("hash")}/>
  <Nav icon={<LuTrophy/>} title="Thử nhận cúp" text="Ba tình huống giả lập · không ghi dữ liệu" open={simulate}/>
  </List>
- {note&&<Text size={12} wrap>{note}</Text>}
+
  {rows.map(r=><div key={r.name} style={{padding:10,marginTop:6,background:"#172636",borderRadius:8,overflowWrap:"anywhere"}}>
  <Text size={12} bold wrap>{r.name}</Text>
  <Text size={12} color={r.error||r.match===false?AMBER:GREEN} wrap>{r.error??(r.avg?`${r.avg} FPS · 1% thấp ${r.low} · ${r.samples} mẫu${r.peak?" · "+r.peak+"°C":""}`:r.match?"SHA-256 trùng":"Sai SHA-256 · không cài")}</Text>

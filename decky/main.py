@@ -795,12 +795,15 @@ class Plugin:
         and the plugin folder can't be changed."""
         packed = os.path.join(decky.DECKY_PLUGIN_DIR, "bin")
         runnable = [os.path.join(packed, name) for name in PROGRAMS[:4]]
-        if all(os.access(path, os.X_OK) for path in runnable):
+        if all(os.path.isfile(path) and os.access(path, os.X_OK) for path in runnable):
             return packed
         own = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "bin")
         os.makedirs(own, exist_ok=True)
         for name in PROGRAMS:
             source, target = os.path.join(packed, name), os.path.join(own, name)
+            if not os.path.isfile(source):
+                decky.logger.warning("Game Hub missing component: %s", name)
+                continue
             shutil.copyfile(source, target + ".new")
             os.chmod(target + ".new", stat.S_IRWXU)
             os.replace(target + ".new", target)
@@ -851,7 +854,10 @@ class Plugin:
         for _ in range(BUSY_RETRIES):
             if getattr(self, "learning", None) and args[0] in ("sync","choose","choose-into","folders","copy","carry","take-back","share","confirm","ignore","import","repair","clean"):
                 return {"error":"Kết thúc học vị trí save trước khi thay đổi dữ liệu."}
-            process = await self._start(*args)
+            try:
+                process = await self._start(*args)
+            except OSError:
+                return {"error": "missing-sync"}
             try:
                 output, _ = await asyncio.wait_for(process.communicate(), seconds)
             except asyncio.TimeoutError:
@@ -2304,6 +2310,19 @@ class Plugin:
                 result.append({"name": name, "error": "Không đọc được file"})
         return result
 
+    async def test_drive(self):
+        if getattr(self, "_drive_testing", False):
+            return {"error": "busy: drive"}
+        self._drive_testing = True
+        try:
+            if not os.access(os.path.join(self.bin, "rclone"), os.X_OK):
+                return {"error": "missing-rclone"}
+            return await self._run("drive-check", seconds=180)
+        except OSError:
+            return {"error": "missing-sync"}
+        finally:
+            self._drive_testing = False
+
     async def lab_read(self, mode: str):
         if mode not in ("bench","hash","bundle") or getattr(self, "_lab_busy", False):
             return []
@@ -3011,7 +3030,9 @@ class Plugin:
         """After a choice about a few games only those are looked at again."""
         if not answer.get("error"):
             for game in games:
-                await self._run("sync", game, seconds=SYNC_SECONDS)
+                result = await self._run("sync", game, seconds=SYNC_SECONDS)
+                if result.get("error") or result.get("offline"):
+                    return {"error": result.get("error") or result["offline"]}
         return answer
 
     async def choose(self, game: str, system: str, version: str):

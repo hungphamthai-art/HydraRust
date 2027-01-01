@@ -246,11 +246,11 @@ impl Rclone {
         // saves are many small files: rclone's defaults send a few a second,
         // made for a Google client that everyone shared
         for (name, value) in [
-            ("RCLONE_TRANSFERS", "16"),
-            ("RCLONE_CHECKERS", "16"),
+            ("RCLONE_TRANSFERS", "6"),
+            ("RCLONE_CHECKERS", "8"),
             ("RCLONE_FAST_LIST", "true"),
-            ("RCLONE_DRIVE_PACER_MIN_SLEEP", "10ms"),
-            ("RCLONE_DRIVE_PACER_BURST", "200"),
+            ("RCLONE_DRIVE_PACER_MIN_SLEEP", "100ms"),
+            ("RCLONE_DRIVE_PACER_BURST", "20"),
         ] {
             command.env(name, value);
         }
@@ -298,6 +298,55 @@ impl Rclone {
             .rev()
             .find(|l| !l.trim().is_empty())
             .unwrap_or("failed");
+        let diagnostic = error.to_ascii_lowercase();
+        for (code, words) in [
+            (
+                "auth",
+                &[
+                    "invalid_grant",
+                    "invalid_client",
+                    "invalid credentials",
+                    "token has been expired",
+                    "token expired",
+                    "unauthorized_client",
+                    "error 401",
+                ][..],
+            ),
+            (
+                "quota",
+                &[
+                    "storagequotaexceeded",
+                    "storage quota",
+                    "insufficient storage",
+                ][..],
+            ),
+            (
+                "rate",
+                &["ratelimitexceeded", "error 429", "too many requests"][..],
+            ),
+            (
+                "permission",
+                &[
+                    "insufficientpermissions",
+                    "insufficient permission",
+                    "error 403",
+                ][..],
+            ),
+            (
+                "network",
+                &[
+                    "no such host",
+                    "connection refused",
+                    "network is unreachable",
+                    "i/o timeout",
+                    "context deadline exceeded",
+                ][..],
+            ),
+        ] {
+            if words.iter().any(|word| diagnostic.contains(word)) {
+                return Err(format!("rclone: drive-{code}"));
+            }
+        }
         Err(match output.status.code() {
             // rclone's own code for "directory not found"
             Some(3) => format!("not-found: {last}"),
@@ -377,7 +426,20 @@ impl Rclone {
     }
 
     pub fn is_connected(&self) -> bool {
-        std::fs::read_to_string(&self.config).is_ok_and(|text| text.contains("token"))
+        std::fs::read_to_string(&self.config).is_ok_and(|text| {
+            let mut local = false;
+            text.lines().any(|line| {
+                let line = line.trim().trim_start_matches('\u{feff}');
+                if line.starts_with('[') {
+                    local = line == format!("[{REMOTE}]");
+                    return false;
+                }
+                local
+                    && line.split_once('=').is_some_and(|(k, v)| {
+                        k.trim() == "token" && !v.trim().is_empty() && v.trim() != "{}"
+                    })
+            })
+        })
     }
 
     /// Signs in to Google. rclone listens on this computer and hands the
@@ -435,20 +497,20 @@ impl Rclone {
         if let Some(folder) = self.config.parent() {
             std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
         }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&self.config).map_err(|e| e.to_string())?;
+        let mut file = tempfile::NamedTempFile::new_in(
+            self.config.parent().ok_or("missing config directory")?,
+        )
+        .map_err(|e| e.to_string())?;
         write!(
             file,
             "[{REMOTE}]\ntype = drive\nscope = drive.file\nclient_id = {}\nclient_secret = {}\ntoken = {token}\n",
             client.id, client.secret
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        file.as_file().sync_all().map_err(|e| e.to_string())?;
+        file.persist(&self.config)
+            .map_err(|e| e.error.to_string())?;
+        Ok(())
     }
 }
 
@@ -495,8 +557,22 @@ impl Store for Rclone {
             "--ignore-existing",
             &from.to_string_lossy(),
             &target,
-        ])
-        .map(|_| ())
+        ])?;
+        if std::fs::read_dir(from)
+            .map_err(|e| e.to_string())?
+            .next()
+            .is_some()
+        {
+            // A successful copy may have skipped a pre-existing damaged file.
+            self.run(&[
+                "check",
+                "--one-way",
+                "--no-traverse",
+                &from.to_string_lossy(),
+                &target,
+            ])?;
+        }
+        Ok(())
     }
 
     fn pull_changed(&self, from: &str, to: &Path, except: &str) -> Result<()> {
@@ -602,8 +678,8 @@ impl Client {
     /// Google's `client_secret_….json`, as downloaded.
     pub fn read(path: &Path) -> Result<Client> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let json: Value =
-            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let json: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         let part = json
             .get("installed")
             .ok_or("this client is not of the type \"Desktop app\"")?;
@@ -632,6 +708,56 @@ impl Client {
             .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
             .collect();
         found.sort();
-        found.pop().map(|(_, path)| path)
+        found
+            .iter()
+            .rev()
+            .find(|(_, path)| Self::read(path).is_ok())
+            .map(|(_, path)| path.clone())
+            .or_else(|| found.pop().map(|(_, path)| path))
+    }
+}
+
+#[cfg(test)]
+mod drive_tests {
+    use super::*;
+    #[test]
+    fn config_and_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let drive = Rclone::drive(dir.path().join("rclone.conf"));
+        std::fs::write(
+            &drive.config,
+            "[other]\ntoken = test\n[gamehub]\n# token = test\n",
+        )
+        .unwrap();
+        assert!(!drive.is_connected());
+        let mut client = Client {
+            id: "desktop".into(),
+            secret: "example".into(),
+        };
+        drive.write_config(&client, "test").unwrap();
+        assert!(drive.is_connected());
+        client.secret.push('\n');
+        assert!(drive.write_config(&client, "other").is_err());
+        assert!(drive.is_connected());
+    }
+    #[test]
+    fn verifies_existing_upload() {
+        let Some(program) = std::env::var_os("GAMEHUB_RCLONE") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let drive = Rclone {
+            program: program.into(),
+            root: dir.path().join("remote").display().to_string(),
+            quick: true,
+            config: dir.path().join("rclone.conf"),
+        };
+        let from = dir.path().join("local");
+        std::fs::create_dir_all(from.join("a")).unwrap();
+        std::fs::write(from.join("a/1.json"), "first").unwrap();
+        drive.push_new(&from, "versions").unwrap();
+        drive.push_new(&from, "versions").unwrap();
+        std::fs::write(dir.path().join("remote/versions/a/1.json"), "other").unwrap();
+        assert!(drive.push_new(&from, "versions").is_err());
     }
 }

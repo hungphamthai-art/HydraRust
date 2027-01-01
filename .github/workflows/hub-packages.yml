@@ -21,8 +21,8 @@ concurrency:
 
 env:
   # what the updates go by (hydra_core::config::hub_version)
-  # 1.8: the plugin was at 1.7.0 when it was handed over as a file
-  GAMEHUB_VERSION: "1.8.${{ github.run_number }}"
+  # Unified 2.1 release series across all platforms
+  GAMEHUB_VERSION: "2.1.${{ github.run_number }}"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_RELEASE_LTO: "false"
   ABOUT_VERSION: "0.9.3"
@@ -43,7 +43,7 @@ jobs:
       - id: look
         run: |
           app=true
-          last="$(git tag --list 'v1.*' --merged HEAD --sort=-v:refname | head -1)"
+          last="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --merged HEAD --sort=-v:refname | head -1)"
           if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$last" ] &&
             ! git diff --name-only "$last" HEAD | grep -qvE '^(decky|docs)/|\.md$'; then
             app=false
@@ -248,6 +248,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="v$GAMEHUB_VERSION"
+          python3 tools/release/hub_offline.py release
           python3 tools/release/hub_feed.py release --version "$GAMEHUB_VERSION" \
             --base-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag"
           # what wasn't built stays at the version it has: its feed names the

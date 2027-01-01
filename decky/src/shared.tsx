@@ -275,6 +275,15 @@ export function ago(ms: number): string {
 }
 
 export function explain(error: string): string {
+  if (error.includes("rclone: drive-auth")) return "Phiên Google đã hết hạn hoặc bị thu hồi. Đăng nhập lại bằng đúng tài khoản và ứng dụng Google cũ.";
+  if (error.includes("rclone: drive-quota")) return "Google Drive đã hết dung lượng. Giải phóng chỗ rồi thử lại.";
+  if (error.includes("rclone: drive-rate")) return "Google đang giới hạn số yêu cầu. Đợi vài phút rồi thử lại.";
+  if (error.includes("rclone: drive-permission")) return "Google từ chối truy cập. Kiểm tra quyền và Drive API của ứng dụng đang dùng.";
+  if (error.includes("rclone: drive-network")) return "Không kết nối được với Google. Kiểm tra mạng và thử lại.";
+  if (error.includes("drive-readback")) return "Dữ liệu tải về không khớp. Chưa xác nhận được Drive.";
+  if (error.includes("missing-sync")) return "Không khởi chạy được gamehub-sync. Cài lại ZIP đầy đủ và kiểm tra quyền chạy.";
+  if (error.includes("missing-rclone")) return "Thiếu rclone hoặc không có quyền chạy. Cài lại ZIP đầy đủ.";
+
   if (error.startsWith("not-connected")) return "Chưa đăng nhập Google Drive.";
   if (error.includes("client_secret")) return "Chưa thấy file client_secret….json trong thư mục Downloads.";
   if (error.includes("can't be a save folder")) return "Thư mục này quá rộng, không dùng làm chỗ lưu save được.";
