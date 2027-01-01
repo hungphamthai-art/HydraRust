@@ -1,0 +1,50 @@
+// Coming back to a page, "Xem thêm", the five places, and the downloads told.
+import assert from "node:assert/strict";
+import { find, firstNew, keyOf } from "../src/focus.ts";
+import { news } from "../src/arriving.ts";
+import { beside, begin, goBack, goTo, instead, pageOf, turnTo } from "../src/trails.ts";
+
+assert.equal(find(["a", "b", "c"], { itemKey: "c", at: 1 }), 2, "it moved");
+assert.equal(find(["a", "x", "a"], { itemKey: "a", at: 2 }), 2, "the nearer of two");
+assert.equal(find(["a", "b"], { itemKey: "gone", at: 7 }), 1, "gone: the nearest place");
+assert.equal(find([], { itemKey: "a", at: 0 }), -1);
+assert.equal(firstNew(["a", "b"], ["b", "c", "a", "d"]), "c");
+assert.equal(firstNew(["a", "b"], ["a", "b"]), undefined, "the same page again");
+const row = (text, k) => ({ textContent: text, getAttribute: () => null, querySelector: () => (k ? { getAttribute: () => k } : null) });
+assert.equal(keyOf(row("Hades 12 giờ")), keyOf(row("Hades 13 giờ")), "hours that go on are the same row");
+assert.equal(keyOf(row("Hades", "hades")), "hades");
+
+let w = begin();
+assert.equal(goBack(w), undefined, "at Home B is Decky's");
+w = goTo(w, { name: "stats" });
+w = goTo(w, { name: "library" });
+assert.deepEqual([w.now, pageOf(w).name], ["library", "library"]);
+w = goTo(w, { name: "game", key: "hades" });
+w = goTo(w, { name: "game-trophies", key: "hades" });
+w = beside(w, 1);
+assert.equal(w.now, "discover");
+w = beside(w, -1);
+assert.equal(pageOf(w).name, "game-trophies", "each place keeps its own way");
+w = goBack(goBack(w));
+assert.equal(pageOf(w).name, "library");
+w = goBack(w);
+assert.equal(pageOf(w).name, "stats", "and Home its own");
+w = turnTo(w, "home");
+assert.equal(pageOf(w).name, "home", "pressed again: its beginning");
+assert.equal(beside(w, -1).now, "tools", "round from the first to the last");
+assert.equal(beside(turnTo(w, "trophies"), 1).now, "tools");
+w = instead(goTo(goTo(w, { name: "game", key: "a" }), { name: "game-download", key: "a" }), { name: "downloads" });
+assert.equal(pageOf(goBack(w)).name, "game");
+
+const told = new Map();
+const at = (step, part = 0) => [{ key: "a", step, part }];
+assert.deepEqual(news(told, at("loading", 0.2), true), [], "what was there at the start");
+assert.deepEqual(news(told, at("loading", 0.3), false), []);
+assert.deepEqual(news(told, at("loading", 0.55), false).map((n) => n.stage), [2]);
+for (const part of [0.6, 0.7, 0.99]) assert.deepEqual(news(told, at("loading", part), false), [], "not each percent");
+assert.deepEqual(news(told, at("unpacking"), false), []);
+assert.deepEqual(news(told, at("done", 1), false).map((n) => n.stage), [3]);
+assert.deepEqual(news(told, at("done", 1), false), []);
+news(told, [], false);
+assert.deepEqual(news(told, at("loading"), false).map((n) => n.stage), [1], "taken again");
+console.log("1.4.1 focus, places and download tests passed");

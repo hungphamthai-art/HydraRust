@@ -1368,6 +1368,15 @@ impl Sidebar {
                 0.0,
                 cx,
             ))
+            .child(entry(
+                "remote",
+                glyph_el("device-desktop", RouteName::Remote),
+                tr("hub_remote.title"),
+                "/remote",
+                RouteName::Remote,
+                0.0,
+                cx,
+            ))
             .when(self.leaderboards, |d| {
                 d.child(
                     entry(

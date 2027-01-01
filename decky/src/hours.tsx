@@ -1,7 +1,7 @@
 import { DialogButton, Focusable, ModalRoot, Spinner, staticClasses } from "@decky/ui";
-import { callable } from "@decky/api";
 import { useEffect, useState } from "react";
 
+import { callable } from "./calls";
 import { loadPlay, state } from "./data";
 import { long } from "./play";
 import { minor } from "./shared";

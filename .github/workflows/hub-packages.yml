@@ -21,7 +21,8 @@ concurrency:
 
 env:
   # what the updates go by (hydra_core::config::hub_version)
-  GAMEHUB_VERSION: "1.0.${{ github.run_number }}"
+  # 1.8: the plugin was at 1.7.0 when it was handed over as a file
+  GAMEHUB_VERSION: "1.8.${{ github.run_number }}"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_RELEASE_LTO: "false"
   ABOUT_VERSION: "0.9.3"
@@ -42,7 +43,7 @@ jobs:
       - id: look
         run: |
           app=true
-          last="$(git tag --list 'v1.0.*' --merged HEAD --sort=-v:refname | head -1)"
+          last="$(git tag --list 'v1.*' --merged HEAD --sort=-v:refname | head -1)"
           if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$last" ] &&
             ! git diff --name-only "$last" HEAD | grep -qvE '^(decky|docs)/|\.md$'; then
             app=false
@@ -174,6 +175,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends libdav1d-dev pkg-config nasm
           cp .env.gamehub .env
           cargo build --release --locked --target x86_64-unknown-linux-gnu -p hub-store
+      - name: What listens in the games that tell their achievements to nobody
+        run: |
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
+          rustup target add x86_64-pc-windows-gnu i686-pc-windows-gnu
+          bash tools/package/build-wine-helpers.sh
+          mkdir wine-helpers && cp binaries/wine-helpers/*/* wine-helpers/
+      - name: The pages say the same version as the plugin
+        run: sed -i -E "s/\"[0-9.]+\"/\"$GAMEHUB_VERSION\"/" decky/src/version.ts && cat decky/src/version.ts
       - run: npm ci && npm run typecheck && npm run build
         working-directory: decky
       - run: bash tools/package/fetch-sync-tools.sh sync-tools
@@ -181,7 +190,7 @@ jobs:
           python3 decky/package.py --sync target/x86_64-unknown-linux-gnu/release/gamehub-sync
           --store target/x86_64-unknown-linux-gnu/release/gamehub-store
           --torrent crates/hydra-torrent/bridge/prebuilt/x64-linux/lib/libhydra_torrent_bridge.so
-          --rclone sync-tools/rclone --manifest sync-tools/manifest.yaml --out dist/GameHub-Decky.zip --version "$GAMEHUB_VERSION"
+          --rclone sync-tools/rclone --manifest sync-tools/manifest.yaml --wine wine-helpers --out dist/GameHub-Decky.zip --version "$GAMEHUB_VERSION"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gamehub-decky

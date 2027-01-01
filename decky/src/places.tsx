@@ -1,21 +1,22 @@
 import {
   ButtonItem,
   ConfirmModal,
-  DialogButton,
   Focusable,
   ModalRoot,
   PanelSection,
   PanelSectionRow,
-  Spinner,
   showModal,
   staticClasses,
 } from "@decky/ui";
-import { addEventListener, callable, openFilePicker, removeEventListener } from "@decky/api";
+import { Doing, GoButton as DialogButton } from "./busy";
+import { addEventListener, openFilePicker, removeEventListener } from "@decky/api";
 import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { FaCheck, FaFile, FaFolder, FaGamepad, FaSearch, FaTimes } from "react-icons/fa";
 
+import { callable } from "./calls";
 import {
+  choose,
   AMBER,
   BLUE,
   Bar,
@@ -23,7 +24,6 @@ import {
   Hero,
   WORDS,
   ago,
-  choose,
   confirm,
   describeTrace,
   explain,
@@ -42,9 +42,114 @@ import {
   time,
   useCopy,
 } from "./shared";
-import type { Copy, Finding, Game, Missing, Trace, Unknown, Version } from "./shared";
+import { Styles } from "./theme";
+import { Versions } from "./versions";
+import type { Copy, Finding, Game, Missing, Trace, Unknown } from "./shared";
 
 type Answer = { error?: string } | void;
+
+export interface PlaceState {
+  path: string;
+  state: "ok" | "drive" | "gone" | "denied" | "empty";
+  count: number;
+  newestMs: number;
+  bytes: number;
+  files: { name: string; bytes: number; modifiedMs: number }[];
+}
+const placeStates = callable<[paths: string[]], PlaceState[]>("place_states");
+/** Why there is nothing to show: four things that are not the same. */
+export const REASONS: Record<Exclude<PlaceState["state"], "ok">, [string, string]> = {
+  drive: ["Ổ chưa kết nối", "Cắm lại ổ hoặc thẻ nhớ. Vị trí save vẫn được giữ."],
+  denied: ["Thiếu quyền đọc", "Game Hub không đọc được thư mục này."],
+  gone: ["Chưa thấy save", "Thư mục không còn ở vị trí cũ. Chọn lại hoặc tìm khi chơi."],
+  empty: ["Chưa lưu lần đầu", "Thư mục đã có nhưng game chưa ghi save. Hãy lưu một lần trong game."],
+};
+export function usePlaces(paths: string[]): PlaceState[] | undefined {
+  const [found, setFound] = useState<PlaceState[]>();
+  const key = paths.join("\0");
+  useEffect(() => {
+    let gone = false;
+    if (!paths.length) setFound([]);
+    else placeStates(paths).then((answer) => gone || setFound(answer), () => gone || setFound(undefined));
+    return () => void (gone = true);
+  }, [key]);
+  return found;
+}
+/** The folder's own name; for one that is called as every save folder is, the
+ * one it is in too. */
+export function placeName(path: string): string {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  const last = parts[parts.length - 1] ?? path;
+  return /^(save[ds]?|save ?games?|remote|slots?|profiles?|wgs|\d+)$/i.test(last) && parts.length > 1 ? `${parts[parts.length - 2]} / ${last}` : last;
+}
+const about = (one: PlaceState) => (one.state === "ok" ? `${one.count} file save, ghi ${ago(one.newestMs)}` : REASONS[one.state][0]);
+
+/** What is in a place, before the user says yes to it. */
+function PlaceModal({ place, use, closeModal }: { place: PlaceState; use: () => void; closeModal?: () => void }) {
+  return (
+    <ModalRoot closeModal={closeModal}>
+      <div className={staticClasses.Title}>{placeName(place.path)}</div>
+      <div style={minor}>{place.state === "ok" ? `${place.count} file, ${size(place.bytes)}` : REASONS[place.state][1]}</div>
+      <Focusable style={{ maxHeight: "44vh", overflowY: "auto", margin: "10px 0" }}>
+        {place.files.map((file) => (
+          <Focusable key={file.name} onActivate={() => undefined} style={{ ...row, padding: "6px 4px", fontSize: "13px" }}>
+            <span style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>{file.name}</span>
+            <span style={{ ...minor, flex: "none" }}>
+              {size(file.bytes)}, {ago(file.modifiedMs)}
+            </span>
+          </Focusable>
+        ))}
+      </Focusable>
+      <div style={{ ...minor, overflowWrap: "anywhere", marginBottom: "10px" }}>{short(place.path)}</div>
+      <Focusable style={{ display: "flex", gap: "8px" }}>
+        <DialogButton
+          disabled={place.state !== "ok"}
+          onClick={() => {
+            closeModal?.();
+            use();
+          }}
+        >
+          <FaCheck /> Dùng thư mục này
+        </DialogButton>
+        <DialogButton onClick={closeModal}>Đóng</DialogButton>
+      </Focusable>
+    </ModalRoot>
+  );
+}
+/** Places to choose from, one by one: A looks into one. */
+function PlaceList({ paths, likely, working, use }: { paths: string[]; likely?: string[]; working?: boolean; use: (paths: string[]) => void }) {
+  const found = usePlaces(paths);
+  if (!paths.length) return null;
+  const list: PlaceState[] = found ?? paths.map((path) => ({ path, state: "ok", count: 0, newestMs: 0, bytes: 0, files: [] }));
+  return (
+    <Focusable>
+      {list.map((one) => (
+        <PathRow
+          key={one.path}
+          color={one.state !== "ok" ? "#8b95a5" : !likely || likely.includes(one.path) ? GREEN : AMBER}
+          title={placeName(one.path)}
+          text={found ? about(one) : "Đang xem"}
+          open={() => !working && found && showModal(<PlaceModal place={one} use={() => use([one.path])} />)}
+        />
+      ))}
+    </Focusable>
+  );
+}
+/** The state of the places a save is known to be in, when it isn't there. */
+function WhyMissing({ paths }: { paths: string[] }) {
+  const found = usePlaces(paths);
+  const bad = found?.find((one) => one.state !== "ok");
+  if (!bad || bad.state === "ok" || found?.some((one) => one.state === "ok")) return null;
+  const [name, text] = REASONS[bad.state];
+  return (
+    <div style={{ ...row, alignItems: "flex-start", margin: "10px 0", padding: "9px 11px", borderRadius: "10px", background: "#ffb84d1f" }}>
+      <div>
+        <div style={{ fontWeight: 600, color: AMBER }}>{name}</div>
+        <div style={minor}>{text}</div>
+      </div>
+    </div>
+  );
+}
 
 const importSaves = callable<
   [path: string, game: string],
@@ -219,6 +324,72 @@ function Copies({
   );
 }
 
+interface Numbered {
+  path: string;
+  id: string;
+  files: number;
+  size: number;
+  modifiedMs: number;
+  /** The account the save names inside, when it names one. */
+  inside?: string;
+}
+const getIds = callable<[game: string], { ids?: Numbered[][]; error?: string }>("save_ids");
+const carrySave = callable<[game: string, source: string, target: string], Answer>("carry_save");
+
+/** The same game, run as another account, looks in another numbered folder:
+ * the save of one is brought into the other's. */
+function Numbers({ game, working, act }: { game: Game; working: boolean; act: (work: Promise<Answer>, text: string) => Promise<void> | void }) {
+  const [groups, setGroups] = useState<Numbered[][]>([]);
+  const [from, setFrom] = useState<Numbered>();
+  useEffect(() => {
+    if (game.places.length) getIds(game.game).then((answer) => setGroups(answer.ids ?? []), () => undefined);
+  }, []);
+  const group = groups.find((one) => !from || one.some((id) => id.path === from.path)) ?? [];
+  const wrong = groups.flat().filter((one) => one.inside && one.inside !== one.id);
+  const mend = wrong.map((one) => (
+    <DialogButton key={one.path} disabled={working} style={{ textAlign: "left" }} onClick={() => act(carrySave(game.game, one.path, one.path), "Đã sửa ID trong save. Mở game kiểm tra lại.")}>
+      <div>Sửa ID trong save cho khớp {one.id}</div>
+      <div style={minor}>File đang ghi ID {one.inside}, game sẽ không mở. App cất bản cũ trước khi sửa.</div>
+    </DialogButton>
+  ));
+  if (group.length < 2) return mend.length ? <Focusable style={{ ...column, marginTop: "12px" }}>{mend}</Focusable> : null;
+  const words = (one: Numbered) => (one.files ? `${one.files} file, ${size(one.size)}, ${ago(one.modifiedMs)}` : "Trống");
+  const bring = (to: Numbered) =>
+    new Promise<void>((over) =>
+      showModal(
+        <ConfirmModal
+          strTitle={`Chép save từ ID ${from!.id} sang ${to.id}?`}
+          strDescription={`Save đang có ở ${to.id} được cất lại, đổi ý lấy lại được ở mục Theo dõi save. Save ở ${from!.id} giữ nguyên.${from!.inside ? " Game này ghi ID trong file save, app sửa luôn cho khớp." : ""}`}
+          strOKButtonText="Chép"
+          strCancelButtonText="Không"
+          onOK={async () => {
+            await act(carrySave(game.game, from!.path, to.path), `Đã chép save sang ID ${to.id}.`);
+            over();
+          }}
+          onCancel={() => over()}
+        />,
+      ),
+    );
+  return (
+    <>
+      <Title>{from ? `Chép ID ${from.id} sang đâu?` : "Chép save sang ID khác"}</Title>
+      <div style={{ ...minor, marginBottom: "8px" }}>{from ? "Chọn ID mà game đang dùng." : "Dùng khi vào game không thấy save. Chọn ID đang có save cũ."}</div>
+      <Focusable style={column}>
+        {!from && mend}
+        {group
+          .filter((one) => (from ? one.path !== from.path : one.files > 0))
+          .map((one) => (
+            <DialogButton key={one.path} disabled={working} style={{ textAlign: "left" }} onClick={() => (from ? bring(one) : setFrom(one))}>
+              <div>ID {one.id}</div>
+              <div style={minor}>{words(one)}</div>
+            </DialogButton>
+          ))}
+        {from && <DialogButton onClick={() => setFrom(undefined)}>Chọn lại</DialogButton>}
+      </Focusable>
+    </>
+  );
+}
+
 /** Where the save is, under which account, and what became of it. */
 function Track({
   game,
@@ -283,29 +454,18 @@ function Track({
 
 export function GameModal({ game, closeModal, done }: { game: Game; closeModal?: () => void; done: () => void }) {
   const { working, act } = useAction(game.title, done, closeModal);
-  const ask = (version: Version | null) =>
-    showModal(
-      <ConfirmModal
-        strTitle={game.title}
-        strDescription={
-          version
-            ? `Dùng save từ ${version.device}, ${time(version.createdMs)}? Save hiện tại trên máy này được giữ lại trên Drive.`
-            : "Dùng save trên máy này làm bản mới nhất? Các bản khác vẫn còn trên Drive."
-        }
-        strOKButtonText="Dùng bản này"
-        strCancelButtonText="Hủy"
-        onOK={() => act(choose(game.game, game.system, version?.id ?? ""), "Đã chọn xong.")}
-      />,
-    );
+  const newest = game.versions.find((one) => one.newest) ?? game.versions[0];
   const unlinked = game.status === "needs-confirmation" || game.status === "ignored";
   return (
     <ModalRoot closeModal={closeModal}>
+      <Styles />
       <div className={staticClasses.Title}>{game.title}</div>
       <div>
         {WORDS[game.status]}
         {game.message ? `: ${explain(game.message)}` : ""}
       </div>
-      {working && <Spinner style={{ height: "2em" }} />}
+      {working && <Doing />}
+      {!game.localFiles && <WhyMissing paths={game.places} />}
       {unlinked && (
         <Focusable style={{ marginTop: "12px" }}>
           <DialogButton disabled={working} onClick={() => act(confirm([game.game]), "Đã xác nhận.")}>
@@ -313,30 +473,19 @@ export function GameModal({ game, closeModal, done }: { game: Game; closeModal?:
           </DialogButton>
         </Focusable>
       )}
-      <Copies game={game} working={working} act={act} />
-      <Track game={game} working={working} act={act} />
-      {!unlinked && (
-        <>
-          <Title>Các bản đã lưu</Title>
-          <div style={{ ...minor, marginBottom: "8px" }}>
-            Chỉ gồm file save. File cài đặt hình ảnh, âm thanh, phím bấm ở máy nào giữ ở máy đó.
-          </div>
-          <Focusable style={column}>
-            {game.localFiles > 0 && game.status !== "synced" && (
-              <DialogButton disabled={working} onClick={() => ask(null)}>
-                Máy này: {time(game.localModifiedMs)}, {size(game.localSize)}
-              </DialogButton>
-            )}
-            {game.versions.slice(0, 20).map((version) => (
-              <DialogButton key={version.id} disabled={working} onClick={() => ask(version)}>
-                {version.newest ? "★ " : ""}
-                {version.device}: {time(version.createdMs)}, {version.files} file, {size(version.size)}
-              </DialogButton>
-            ))}
-            {!game.versions.length && <div style={minor}>Chưa có bản nào trên Drive.</div>}
-          </Focusable>
-        </>
+      {["local-missing", "cloud-newer"].includes(game.status) && newest && (
+        <Focusable style={{ marginTop: "12px" }}>
+          <DialogButton disabled={working} onClick={() => act(choose(game.game, game.system, newest.id), "Đã khôi phục. Mở game kiểm tra đúng chỗ chưa.")}>
+            <div>Khôi phục từ Drive</div>
+            <div style={minor}>{newest.device}, {ago(newest.createdMs)}, {newest.files} file, {size(newest.size)}</div>
+          </DialogButton>
+        </Focusable>
       )}
+      {game.status === "not-installed" && game.message !== "other-kind" && <div style={{ ...minor, marginTop: "8px" }}>Chưa cài game này. Cài và mở game một lần, app sẽ có chỗ để chép save vào.</div>}
+      <Copies game={game} working={working} act={act} />
+      <Numbers game={game} working={working} act={act} />
+      <Track game={game} working={working} act={act} />
+      {!unlinked && <Versions game={game} working={working} act={act} done={done} />}
       <Places
         game={game.game}
         title={game.title}
@@ -376,21 +525,12 @@ export function MissingModal({ game, closeModal, done }: { game: Missing; closeM
     <ModalRoot closeModal={closeModal}>
       <div className={staticClasses.Title}>{game.title}</div>
       <div>Chưa biết game này lưu ở đâu.</div>
-      {working && <Spinner style={{ height: "2em" }} />}
+      {working && <Doing />}
       {game.suggested.length > 0 && (
         <>
           <Title>Vừa ghi khi bạn chơi</Title>
           <Focusable style={column}>
-            {game.suggested.map((path) => (
-              <DialogButton
-                key={path}
-                disabled={working}
-                style={{ fontSize: "12px", wordBreak: "break-all" }}
-                onClick={() => act(setFolders(game.game, [path]), "Đã nhận chỗ save.")}
-              >
-                Đúng, đây là save: {short(path)}
-              </DialogButton>
-            ))}
+            <PlaceList paths={game.suggested} working={working} use={(paths) => void act(setFolders(game.game, paths), "Đã nhận vị trí save.")} />
           </Focusable>
         </>
       )}
@@ -428,7 +568,7 @@ export function UnknownModal(props: {
       <div style={{ ...minor, margin: "4px 0 12px" }}>
         {save.files} file, {size(save.size)}, {ago(save.modifiedMs)}
       </div>
-      {working && <Spinner style={{ height: "2em" }} />}
+      {working && <Doing />}
       <Focusable style={column}>
         {known.map((game) => (
           <DialogButton
@@ -496,23 +636,7 @@ export function FindCard({ done }: { done: () => void }) {
           {color === BLUE && <Bar color={BLUE} />}
         </Hero>
       </PanelSectionRow>
-      {likely.length > 1 && (
-        <PanelSectionRow>
-          <ButtonItem layout="below" onClick={() => use(likely)}>
-            Dùng cả {likely.length} chỗ
-          </ButtonItem>
-        </PanelSectionRow>
-      )}
-      {["found", "nothing"].includes(now.step) &&
-        now.places.map((place) => (
-          <PathRow
-            key={place.path}
-            color={place.likely ? GREEN : AMBER}
-            title={`${place.likely ? "Dùng" : "Có thể là"} ${short(place.path)}`}
-            text={place.files.join(", ")}
-            open={() => use([place.path])}
-          />
-        ))}
+      {["found", "nothing"].includes(now.step) && <PlaceList paths={now.places.map((place) => place.path)} likely={likely} use={use} />}
       <PanelSectionRow>
         <ButtonItem layout="below" onClick={end}>
           {now.step === "nothing" || now.step === "found" ? "Đóng" : "Dừng tìm"}

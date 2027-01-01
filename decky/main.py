@@ -6,29 +6,57 @@ uses too. This file only starts it, as the user, never as root.
 
 import asyncio
 import base64
+import collections
 import contextlib
+import functools
 import glob
 import hashlib
+import html
+import inspect
 import json
+import math
 import os
 import re
 import shutil
 import signal
 import ssl
 import stat
+import subprocess
+import tempfile
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 
+import sys
+
 import decky
+
+# Decky adds this folder itself; a test, or another loader, may not
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "py_modules"))
+import gamehub_facts as facts  # noqa: E402
+import gamehub_graphics as graphics  # noqa: E402
+import gamehub_pc as pc  # noqa: E402
+import gamehub_record as record  # noqa: E402
+import gamehub_remote as remote  # noqa: E402
+import gamehub_rest as rest  # noqa: E402
+import gamehub_session as session  # noqa: E402
 
 RELEASES = "https://github.com/hungphamthai-art/HydraRust/releases/latest/download"
 ALL_RELEASES = "https://api.github.com/repos/hungphamthai-art/HydraRust/releases?per_page=10"
 STEAM_API = "https://api.steampowered.com"
 STEAM_STORE = "https://store.steampowered.com"
 STEAM_PICTURES = "https://shared.steamstatic.com/store_item_assets/"
+# Steam's own lists, as its search page is asked for them
+SHELVES = {
+    "top": {"filter": "topsellers"},
+    "new": {"filter": "popularnew", "sort_by": "Released_DESC"},
+    "loved": {"sort_by": "Reviews_DESC"},
+    "deals": {"specials": 1, "filter": "topsellers"},
+    "soon": {"filter": "popularcomingsoon"},
+}
 PROGRAMS = (
     "gamehub-sync",
     "rclone",
@@ -39,6 +67,17 @@ PROGRAMS = (
 )
 # a big game goes to a slow card
 STORE_SECONDS = 6 * 60 * 60
+MAX_WALL = 12 * 1024 * 1024
+LIVE_GAMES = {"rdr2.exe", "gta5.exe", "gta5_enhanced.exe", "rdr.exe", "gtaiv.exe", "maxpayne3.exe"}
+LIVE_STAND_INS = {"socialclub.dll", "orig_socialclub.dll", "steam_emu.ini", "emp.dll", "launc.dll", "1911.dll"}
+EPIC = "https://website.graphql.epicgames.com/graphql"
+EPIC_ACHIEVEMENTS = """query Achievement($sandboxId: String!, $locale: String!) {
+  Achievement { productAchievementsRecordBySandbox(sandboxId: $sandboxId, locale: $locale) {
+    achievements { achievement { name hidden unlockedDisplayName unlockedDescription unlockedIconLink rarity { percent } } }
+  } } }"""
+EPIC_SEARCH = """query Search($keywords: String!) {
+  Catalog { searchStore(keywords: $keywords, category: "games/edition/base", count: 10, country: "US", locale: "en-US") {
+    elements { title keyImages { type url } } } } }"""
 SIGN_IN_SECONDS = 600
 COMMAND_SECONDS = 900
 # the first one sends every save
@@ -113,6 +152,542 @@ def _unzip(path, folder):
                 os.chown(name, home.st_uid, home.st_gid)
 
 
+def _inspect_record(raw, ext):
+    """Report evidence, never award by file presence, count or timestamp."""
+    try:
+        text = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
+        if "\0" in text:
+            return "binary"
+        if ext == "json":
+            doc = json.loads(text)
+            if isinstance(doc, dict) and "achievements" in doc and isinstance(doc["achievements"],list):
+                doc = doc["achievements"]
+            if isinstance(doc,list):
+                if not doc:
+                    return "empty"
+                doc = dict(enumerate(doc))
+            if not isinstance(doc, dict):
+                return "unknown"
+            flags = []
+            for row in doc.values():
+                if not isinstance(row,dict):
+                    continue
+                values = [row[k] for k in ("earned","achieved","unlocked") if k in row]
+                if len(values)>1 or values and not isinstance(values[0],bool):
+                    return "unknown"
+                flags.extend(values)
+            if not doc:
+                return "empty"
+        elif ext == "vdf":
+            flags = [v == "1" for v in re.findall(r'(?im)^\s*"(?:achieved|unlocked)"\s+"([01])"\s*$', text)]
+        else:
+            flags = [int(v) > 0 for v in re.findall(
+                r"(?im)^\s*(?:haveachieved|achieved|unlocked)\s*=\s*(\d{1,12})\s*$", text)]
+            if not flags and re.search(r"(?im)^\s*count\s*=\s*0\s*$", text):
+                return "empty"
+        return "signals" if any(flags) else "empty" if flags else "unknown"
+    except (ValueError, RecursionError, UnicodeError):
+        return "binary" if ext == "bin" else "unknown"
+
+
+def _kind(head):
+    """What kind of file this is by its first bytes, never what is in it."""
+    for magic, name in (
+        (b"GVAS", "Unreal"),
+        (b"BND4", "FromSoftware"),
+        (b"SQLite format 3", "SQLite"),
+        (b"PK\x03\x04", "zip"),
+        (b"\x1f\x8b", "gzip"),
+        (b"\x28\xb5\x2f\xfd", "zstd"),
+        (b"\x04\x22\x4d\x18", "lz4"),
+        (b"\x89PNG", "image"),
+        (b"\xff\xd8\xff", "image"),
+    ):
+        if head.startswith(magic):
+            return name
+    text = head.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if text[:1] in (b"{", b"["):
+        return "JSON"
+    if text.startswith(b"<"):
+        return "XML"
+    if head[:1] == b"\x78" and head[1:2] in (b"\x01", b"\x5e", b"\x9c", b"\xda"):
+        return "zlib"
+    if not head:
+        return "empty"
+    if all(byte in (9, 10, 13) or 32 <= byte < 127 for byte in head[:256]):
+        return "text"
+    # each byte as often as any other: packed or locked
+    if len(head) >= 4096:
+        counts = collections.Counter(head)
+        entropy = -sum(n / len(head) * math.log2(n / len(head)) for n in counts.values())
+        if entropy > 7.9:
+            return "locked"
+    return "binary"
+
+
+def _save_files(home, places, most=200):
+    """The names, sizes, times and kinds of a save's files, for a report: none
+    of what is in them."""
+    home = os.path.realpath(home)
+    found = []
+    for place in places[:12]:
+        place = os.path.realpath(str(place))
+        # only where games save: the user's folder and other drives
+        if not (place.startswith(home + os.sep) or place.startswith(("/run/media/", "/mnt/", "/media/"))):
+            continue
+        roots = [place] if os.path.isfile(place) else []
+        if not roots:
+            for folder, dirs, files in os.walk(place):
+                dirs.sort()
+                if folder[len(place):].count(os.sep) >= 6:
+                    dirs.clear()
+                roots.extend(os.path.join(folder, name) for name in sorted(files))
+                if len(roots) >= most:
+                    break
+        for path in roots:
+            if len(found) >= most:
+                return found
+            if re.search(r"password|secret|token|credential|loginusers|cookie", path, re.I):
+                continue
+            try:
+                info = os.lstat(path)
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                with open(path, "rb") as file:
+                    head = file.read(65536)
+            except OSError:
+                continue
+            found.append(
+                {
+                    "file": os.path.relpath(path, place) if path != place else os.path.basename(path),
+                    "bytes": info.st_size,
+                    "modified": info.st_mtime_ns // 1000000,
+                    "kind": _kind(head),
+                }
+            )
+    return found
+
+
+# what lies beside a game and says who keeps its achievements, by the names of
+# the files alone: (what the name looks like, what it is called, its reader)
+_KEEPERS = (
+    (r"steam_settings|steam_interfaces\.txt|configs\.(main|user|app)\.ini", "Goldberg", True),
+    (r"steam_emu\.ini", "CODEX, RUNE", True),
+    (r"tenoke\.ini", "TENOKE", True),
+    (r"onlinefix.*\.ini", "OnlineFix", True),
+    (r"cream_api\.ini", "CreamAPI", True),
+    (r"ali213\.ini|valve\.ini", "ALI213", True),
+    (r"smartsteamemu\.ini", "SmartSteamEmu", True),
+    (r"(upc|uplay)_?r[12]?.*\.ini", "Uplay", True),
+    (r"nemirtingas\w*|eos_?emu.*\.json", "Epic", False),
+)
+
+
+def _beside(folder, most=6000):
+    """Whose files lie beside a game, and which engine made it. Looks only at
+    names, changes nothing."""
+    keepers, engine, told, seen = {}, None, False, 0
+    if not folder or not os.path.isdir(folder):
+        return {"keepers": [], "engine": None, "told": False}
+    # a program deep inside an Unreal game: the game is further up
+    top = re.sub(r"(?i)/[^/]+/Binaries/Win(64|GDK)$", "", folder)
+    for at, dirs, files in os.walk(top):
+        dirs.sort()
+        if at[len(top):].count(os.sep) >= 5:
+            dirs.clear()
+        for name in dirs + files:
+            seen += 1
+            low = name.lower()
+            for pattern, title, read in _KEEPERS:
+                if re.fullmatch(pattern, low):
+                    keepers[title] = read
+            if low == "unityplayer.dll":
+                engine = "Unity"
+            elif low.endswith("-win64-shipping.exe") or low == "ue4prereqsetup_x64.exe":
+                engine = "Unreal"
+            told = told or "voices38" in low
+        if seen > most:
+            break
+    return {
+        "keepers": [{"name": name, "read": read} for name, read in keepers.items()],
+        "engine": engine,
+        "told": told,
+    }
+
+
+def _registry(prefix, title, engine):
+    """How many values a game keeps in Windows' registry, where Unity puts its
+    small settings. The names of the keys only, never what is in them."""
+    words = {word for word in re.findall(r"\w+", title.lower()) if len(word) > 3}
+    path = os.path.join(prefix, "pfx/user.reg") if prefix else ""
+    if not words or not os.path.isfile(path) or os.path.getsize(path) > 64 << 20:
+        return None
+    count, inside, found = 0, False, []
+    with open(path, encoding="utf-8", errors="replace") as file:
+        for line in file:
+            if line.startswith("["):
+                key = line[1:].split("]")[0].replace("\\\\", "/")
+                parts = key.lower().split("/")
+                inside = (
+                    len(parts) >= 3
+                    and parts[0] == "software"
+                    and parts[1] not in ("microsoft", "wine", "classes", "valve", "khronos")
+                    and len(words & set(re.findall(r"\w+", parts[2]))) * 2 >= len(words)
+                )
+                if inside:
+                    found.append(key)
+            elif inside and line.startswith('"'):
+                count += 1
+    return {"keys": found[:5], "values": count, "engine": engine} if count else None
+
+
+def _private(text, home):
+    """Without the user's name and account numbers."""
+    # on Bazzite /home is a link to /var/home: one folder, two names
+    if home.startswith(("/home/", "/var/home/")):
+        short = home.removeprefix("/var")
+        text = text.replace("/var" + short, "~").replace(short, "~")
+    text = text.replace(home, "~")
+    text = re.sub(r"7656119\d{10}", "<steam-account>", text)
+    text = re.sub(r"(userdata[/\\]+)\d+", r"\1<account>", text)
+    text = re.sub(r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", "<email>", text)
+    return re.sub(r"((?:Users|home)[/\\]+)(?!steamuser|Public|deck[/\\])[^/\\\"]+", r"\1<user>", text)
+
+
+# what a game needs from Windows, by the name of its installer: how it is
+# called, in which order it goes, and what keeps it quiet
+RUNTIMES = [
+    (r"vc_?redist.*2005|vcredist.*2005", "Visual C++ 2005", 0, "/Q"),
+    (r"vc_?redist.*2008|vcredist.*2008", "Visual C++ 2008", 1, "/q"),
+    (r"vc_?redist|vcredist", "Visual C++", 2, "/install /quiet /norestart"),
+    (r"^dxsetup\.exe$", "DirectX", 3, "/silent"),
+    (r"^dxwebsetup\.exe$", None, 9, ""),
+    (r"^(ndp|dotnetfx).*\.exe$|^windowsdesktop-runtime.*\.exe$", ".NET", 4, "/q /norestart"),
+    (r"^oalinst\.exe$", "OpenAL", 5, "/SILENT"),
+    (r"^(ue4?prereqsetup|ueprereqsetup).*\.exe$", "Unreal Engine", 6, "/quiet /norestart"),
+    (r"^physx.*\.exe$", "PhysX", 7, "/quiet"),
+    (r"^(xnafx|physx).*\.msi$", "XNA, PhysX", 8, "/quiet /norestart"),
+]
+# where those stand; a game's own folders are not walked through
+REDIST = re.compile(r"redist|prereq|commonredist|vcredist|directx|dotnet|installer|support|^extras$|^engine$|^_", re.I)
+SHARED = {"common", "games", "game", "downloads", "steamapps", "program files", "program files (x86)", "drive_c", "documents", "desktop"}
+# Microsoft's own, for a game that brings none
+MICROSOFT = {
+    "vc64": ("Visual C++ 2015–2022 (64-bit)", "https://aka.ms/vs/17/release/vc_redist.x64.exe", "/install /quiet /norestart", None),
+    "vc86": ("Visual C++ 2015–2022 (32-bit)", "https://aka.ms/vs/17/release/vc_redist.x86.exe", "/install /quiet /norestart", None),
+    "dx9": (
+        "DirectX 9 (tháng 6/2010)",
+        "https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe",
+        "/Q /T:C:\\gamehub-dx",
+        "053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b",
+    ),
+}
+# the same files as they are in GameHub-Runtime.zip: taken from there, nothing
+# is downloaded
+BROUGHT = {
+    "vc_redist.x64.exe": "cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b",
+    "vc_redist.x86.exe": "0c09f2611660441084ce0df425c51c11e147e6447963c3690f97e0b25c55ed64",
+    "directx_Jun2010_redist.exe": "053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b",
+}
+MOST_OF_A_RUNTIME = 300 << 20
+# a report that could not be sent is tried again after so long
+REPORT_AGAIN = (30, 120, 600, 3600)
+# Steam starts this instead of the game, with everything it starts the game
+# with: the same Proton, in the same prefix. Without a list it is the game.
+RUNNER = """#!/bin/sh
+# Game Hub: installs what a game needs from Windows, then ends.
+list="$1"; shift
+[ -f "$list" ] || exec "$@"
+mv "$list" "$list.now" || exec "$@"
+log="$list.log"; : > "$log"
+# the last word that is a Windows program is the game itself: what comes
+# before it is Steam's and Proton's
+at=0; n=0
+for word in "$@"; do n=$((n+1)); case "$word" in *.exe|*.EXE|*.Exe|*.bat|*.BAT) at=$n;; esac; done
+[ "$at" -gt 0 ] || { rm -f "$list.now"; exec "$@"; }
+i=0; total=$#
+while [ "$i" -lt "$total" ]; do
+  i=$((i+1)); word="$1"; shift
+  [ "$i" -lt "$at" ] && set -- "$@" "$word"
+done
+while IFS='	' read -r file options; do
+  [ -n "$file" ] || continue
+  case "$file" in
+    prefix:*) file="$STEAM_COMPAT_DATA_PATH/pfx/drive_c/${file#prefix:}";;
+  esac
+  case "$file" in
+    *.msi|*.MSI) "$@" msiexec /i "Z:$(printf %s "$file" | tr / '\\\\')" $options < /dev/null;;
+    *) "$@" "$file" $options < /dev/null;;
+  esac
+  printf '%s\t%s\n' "$?" "$file" >> "$log"
+done < "$list.now"
+rm -f "$list.now"
+echo done >> "$log"
+"""
+
+
+def _runtimes(program):
+    """[{"name", "path", "options", "bits"}] beside a game, best order first."""
+    real = os.path.realpath(program)
+    # Steam only says the folder of its own games
+    folder = real if os.path.isdir(real) else os.path.dirname(real)
+    roots, at = [folder], folder
+    for _ in range(4):
+        above = os.path.dirname(at)
+        if above == at or os.path.basename(above).lower() in SHARED or above.count(os.sep) < 4:
+            break
+        roots.append(above)
+        at = above
+    found, looked = {}, 0
+    for root in roots:
+        for place, folders, files in os.walk(root):
+            looked += 1
+            depth = place[len(root):].count(os.sep)
+            folders[:] = [f for f in folders if depth < 7 and (depth > 0 and REDIST.search(place[len(root):]) or REDIST.search(f))]
+            if looked > 4000:
+                break
+            for name in files:
+                for pattern, called, order, options in RUNTIMES:
+                    if not re.search(pattern, name, re.I) and not (
+                        "vcredist" in pattern and re.match(r"vc_?redist", name, re.I) and re.search(pattern.split("|")[-1], place + name, re.I)
+                    ):
+                        continue
+                    if called is None:
+                        break
+                    path = os.path.join(place, name)
+                    year = re.search(r"20(05|08|10|12|13|15|17|19|22)", path[len(root):])
+                    if called == "Visual C++" and year and year[0] in ("2005", "2008"):
+                        options = "/Q" if year[0] == "2005" else "/q"
+                    bits = "64" if re.search(r"x64|amd64|_64", name, re.I) or re.search(r"[\\/](x64|amd64)[\\/]", path) else "32" if re.search(r"x86", path, re.I) else ""
+                    title = " ".join(filter(None, [called, year[0] if year and called == "Visual C++" else "", f"({bits}-bit)" if bits else ""]))
+                    found.setdefault((title, os.path.getsize(path)), (order, {"name": title, "path": path, "options": options}))
+                    break
+        if found:
+            break
+    return [one for _, one in sorted(found.values(), key=lambda pair: (pair[0], pair[1]["name"]))][:24]
+
+
+@functools.lru_cache(maxsize=1)
+def _uplay_ids():
+    """{Steam's number: [Ubisoft's numbers]}, the table the readers use too."""
+    out = {}
+    for place in ("py_modules/gamehub_uplay.json", "../crates/hydra-achievement-files/assets/uplay-steam.json"):
+        with contextlib.suppress(OSError, ValueError):
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), place), encoding="utf-8") as file:
+                for uplay, steam in json.load(file).items():
+                    out.setdefault(int(steam), []).append(uplay)
+            break
+    return out
+
+
+def _aim(aim):
+    words = lambda part: {str(one): str(to) for one, to in ((aim or {}).get(part) or {}).items()}
+    aim = aim or {}
+    return {"ids": words("ids"), "folders": words("folders"), "names": words("names"), "skip": [str(one) for one in aim.get("skip") or []], "clear": aim.get("clear") is True, "once": aim.get("once") is True}
+
+
+def _chosen_sources(home):
+    with contextlib.suppress(OSError, ValueError):
+        with open(os.path.join(home, ".config/gamehub/sync/achievement-sources.json"), encoding="utf-8") as file:
+            return [str(one) for one in json.load(file)]
+    return []
+
+
+def _player(path):
+    """A player's file without the player: a sign to tell it by, and the last
+    of the folder's name."""
+    who = os.path.basename(os.path.dirname(path)) if path.endswith(".spool") else os.path.basename(os.path.dirname(os.path.dirname(path)))
+    made = 0
+    with contextlib.suppress(OSError):
+        made = os.stat(path).st_mtime_ns // 1000000
+    return {"id": hashlib.sha256(os.path.realpath(path).encode()).hexdigest()[:16], "name": "…" + who[-4:], "modified": made}
+
+
+def _players_files(users, number):
+    """The two kinds that have a folder for each player."""
+    rune = [path for whose in ("steamuser", "Public") for path in glob.glob(os.path.join(users, whose, "Documents/RUNE/Ubisoft Connect/achievements/*", number, "achievements.cfg"))]
+    return sorted(rune), sorted(glob.glob(os.path.join(users, "steamuser/AppData/Local/Ubisoft Game Launcher/spool/*", number + ".spool")))
+
+
+def _uplay_probe(users, steam, app, chosen=()):
+    """What lies in a prefix for a game of Ubisoft's: files that hold
+    achievements, and folders that so far only hold something else."""
+    out = []
+    roaming = os.path.join(users, "steamuser/AppData/Roaming")
+    for number in _uplay_ids().get(steam, []):
+        rune, spool = _players_files(users, number)
+        for engine, folder, files in (
+            ("Goldberg Uplay", os.path.join(roaming, "Goldberg UplayEmu Saves", number), None),
+            ("R1 Uplay", os.path.join(roaming, "R1 UplayEmu Saves", number), None),
+            ("RUNE Ubisoft", "", rune),
+            ("Ubisoft Connect", "", spool),
+        ):
+            if files is None:
+                path = os.path.join(folder, "achievements.json")
+                files = [path] if os.path.isfile(path) else []
+                if not files and os.path.isdir(folder):
+                    out.append({"engine": engine, "state": "folder", "modified": 0, "app": app})
+            players = []
+            if len(files) > 1:
+                # each player has one, and whose it is only the user can tell
+                known = [path for path in files if os.path.realpath(path) in chosen]
+                players = [{**_player(path), "chosen": path in known[:1]} for path in files[:8]]
+                if not known:
+                    out.append({"engine": engine, "state": "several", "modified": 0, "app": app, "players": players})
+                    continue
+                files = known[:1]
+            for path in files:
+                with contextlib.suppress(OSError):
+                    info = os.lstat(path)
+                    if not stat.S_ISREG(info.st_mode):
+                        continue
+                    state, kind = "large", path.rsplit(".", 1)[-1]
+                    if info.st_size <= 2097152:
+                        with open(path, "rb") as file:
+                            raw = file.read(2097153)
+                        if kind == "json":
+                            state = _inspect_record(raw, "json")
+                        elif kind == "cfg":
+                            text = raw.decode("utf-8-sig", "replace")
+                            whole = re.match(r'\s*"achievements"', text) and text.count("{") == text.count("}") > 0
+                            state = "unknown" if not whole else "signals" if re.search(r'"earned"\s+"(1|true|yes)"', text, re.I) else "empty"
+                        else:
+                            state = "signals" if raw else "empty"
+                    out.append({"engine": engine, "state": state, "modified": info.st_mtime_ns // 1000000, "app": app, "kind": kind.upper(), "bytes": info.st_size, **({"players": players} if players else {})})
+    return out
+
+
+def _written_lately(users, since, seconds=4):
+    """Files of a prefix written since then that could be an achievement
+    record by their name. Names only: none of them is opened."""
+    out, seen, end = [], 0, time.monotonic() + seconds
+    for base, folders, names in os.walk(users):
+        folders[:] = [name for name in folders if not os.path.islink(os.path.join(base, name)) and name.lower() not in ("temp", "cache", "shadercache", "crashes", "logs", "gpucache", "code cache")]
+        for name in names:
+            seen += 1
+            if seen > 40000 or time.monotonic() > end:
+                return out
+            path = os.path.join(base, name)
+            if not re.search(r"achiev|troph|unlock|stats|spool", path[len(users):], re.I):
+                continue
+            with contextlib.suppress(OSError):
+                info = os.lstat(path)
+                if stat.S_ISREG(info.st_mode) and info.st_mtime >= since:
+                    out.append({"path": path, "modified": info.st_mtime_ns // 1000000, "bytes": info.st_size})
+    return out
+
+
+def _prefix_users(home, steam, shortcut):
+    """The Windows users' folders of a game's own prefixes, each once."""
+    ids = {one for one in (steam, shortcut) if isinstance(one, int) and 0 < one < 2**32}
+    home = os.path.realpath(home)
+    out = []
+    for base in (".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/data/Steam"):
+        for app in sorted(ids):
+            users = os.path.realpath(os.path.join(home, base, "steamapps/compatdata", str(app), "pfx/drive_c/users"))
+            if users.startswith(home + os.sep) and os.path.isdir(users) and users not in [one[1] for one in out]:
+                out.append((app, users))
+    return out
+
+
+def _record_probe(home, steam, shortcut):
+    """Probe known records in this title's default Proton prefixes only."""
+    if not isinstance(steam, int) or not 0 < steam < 2**32:
+        return []
+    ids = {steam}
+    if isinstance(shortcut, int) and 0 < shortcut < 2**32:
+        ids.add(shortcut)
+    home = os.path.realpath(home)
+    seen, result, chosen = set(), [], _chosen_sources(home)
+    for base in (".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/data/Steam"):
+        for app in sorted(ids):
+            prefix = os.path.realpath(os.path.join(home, base, "steamapps/compatdata", str(app), "pfx/drive_c/users"))
+            if not prefix.startswith(home + os.sep) or not os.path.isdir(prefix):
+                continue
+            records = [
+                ("RUNE", "Public/Documents/Steam/RUNE", ["achievements.ini"]),
+                ("CODEX", "Public/Documents/Steam/CODEX", ["achievements.ini"]),
+                ("CODEX", "steamuser/AppData/Roaming/Steam/CODEX", ["achievements.ini"]),
+                ("GSE", "steamuser/AppData/Roaming/GSE Saves", ["achievements.json"]),
+                ("Goldberg", "steamuser/AppData/Roaming/Goldberg SteamEmu Saves", ["achievements.json"]),
+                ("OnlineFix", "Public/Documents/OnlineFix", ["Stats/Achievements.ini", "Achievements.ini"]),
+                ("Steam", "steamuser/AppData/Roaming/Steam", ["achievements.vdf", "Achievements.Bin"]),
+                ("SmartSteamEmu", "steamuser/AppData/Roaming/SmartSteamEmu", ["User/Achievements.ini","User/stats.bin"]),
+                ("RLE", "steamuser/AppData/Roaming/RLE", ["achievements.ini","Achievements.ini"]),
+                ("EMPRESS","steamuser/AppData/Roaming/EMPRESS/remote",["achievements.json"]),
+                ("SKIDROW","steamuser/AppData/Local/SKIDROW",["SteamEmu/UserStats/achiev.ini"]),
+                ("SKIDROW","steamuser/Documents/SKIDROW",["SteamEmu/UserStats/achiev.ini"]),
+            ]
+            if prefix not in seen:
+                seen.add(prefix)
+                result.extend(_uplay_probe(prefix, steam, app, chosen))
+            for engine,folder,files in records:
+                game_id = str(steam)
+                directory = os.path.join(prefix,folder,game_id)
+                for record in files:
+                    path = os.path.join(directory, record)
+                    if path in seen or os.path.realpath(path) != path:
+                        continue
+                    seen.add(path)
+                    try:
+                        info = os.lstat(path)
+                        if not stat.S_ISREG(info.st_mode):
+                            continue
+                        state = "large"
+                        if info.st_size <= 2097152:
+                            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                                actual = os.fstat(stream.fileno())
+                                if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(info, actual):
+                                    continue
+                                state = _inspect_record(stream.read(2097153), record.split(".")[-1].lower())
+                        result.append({"engine":engine, "state":state, "modified":info.st_mtime_ns//1000000,
+                                       "app":app,"kind":record.split(".")[-1].upper(),"bytes":info.st_size})
+                    except OSError:
+                        continue
+    return result
+
+
+# what a copy of the settings may hold, by its kind: anything else in the
+# file is left out, since the pages would read it as it is
+_SETTINGS = {
+    "look": dict, "show": bool, "right": bool, "left": bool, "compact": bool, "today": bool,
+    "last": bool, "save": bool, "steam": bool, "tellSave": bool, "tellTrophy": bool,
+    "quiet": bool, "onlyRare": bool, "tellOpen": bool, "sound": str, "volume": int,
+    "popupSeconds": int, "steams": bool, "hidden": list, "pinned": list, "home": list,
+    "homeOff": list, "shelf": str, "libraryLayout": str, "muted": list, "cupsOff": list, "sleepAfter": bool, "notes": dict,
+    "wished": list, "folders": list, "sets": dict, "lookBefore": dict,
+    "classic": bool, "graphics": bool, "spoilers": bool, "look142": bool,
+}
+
+
+def _known_settings(found) -> dict:
+    if not isinstance(found, dict):
+        raise ValueError("not a copy of the settings")
+
+    def fits(name, value):
+        kind = _SETTINGS.get(name)
+        if kind is None or not isinstance(value, kind):
+            return False
+        if name == "wished":
+            return all(isinstance(one, dict) and all(isinstance(one.get(k), str) for k in ("shop", "objectId", "title")) for one in value)
+        if kind is list:
+            return all(isinstance(one, str) for one in value)
+        if name == "sets":
+            return all(isinstance(one, list) and all(isinstance(key, str) for key in one) for one in value.values())
+        if name == "notes":
+            return all(isinstance(one, str) for one in value.values())
+        return kind is not int or not isinstance(value, bool)
+
+    return {name: value for name, value in found.items() if fits(name, value)}
+
+
+# what the page may ask of the Game Hub on a PC
+PC_ASKS = {
+    "state", "library", "launch", "quit", "screen/begin", "screen/beat", "screen/end", "sound", "windows", "window/focus",
+    "window/close", "keys", "text", "power", "power/cancel", "folders", "files/list", "shot",
+}
+
+
 class Plugin:
     async def _main(self):
         self.watcher = None
@@ -123,6 +698,7 @@ class Plugin:
         self.sign_in = None
         self.finder = None
         self.addresses = {}
+        self.shelves = {}
         self.store_process = None
         self.store_lock = asyncio.Lock()
         self.store_waiting = {}
@@ -134,12 +710,70 @@ class Plugin:
         # the last word about the game that runs
         self.playing = None
         self.bin = self._programs()
+        self.graphics = graphics.Graphics(decky.DECKY_USER_HOME, os.path.join(self.bin, "7zzs"))
+        self.graphics_lock = asyncio.Lock()
+        self.beside_known = {}
+        self.numbers = facts.Numbers()
+        self.sessions = session.Sessions(os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "sessions"))
+        self.session_task = None
+        self.verifying = None
+        asyncio.create_task(asyncio.to_thread(self._keep_version))
+        self.watch_since = 0
+        self.rest_lock = asyncio.Lock()
+        self.remote = remote.Remote(decky.DECKY_USER_HOME, self._environment())
+        self.remote_lock = asyncio.Lock()
+        self.pc = pc.Pc(decky.DECKY_USER_HOME, self.remote.places, self._device_key)
+        self.rest = rest.Rest(os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "screen.json"))
+        # the plugin went while the screen was off
+        await asyncio.to_thread(self.rest.light)
+        self.graphics_jobs = {}
+        # what the power took half way is taken back before anything else
+        try:
+            self.graphics_left = await asyncio.to_thread(self.graphics.recover)
+        except OSError as error:
+            decky.logger.error("graphics: %s", error)
+            self.graphics_left = {"waiting": [], "undone": []}
+        self.report_task = asyncio.create_task(self._send_reports())
+        asyncio.create_task(self._always_dlss())
         self._start_watch()
+        asyncio.create_task(self._look_again())
         # a download that was on its way goes on
         if os.path.exists(os.path.join(decky.DECKY_USER_HOME, ".config/gamehub/store-busy")):
             asyncio.create_task(self._open_store())
 
+    async def _look_again(self):
+        """After an update what the last version said of the saves is old: they
+        are looked at once more, instead of when a game is closed next."""
+        now = str(getattr(decky, "DECKY_PLUGIN_VERSION", "") or "")
+        file = os.path.join(decky.DECKY_USER_HOME, ".config/gamehub/looked-with")
+        with contextlib.suppress(OSError):
+            with open(file, encoding="utf-8") as known:
+                if known.read().strip() == now:
+                    return
+        await asyncio.sleep(30)
+        if not now or not self._settings().get("auto", True):
+            return
+        while self.playing:
+            await asyncio.sleep(20)
+        answer = await self._run("sync", seconds=SYNC_SECONDS)
+        if answer.get("error"):
+            return
+        with contextlib.suppress(OSError):
+            os.makedirs(os.path.dirname(file), exist_ok=True)
+            with open(file, "w", encoding="utf-8") as known:
+                known.write(now)
+        await decky.emit("connected")
+
     async def _unload(self):
+        for job in self.graphics_jobs.values():
+            job["gone"] = True
+        self.report_task.cancel()
+        await asyncio.to_thread(self.rest.light)
+        if self.__dict__.get("session_task"):
+            self.session_task.cancel()
+            self.sessions.end()
+        if self.__dict__.get("film"):
+            await asyncio.to_thread(self.film.stop)
         await self._stop_watch()
         await self.cancel_connect()
         await self._stop(self.finder)
@@ -257,6 +891,7 @@ class Plugin:
             # counts play time in both cases, also before the sign-in
             auto = self._settings().get("auto", True)
             self.watcher = await self._start("watch" if auto else "track")
+            self.watch_since = time.time()
             async for line in self.watcher.stdout:
                 try:
                     event = json.loads(line)
@@ -270,7 +905,14 @@ class Plugin:
                     continue
                 if event.get("game"):
                     self.playing = None if event["game"]["step"] == "closed" else event["game"]
+                    self._session(event["game"])
                     await decky.emit("game", event["game"])
+                    continue
+                if event.get("job"):
+                    await decky.emit("job", event["job"])
+                    continue
+                if event.get("finished"):
+                    await decky.emit("finished", event["finished"])
                     continue
                 if event.get("trace"):
                     await decky.emit("trace", event["trace"])
@@ -508,6 +1150,32 @@ class Plugin:
         except (OSError, ValueError) as error:
             return {"error": f"offline: {error}"}
 
+    async def find_games(self, text: str):
+        """Games to download by a name: the catalogue's, and with it what
+        Steam's own search knows, which forgives a letter too many."""
+        text = text.strip()
+        ours, steams = await asyncio.gather(
+            self.store("search", {"text": text}),
+            asyncio.to_thread(self._ask_store, text),
+            return_exceptions=True,
+        )
+        found = ours if isinstance(ours, list) else []
+        seen = {game["objectId"] for game in found}
+        more = [
+            {"shop": "steam", "objectId": str(one["id"]), "title": one["name"]}
+            for one in (steams if isinstance(steams, list) else [])
+            if str(one["id"]) not in seen
+            and not re.search(r"soundtrack|artbook|season pass|\bdlc\b", one["name"], re.I)
+        ]
+        if more:
+            known = await self.store("known", {"games": more})
+            found = found + (known if isinstance(known, list) and known else more)
+        if not found and isinstance(steams, Exception) and not isinstance(ours, list):
+            decky.logger.info("no answer to a search: %s; %s", ours, steams)
+            return {"error": f"offline: {steams}"}
+        # the ones that can be downloaded come first
+        return sorted(found, key=lambda game: not game.get("sources"))
+
     def _numbers(self, titles):
         # by every way of writing it, the title itself first
         left = {}
@@ -537,11 +1205,25 @@ class Plugin:
 
     @staticmethod
     def _ask_store(text):
+        number = re.fullmatch(r"\s*(\d{3,8})\s*", text) or re.search(r"/app/(\d{1,8})", text)
+        if number:
+            # the user has its number, or its address in the store
+            one = Plugin._by_number(int(number[1]))
+            if one:
+                return [one]
         query = urllib.parse.urlencode({"term": text, "l": "english", "cc": "US"})
         address = f"https://store.steampowered.com/api/storesearch/?{query}"
         with urllib.request.urlopen(address, timeout=10, context=Plugin._certificates()) as answer:
             items = json.load(answer).get("items", [])
         return [{"id": int(item["id"]), "name": str(item["name"])} for item in items]
+
+    @staticmethod
+    def _by_number(number):
+        address = f"https://store.steampowered.com/api/appdetails?appids={number}&filters=basic"
+        with urllib.request.urlopen(address, timeout=10, context=Plugin._certificates()) as answer:
+            found = (json.load(answer) or {}).get(str(number)) or {}
+        name = (found.get("data") or {}).get("name") if found.get("success") else None
+        return {"id": number, "name": str(name)} if name else None
 
     @staticmethod
     def _search_store(title):
@@ -625,7 +1307,117 @@ class Plugin:
                     waiting.set_result({"error": self.store_error or "the store stopped"})
             self.store_waiting.clear()
 
+    @staticmethod
+    def _popular():
+        url = STEAM_STORE + "/api/featuredcategories?cc=VN&l=english"
+        with urllib.request.urlopen(url, timeout=12, context=Plugin._certificates()) as response:
+            rows = json.loads(response.read(2 << 20)).get("top_sellers", {}).get("items", [])
+        seen = {}
+        for item in rows:
+            if item.get("type") != 0 or not item.get("name") or not isinstance(item.get("id"), int):
+                continue
+            if re.search(r"^(steam (frame|deck|controller|machine|base station)\b|valve index\b)|\b(soundtrack|artbook|dlc|season pass)\b", item["name"], re.I):
+                continue
+            key = str(item["id"])
+            seen[key] = {"shop": "steam", "objectId": key, "title": item["name"]}
+        return list(seen.values())[:24]
+
+    @staticmethod
+    def _shelf(text):
+        """The games in one answer of Steam's own search page."""
+        said = json.loads(text)
+        rows = []
+        for part in str(said.get("results_html", "")).split("<a ")[1:]:
+            number = re.search(r'data-ds-appid="(\d+)"', part)
+            title = re.search(r'<span class="title">(.*?)</span>', part, re.S)
+            if not number or not title:
+                continue
+            name = html.unescape(re.sub(r"<[^>]+>", "", title[1])).strip()
+            # 3 and 4: what Steam keeps for adults only
+            marks = re.search(r'data-ds-descids="\[([\d,]*)\]"', part)
+            if marks and {"3", "4"} & set(marks[1].split(",")):
+                continue
+            if not name or re.search(r"\b(soundtrack|artbook|season pass)\b|^(steam (frame|deck|controller|machine)|valve index)\b", name, re.I):
+                continue
+            one = {"shop": "steam", "objectId": number[1], "title": name}
+            liked = re.search(r"(\d{1,3})% of the ([\d,.]+) user reviews", part)
+            if liked:
+                one["liked"] = int(liked[1])
+                one["reviews"] = int(re.sub(r"\D", "", liked[2]))
+            day = re.search(r'class="search_released[^"]*">\s*([^<]*?)\s*</div>', part)
+            if day and day[1]:
+                one["released"] = day[1]
+            tags = re.search(r'data-ds-tagids="\[([\d,]*)\]"', part)
+            if tags and tags[1]:
+                one["tags"] = [int(tag) for tag in tags[1].split(",") if tag]
+            off = re.search(r'data-discount="(\d+)"', part)
+            if off and int(off[1]):
+                one["off"] = int(off[1])
+            rows.append(one)
+        return {"games": rows, "total": int(said.get("total_count") or 0)}
+
+    async def catalogue(self, shelf: str, start: int = 0, tag: int = 0):
+        """A part of one of Steam's lists: {"games", "next", "total"}, each
+        with whether the user's own sources have it. `next`: 0 at the end."""
+        ways = SHELVES.get(shelf)
+        if ways is None:
+            return {"error": "shelf"}
+        start, count = max(0, int(start)), 50
+        wanted = {
+            "query": "", "start": start, "count": count, "infinite": 1,
+            "category1": 998, "cc": "VN", "l": "english", **ways,
+            **({"tags": int(tag)} if tag else {}),
+        }
+        key = (shelf, start, int(tag or 0))
+        kept = self.shelves.get(key)
+        if kept and time.time() - kept[0] < 1800:
+            found = kept[1]
+        else:
+            def read():
+                address = f"{STEAM_STORE}/search/results/?{urllib.parse.urlencode(wanted)}"
+                asked = urllib.request.Request(address, headers={"User-Agent": "GameHub", "Cookie": "birthtime=0"})
+                with urllib.request.urlopen(asked, timeout=15, context=Plugin._certificates()) as answer:
+                    return Plugin._shelf(answer.read(4 << 20).decode("utf-8", "replace"))
+
+            try:
+                found = await asyncio.to_thread(read)
+            except (OSError, ValueError, TypeError) as error:
+                return {"error": f"offline: {error}"}
+            self.shelves[key] = (time.time(), found)
+        games = found["games"]
+        try:
+            known = await asyncio.wait_for(
+                self._store_request("known", {"games": [{k: one[k] for k in ("shop", "objectId", "title")} for one in games]}), 10
+            )
+        except asyncio.TimeoutError:
+            known = None
+        if isinstance(known, list):
+            sources = {str(one.get("objectId")): one.get("sources") for one in known if isinstance(one, dict)}
+            games = [{**one, "sources": sources.get(one["objectId"])} for one in games]
+        after = start + count
+        return {"games": games, "total": found["total"], "next": after if after < found["total"] else 0}
+
     async def store(self, what: str, details: dict):
+        if what != "home" or details.get("list") != "hot":
+            return await self._store_request(what, details)
+        try:
+            answer = await asyncio.wait_for(self._store_request(what, details), 12)
+        except asyncio.TimeoutError:
+            answer = {"error":"timeout"}
+        if isinstance(answer, list) and answer:
+            return [{**row, "catalogue":"hydra"} for row in answer]
+        try:
+            rows = await asyncio.to_thread(self._popular)
+            if rows:
+                known = await asyncio.wait_for(self._store_request("known", {"games":rows}), 10)
+                if isinstance(known,list) and known:
+                    rows = known
+                return [{**row, "catalogue":"steam-vn"} for row in rows]
+        except (OSError, ValueError, TypeError, AttributeError, asyncio.TimeoutError):
+            pass
+        return answer or {"error":"offline: catalogue"}
+
+    async def _store_request(self, what: str, details: dict):
         """Asks gamehub-store; its answer, or {"error"}."""
         for attempt in range(2):
             try:
@@ -638,7 +1430,12 @@ class Plugin:
                 self.store_process.stdin.write((json.dumps(request) + "\n").encode())
                 await self.store_process.stdin.drain()
                 said = await asyncio.wait_for(waiting, STORE_SECONDS)
+            except asyncio.CancelledError:
+                if "number" in locals():
+                    self.store_waiting.pop(number, None)
+                raise
             except asyncio.TimeoutError:
+                self.store_waiting.pop(number, None)
                 return {"error": "timeout"}
             except OSError as error:
                 said = {"error": f"the store stopped: {error}"}
@@ -697,7 +1494,7 @@ class Plugin:
             for kind, names in (
                 ("tall", ("library_capsule_2x", "library_capsule")),
                 ("hero", ("library_hero", "library_hero_2x")),
-                ("wide", ("header", "main_capsule")),
+                ("wide", ("header_2x", "library_header_2x", "header", "main_capsule")),
                 ("logo", ("logo", "logo_2x")),
             ):
                 name = next((assets[one] for one in names if assets.get(one)), None)
@@ -826,6 +1623,163 @@ class Plugin:
         """Which games' achievements are read, and how."""
         return await self._run("trophies", "support", seconds=120)
 
+    async def wallpaper(self, path: str):
+        """A picture the user chose, as a data address; "" when it is none."""
+
+        def read():
+            ending = os.path.splitext(path)[1].lower().lstrip(".")
+            kind = {"png": "png", "jpg": "jpeg", "jpeg": "jpeg", "webp": "webp"}.get(ending)
+            try:
+                if not kind or os.path.getsize(path) > MAX_WALL:
+                    return ""
+                with open(path, "rb") as file:
+                    return f"data:image/{kind};base64,{base64.b64encode(file.read()).decode()}"
+            except OSError:
+                return ""
+
+        return await asyncio.to_thread(read)
+
+    async def check_trophies(self, title: str, steam: int):
+        """Whether playing this game now will bring its achievements."""
+        return await self._run("trophies", "check", title, str(int(steam)) if steam else "-", seconds=90)
+
+    async def live_games(self, games: list):
+        """Which of these games, [{"app", "program"}], tell their achievements
+        to nobody, and the program that listens: {"play", "apps"}. Only copies
+        with a stand-in for Rockstar's own service: a bought one is left as it
+        is."""
+        return await asyncio.to_thread(self._live_games, games)
+
+    @staticmethod
+    def _live_games(games):
+        source = os.path.join(decky.DECKY_PLUGIN_DIR, "live")
+        # outside the plugin: Steam starts it also when the plugin is gone
+        own = os.path.join(decky.DECKY_USER_HOME, ".local/share/gamehub/live")
+        found = []
+        for game in games:
+            folder = os.path.dirname(str(game["program"]))
+            try:
+                names = {name.lower() for name in os.listdir(folder)}
+            except OSError:
+                continue
+            if names & LIVE_GAMES and names & LIVE_STAND_INS and ".egstore" not in names:
+                found.append(int(game["app"]))
+        if not found or not os.path.isdir(source):
+            return {"apps": []}
+        os.makedirs(own, exist_ok=True)
+        for name in os.listdir(source):
+            path, target = os.path.join(source, name), os.path.join(own, name)
+            with open(path, "rb") as file:
+                data = file.read()
+            try:
+                with open(target, "rb") as file:
+                    if file.read() == data:
+                        continue
+            except OSError:
+                pass
+            # a game may be running from the old one
+            with open(target + ".new", "wb") as file:
+                file.write(data)
+            os.chmod(target + ".new", 0o755 if name == "play" else 0o644)
+            os.replace(target + ".new", target)
+        return {"play": os.path.join(own, "play"), "apps": found}
+
+    async def live_kept(self, programs: list):
+        """The programs that are listened to, for the page that says so."""
+        path = os.path.join(decky.DECKY_USER_HOME, ".config/gamehub/sync/live-programs.json")
+        with open(path, "w", encoding="utf-8") as file:
+            json.dump([str(one) for one in programs], file)
+
+    async def steam_accounts(self, mine: list | None = None):
+        """Whose achievements in Steam are the user's; `mine`: these are."""
+        if mine is None:
+            return await self._run("trophies", "accounts", seconds=30)
+        return await self._run("trophies", "accounts", "choose", *[str(int(one)) for one in mine], seconds=180)
+
+    async def epic_list(self, sandbox: str):
+        """The achievements of a game Steam doesn't have, from Epic's store:
+        their names, pictures, and how many players have them."""
+        if not re.fullmatch(r"[0-9a-f]{32}", sandbox):
+            return {"error": "not a game"}
+        try:
+            found = await asyncio.to_thread(self._epic_list, sandbox)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            decky.logger.info("no list from Epic: %s", error)
+            return {"error": f"offline: {error}"}
+        if not found:
+            return {"error": "no list"}
+        return await self._run("trophies", "epic", sandbox, json.dumps(found), seconds=120)
+
+    @staticmethod
+    def _ask_epic(request):
+        ask = urllib.request.Request(
+            EPIC,
+            data=json.dumps(request).encode(),
+            headers={"Content-Type": "application/json", "User-Agent": "GameHub"},
+        )
+        with urllib.request.urlopen(ask, timeout=20, context=Plugin._certificates()) as answer:
+            return json.loads(answer.read(8 * 1024 * 1024))
+
+    @staticmethod
+    def _epic_list(sandbox):
+        found = []
+        for locale in ("vi", "en"):
+            answer = Plugin._ask_epic(
+                {"query": EPIC_ACHIEVEMENTS, "variables": {"sandboxId": sandbox, "locale": locale}}
+            )
+            record = ((answer.get("data") or {}).get("Achievement") or {}).get("productAchievementsRecordBySandbox")
+            rows = (record or {}).get("achievements") or []
+            if locale == "vi" and rows and not all((i.get("achievement") or {}).get("unlockedDisplayName") for i in rows):
+                continue
+            used = set()
+            for item in rows:
+                one = item["achievement"]
+                if not one.get("name") or one["name"] in used:
+                    continue
+                used.add(one["name"])
+                rare = (one.get("rarity") or {}).get("percent")
+                found.append(
+                    {
+                        "name": one["name"],
+                        "title": one.get("unlockedDisplayName") or one["name"],
+                        "description": one.get("unlockedDescription") or "",
+                        "icon": one.get("unlockedIconLink") or "",
+                        "hidden": bool(one.get("hidden")),
+                        **({"percent": float(rare)} if rare is not None else {}),
+                    }
+                )
+            if found:
+                break
+        return found
+
+    async def epic_pictures(self, title: str):
+        """{"tall", "wide"} of a game Steam doesn't have, or nothing."""
+        if title not in self.addresses:
+            try:
+                self.addresses[title] = await asyncio.to_thread(self._epic_pictures, title)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                decky.logger.info("no pictures from Epic: %s", error)
+                return {}
+        return self.addresses[title]
+
+    @staticmethod
+    def _epic_pictures(title):
+        wanted = {plain(form) for form in forms(title)}
+        # one is written with Roman numbers, the other isn't
+        roman = {"ii": "2", "iii": "3", "iv": "4"}
+        words = [roman.get(word, word) for word in title.lower().split()]
+        wanted.add(plain(" ".join(words)))
+        answer = Plugin._ask_epic({"query": EPIC_SEARCH, "variables": {"keywords": " ".join(words)}})
+        games = answer["data"]["Catalog"]["searchStore"]["elements"]
+        for game in games:
+            if plain(game["title"]) not in wanted:
+                continue
+            kinds = {one["type"]: one["url"] for one in game.get("keyImages") or []}
+            tall = kinds.get("OfferImageTall") or kinds.get("DieselStoreFrontTall") or kinds.get("Thumbnail")
+            wide = kinds.get("OfferImageWide") or kinds.get("DieselStoreFrontWide")
+            return {kind: url for kind, url in (("tall", tall), ("wide", wide)) if url}
+        return {}
+
     async def steam_trophies(self, games: list):
         """What Steam says of its own games: kept with the rest."""
         return await self._run("trophies", "steam", json.dumps(games), seconds=180) if games else {}
@@ -866,6 +1820,11 @@ class Plugin:
             return {"running": True, "scan": self.scanned}
         return {"running": running, **await self._run("scan", "last", seconds=20)}
 
+    async def rehearse_trophy(self, title: str, steam: int, writer: str = ""):
+        """The way from a file to the user, tried with a file of its own: the
+        game's aren't touched."""
+        return await self._run("trophies", "rehearse", title, str(int(steam)), writer if writer in ("RUNE", "CODEX") else "Goldberg", seconds=30)
+
     async def export_trophies(self):
         """All achievements in one file in Downloads."""
         folder = os.path.join(decky.DECKY_USER_HOME, "Downloads")
@@ -876,20 +1835,1061 @@ class Plugin:
         """Achievements with rules that somebody made for a game."""
         return await self._run("trophies", "import", path, seconds=120)
 
-    async def why_trophies(self, title: str, steam: int):
-        """What was looked at for a game's achievements, step by step."""
-        return await self._run("trophies", "why", title, str(steam) if steam else "-", seconds=90)
-
     async def scan_trophies(self):
-        return await self._run("trophies", "scan")
+        if not hasattr(self, "_local_lock"):
+            self._local_lock = asyncio.Lock()
+        if self._local_lock.locked() or (self.scan_task and not self.scan_task.done()):
+            return {"error": "scan-running"}
+        async with self._local_lock:
+            return await self._run("trophies", "scan", seconds=180)
 
     async def learn_trophies(self, title: str, steam: int):
         """The whole list of a game's achievements, from Steam's public page."""
         return await self._run("trophies", "learn", title, str(int(steam)), seconds=120)
 
-    async def mark_trophy(self, title: str, steam: int, name: str, done: bool):
-        number = str(steam) if steam else "-"
-        return await self._run("trophies", "mark", title, number, name, "on" if done else "off")
+    async def diagnose(self, program: str, app: int, places: list, title: str = ""):
+        """What can be seen of a game from outside: its program, its prefix,
+        and the files of its save."""
+
+        def look():
+            home = decky.DECKY_USER_HOME
+            path = program.strip().strip('"')
+            prefix = None
+            for base in (".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam"):
+                one = os.path.join(home, base, "steamapps/compatdata", str(int(app)))
+                if app and os.path.isdir(os.path.join(one, "pfx/drive_c")):
+                    prefix = one
+                    break
+            proton = None
+            if prefix:
+                with contextlib.suppress(OSError):
+                    with open(os.path.join(prefix, "version"), encoding="utf-8", errors="replace") as file:
+                        proton = file.read(80).strip()
+            beside = _beside(os.path.dirname(path)) if path else _beside("")
+            return {
+                "beside": beside,
+                "registry": _registry(prefix, title, beside["engine"]),
+                "program": bool(path) and os.path.isfile(path),
+                "folder": bool(path) and os.path.isdir(os.path.dirname(path)),
+                "prefix": bool(prefix),
+                "proton": proton,
+                "files": _save_files(home, places),
+            }
+
+        return await asyncio.to_thread(look)
+
+    async def keep_diagnosis(self, title: str, report: dict):
+        """Writes a report to Downloads, for the user to hand on."""
+
+        def write():
+            home = decky.DECKY_USER_HOME
+            folder = os.path.join(home, "Downloads")
+            os.makedirs(folder, exist_ok=True)
+            name = re.sub(r"[^\w.-]+", " ", title).strip()[:60] or "game"
+            path = os.path.join(folder, f"GameHub {name}.json")
+            with open(path + ".new", "w", encoding="utf-8") as file:
+                file.write(_private(json.dumps(report, ensure_ascii=False, indent=1), home))
+            os.replace(path + ".new", path)
+            with contextlib.suppress(OSError, AttributeError):
+                owner = os.stat(home)
+                os.chown(path, owner.st_uid, owner.st_gid)
+            return {"file": path}
+
+        try:
+            kept = await asyncio.to_thread(write)
+        except OSError as error:
+            return {"error": str(error)}
+        if title != "cai dat":
+            # to the user's own Drive as well: nothing to carry over by hand
+            answer = await self._run("scan", "hand-in", title, kept["file"], seconds=90)
+            kept["sent"] = bool(answer.get("sent"))
+            if not kept["sent"]:
+                await asyncio.to_thread(self._report_later, title, kept["file"])
+        return kept
+
+    # ---- a fault, with everything that is known of it
+
+    async def record_shot(self, name: str):
+        """Keeps what Steam's quick menu looks like now, for the next report."""
+        shots = self.__dict__.setdefault("record_shots", [])
+        if name == "":
+            shots.clear()
+            return {"kept": 0}
+        if sum(len(one.get("picture", "")) for one in shots) > record.MOST_PICTURES:
+            return {"kept": len(shots), "full": True}
+        found = await asyncio.to_thread(record.shoot)
+        shots.extend({"page": str(name)[:40], **one} for one in found)
+        return {"kept": len(shots), "good": any("picture" in one for one in found), "error": next((one["error"] for one in found if "error" in one), "")}
+
+    # ---- what a session was like
+
+    def _session(self, game):
+        """Begins and ends with the game; told many times of the same one."""
+        title = game.get("title") or ""
+        if game.get("step") == "closed":
+            if self.session_task:
+                self.session_task.cancel()
+                self.session_task = None
+                asyncio.create_task(self._session_over(game.get("shortcut")))
+            return
+        if self.sessions.now and self.sessions.now["title"] == title and self.session_task:
+            return
+        if self.session_task:
+            self.session_task.cancel()
+            self.sessions.end()
+        self.sessions.begin(title)
+        self.session_task = asyncio.create_task(self._sample())
+
+    async def _sample(self):
+        # its own eyes: the rates are between two looks
+        numbers = facts.Numbers()
+        while True:
+            look = await asyncio.to_thread(numbers.look, decky.DECKY_USER_HOME)
+            # asleep between two looks: that time was not played
+            self.sessions.add(look)
+            await asyncio.sleep(self.sessions.now["every"] if self.sessions.now else 15)
+
+    async def _session_over(self, shortcut):
+        began = self.sessions.now["startedMs"] / 1000 if self.sessions.now else time.time()
+        ended = time.time()
+        # a dump is written a moment after
+        await asyncio.sleep(6)
+        users = [path for _, path in _prefix_users(decky.DECKY_USER_HOME, None, shortcut)] if shortcut else []
+        found = await asyncio.to_thread(session.signs, began, ended, users)
+        self.sessions.end(found)
+
+    async def session_look(self, title: str, started: int, ended: int):
+        """What was noted of one time a game was played; {} when nothing was."""
+        found = await asyncio.to_thread(self.sessions.find, title, int(started), int(ended))
+        return json.loads(_private(json.dumps(found), decky.DECKY_USER_HOME)) if found else {}
+
+    async def verify_files(self, program: str, stop: bool = False):
+        """Checks a game's files against the lists of sums that came with it."""
+        if stop:
+            self.verifying = None
+            return {}
+        if self.verifying:
+            return {"error": "busy"}
+        folder = os.path.dirname(os.path.realpath(program))
+        # the program may lie deep in the game
+        for _ in range(4):
+            above = os.path.dirname(folder)
+            if re.search(r"^(x64|x86|win64|win32|bin|binaries|retail|dx1[12])$", os.path.basename(folder), re.I):
+                folder = above
+        if folder.count(os.sep) < 3 or not os.path.isdir(folder):
+            return {"error": "file-gone"}
+        mark = self.verifying = object()
+        loop, last = asyncio.get_running_loop(), [0.0]
+
+        def tell(done, total):
+            if time.monotonic() - last[0] > 0.7:
+                last[0] = time.monotonic()
+                asyncio.run_coroutine_threadsafe(decky.emit("verifying", {"done": done, "total": total}), loop)
+
+        try:
+            return await asyncio.to_thread(session.verify, folder, tell, lambda: self.verifying is not mark)
+        except OSError as error:
+            return {"error": type(error).__name__}
+        finally:
+            if self.verifying is mark:
+                self.verifying = None
+
+    # ---- the version before this one
+
+    def _keep_version(self):
+        """A copy of what runs now, so that the next version can be undone."""
+        try:
+            plugin = os.path.dirname(os.path.abspath(__file__))
+            with open(os.path.join(plugin, "package.json"), encoding="utf-8") as file:
+                version = json.load(file)["version"]
+            folder = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "versions")
+            target = os.path.join(folder, f"GameHub-Decky-{version}.zip")
+            if os.path.exists(target) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+                return
+            os.makedirs(folder, exist_ok=True)
+            with zipfile.ZipFile(target + ".new", "w", zipfile.ZIP_STORED) as out:
+                for base, folders, names in os.walk(plugin):
+                    folders[:] = [name for name in folders if name != "__pycache__"]
+                    for name in names:
+                        path = os.path.join(base, name)
+                        out.write(path, "GameHub/" + os.path.relpath(path, plugin))
+            os.replace(target + ".new", target)
+            number = lambda path: [int(part) for part in re.findall(r"\d+", os.path.basename(path))]
+            for old in sorted(glob.glob(os.path.join(folder, "GameHub-Decky-*.zip")), key=number)[:-2]:
+                os.remove(old)
+        except (OSError, ValueError, KeyError) as error:
+            decky.logger.warning("version copy: %s", error)
+
+    async def older_version(self, take: bool = False):
+        """The kept version before this one; `take`: into Downloads."""
+
+        def look():
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "package.json"), encoding="utf-8") as file:
+                own = json.load(file)["version"]
+            folder = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "versions")
+            kept = [path for path in glob.glob(os.path.join(folder, "GameHub-Decky-*.zip")) if not path.endswith(f"-{own}.zip")]
+            if not kept:
+                return {}
+            path = max(kept, key=os.path.getmtime)
+            with zipfile.ZipFile(path) as one:
+                if one.testzip():
+                    return {"error": "damaged"}
+            answer = {"version": os.path.basename(path)[14:-4]}
+            if take:
+                folder = os.path.join(decky.DECKY_USER_HOME, "Downloads")
+                os.makedirs(folder, exist_ok=True)
+                shutil.copyfile(path, os.path.join(folder, os.path.basename(path)))
+                answer["file"] = os.path.basename(path)
+            return answer
+
+        try:
+            return await asyncio.to_thread(look)
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
+            return {"error": type(error).__name__}
+
+    async def device_numbers(self):
+        """The sensors, for the line beside a download. Only when asked."""
+        return await asyncio.to_thread(self.numbers.look, decky.DECKY_USER_HOME)
+
+    async def health_facts(self):
+        """What Game Hub's own parts are like now. Only reads."""
+        watching = self.watcher is not None and self.watcher.returncode is None
+
+        def look():
+            home = decky.DECKY_USER_HOME
+            state = os.path.join(home, ".config/gamehub/sync")
+            looked, bad = facts.broken_files(state) if os.path.isdir(state) else (0, [])
+            env = self._environment()
+            return {
+                "version": getattr(decky, "DECKY_PLUGIN_VERSION", "?"),
+                "lacks": [name for name in PROGRAMS if not os.path.exists(os.path.join(self.bin, name))],
+                "programs": facts.own_parts(),
+                "files": looked,
+                "broken": bad[:10],
+                "unfinished": facts.unfinished(state),
+                "state": os.path.isdir(state),
+                "writable": os.access(state, os.W_OK) if os.path.isdir(state) else None,
+                "free": shutil.disk_usage(home).free,
+                "dim": bool(glob.glob("/sys/class/backlight/*")),
+                "panel": self.rest._panels(),
+                "gamescopectl": shutil.which("gamescopectl", path=env.get("PATH")) is not None,
+                "inputs": sum(os.access(one, os.R_OK) for one in glob.glob("/dev/input/event*")),
+            }
+
+        found = await asyncio.to_thread(look)
+        return {**found, "watching": watching, "watchSeconds": int(time.time() - self.watch_since) if watching and self.watch_since else 0, "store": self.store_process is not None and self.store_process.returncode is None}
+
+    async def health_ping(self, part: str):
+        """Whether a program answers, and how fast."""
+        began = time.monotonic()
+        if part == "sync":
+            answer = await self._run("scan", "last", seconds=10)
+        else:
+            answer = await asyncio.wait_for(self._store_request("state", {}), 15)
+        error = answer.get("error") if isinstance(answer, dict) else None
+        return {"error": error, "ms": int((time.monotonic() - began) * 1000)}
+
+    async def health_restart_watch(self):
+        """Only when it stopped: one that runs may be counting a game."""
+        if self.watcher is not None and self.watcher.returncode is None:
+            return {"was": True}
+        await self._stop_watch()
+        self._start_watch()
+        await asyncio.sleep(2)
+        return {"was": False, "on": self.watcher is not None and self.watcher.returncode is None}
+
+    async def health_save(self, text: str, keep: bool = True):
+        """The report the user wants to hand on, in Downloads, or only without
+        what is private (to copy). Nothing is sent."""
+
+        def write():
+            if not keep:
+                return {"text": _private(str(text)[:400_000], decky.DECKY_USER_HOME)}
+            folder = os.path.join(decky.DECKY_USER_HOME, "Downloads")
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, "GameHub bao cao.txt")
+            with open(path + ".new", "w", encoding="utf-8") as file:
+                file.write(_private(str(text)[:400_000], decky.DECKY_USER_HOME))
+            os.replace(path + ".new", path)
+            return {"file": os.path.basename(path)}
+
+        try:
+            return await asyncio.to_thread(write)
+        except OSError as error:
+            return {"error": type(error).__name__}
+
+    async def record_health(self):
+        """The parts Game Hub is made of: each is there, and answers."""
+        checks = []
+        add = lambda name, good, text: checks.append({"name": name, "good": bool(good), "text": str(text)[:160]})
+        lacks = [name for name in ("gamehub-sync", "gamehub-store", "rclone", "7zzs") if not os.access(os.path.join(self.bin, name), os.X_OK)]
+        add("File của Game Hub", not lacks, f"Thiếu {', '.join(lacks)}" if lacks else "Đủ và chạy được")
+        began = time.monotonic()
+        answer = await self._run("scan", "last", seconds=30)
+        add("Bộ đồng bộ save", "error" not in answer, answer.get("error") or f"Trả lời sau {time.monotonic() - began:.1f} giây")
+        add("Theo dõi game đang chạy", self.watcher is not None and self.watcher.returncode is None, "Đang chạy" if self.watcher is not None and self.watcher.returncode is None else "Đã dừng")
+
+        def rest():
+            home = decky.DECKY_USER_HOME
+            free = shutil.disk_usage(home).free
+            add("Ổ đĩa", free > 5 << 30, f"Còn trống {free / (1 << 30):.0f} GB")
+            try:
+                folder = os.path.join(home, "Downloads")
+                os.makedirs(folder, exist_ok=True)
+                with tempfile.TemporaryFile(dir=folder):
+                    add("Ghi vào Downloads", True, "Được")
+            except OSError as error:
+                add("Ghi vào Downloads", False, type(error).__name__)
+            for name, address in (("Kết nối Steam", "https://store.steampowered.com/robots.txt"), ("Kết nối GitHub", "https://api.github.com/zen")):
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(address, headers={"User-Agent": "GameHub"}), timeout=8, context=self._certificates()):
+                        add(name, True, "Được")
+                except (OSError, ValueError) as error:
+                    add(name, False, type(error).__name__)
+            try:
+                found = record.windows()
+                add("Chụp được bảng", found, f"{len(found)} cửa sổ" if found else "Không thấy bảng của Steam")
+            except (OSError, ValueError, KeyError) as error:
+                add("Chụp được bảng", False, type(error).__name__)
+
+        await asyncio.to_thread(rest)
+        return {"checks": checks}
+
+    async def record_film(self, on: bool):
+        """Begins the films of a recording, or says how they go."""
+        film = self.__dict__.get("film")
+        if on:
+            if film:
+                await asyncio.to_thread(film.stop)
+            film = self.film = record.Film(os.path.join(decky.DECKY_USER_HOME, ".cache/gamehub-recording"))
+            env = self._environment()
+            env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.stat(decky.DECKY_USER_HOME).st_uid}")
+            film.start(env)
+        if not film:
+            return {"on": False}
+        return {"on": True, "frames": len(film.frames), "screen": bool(film.screen), "why": film.why}
+
+    async def record_send(self, report: dict):
+        """Writes it to Downloads and puts it on the user's own Drive."""
+        shots, self.record_shots = self.__dict__.get("record_shots", []), []
+        film, self.film = self.__dict__.get("film"), None
+        title = "ghi loi"
+
+        def write():
+            home = decky.DECKY_USER_HOME
+            if film:
+                film.stop()
+            whole = {
+                "film": {"frames": len(film.frames), "screen": bool(film.screen), "why": film.why} if film else None,
+                "format": 1, "atMs": int(time.time() * 1000), "version": getattr(decky, "DECKY_PLUGIN_VERSION", "?"),
+                "device": record.device(), "graphics": record.games_of(self.graphics.base), "panel": report,
+            }
+            logs = getattr(decky, "DECKY_PLUGIN_LOG_DIR", "")
+            names = sorted((os.path.join(logs, n) for n in os.listdir(logs) if n.endswith(".log")), key=os.path.getmtime) if logs and os.path.isdir(logs) else []
+            whole["calls"] = list(CALLS)
+            whole["log"] = record.tail(names[-1], 250) if names else []
+            text = _private(json.dumps(whole, ensure_ascii=False, indent=1), home)
+            # the pictures are no words: nothing in them is to be replaced
+            room = record.MOST_PICTURES
+            kept = []
+            for one in shots:
+                room -= len(one.get("picture", ""))
+                if room > 0:
+                    kept.append(one)
+            near = film.near([int(one.get("atMs", 0)) for one in report.get("faults", []) if isinstance(one, dict)], record.MOST_NEAR) if film else []
+            text = text[: text.rindex("}")].rstrip() + ',\n "pictures": ' + json.dumps(kept) + ',\n "frames": ' + json.dumps(near) + "\n}\n"
+            folder = os.path.join(home, "Downloads")
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, "GameHub ghi loi.json")
+            with open(path + ".new", "w", encoding="utf-8") as file:
+                file.write(text)
+            os.replace(path + ".new", path)
+            with contextlib.suppress(OSError, AttributeError):
+                owner = os.stat(home)
+                os.chown(path, owner.st_uid, owner.st_gid)
+            video = 0
+            if film:
+                # too large for Drive: it stays here, for the user to hand on
+                there = os.path.join(folder, "GameHub ghi man hinh.zip")
+                with contextlib.suppress(OSError):
+                    video = film.pack(there)
+                    if video:
+                        owner = os.stat(home)
+                        os.chown(there, owner.st_uid, owner.st_gid)
+                film.forget()
+            return {"file": path, "bytes": os.path.getsize(path), "pictures": sum("picture" in one for one in kept), "video": video, "screen": bool(film and film.screen)}
+
+        try:
+            kept = await asyncio.to_thread(write)
+        except (OSError, ValueError) as error:
+            return {"error": str(error)}
+        answer = await self._run("scan", "hand-in", title, kept["file"], seconds=120)
+        kept["sent"] = bool(answer.get("sent"))
+        if not kept["sent"]:
+            await asyncio.to_thread(self._report_later, title, kept["file"])
+        return kept
+
+    # ---- reports that wait for the network
+
+    def _reports_file(self):
+        return os.path.join(decky.DECKY_USER_HOME, ".config/gamehub/reports.json")
+
+    def _report_later(self, title, file):
+        """The same report is kept once, by what is in it."""
+        waiting = graphics.read_json(self._reports_file(), {}) or {}
+        waiting[self._hash(file)[:24]] = {"title": title, "file": file, "tries": 0, "next": time.time() + REPORT_AGAIN[0]}
+        graphics.write_json(self._reports_file(), dict(list(waiting.items())[-20:]))
+
+    async def _send_reports(self):
+        while True:
+            await asyncio.sleep(15)
+            waiting = await asyncio.to_thread(graphics.read_json, self._reports_file(), {}) or {}
+            for id_, one in list(waiting.items()):
+                if one["next"] > time.time():
+                    continue
+                # another one of that name was written since: this one is old
+                there = os.path.isfile(one["file"]) and (await asyncio.to_thread(self._hash, one["file"]))[:24] == id_
+                sent = there and (await self._run("scan", "hand-in", one["title"], one["file"], seconds=90)).get("sent")
+                now = await asyncio.to_thread(graphics.read_json, self._reports_file(), {}) or {}
+                if sent or not there:
+                    now.pop(id_, None)
+                elif id_ in now:
+                    tries = one["tries"] + 1
+                    now[id_].update(tries=tries, next=time.time() + REPORT_AGAIN[min(tries, len(REPORT_AGAIN) - 1)])
+                await asyncio.to_thread(graphics.write_json, self._reports_file(), now)
+
+    # ---- frame generation, one game at a time
+
+    async def _graphics(self, work, *args, lock=True):
+        """Its answer, or {"error": code, "detail"}. What writes goes one after
+        the other."""
+        try:
+            if not lock:
+                return await asyncio.to_thread(work, *args)
+            async with self.graphics_lock:
+                return await asyncio.to_thread(work, *args)
+        except graphics.Refused as error:
+            return {"error": error.code, "detail": error.detail}
+        except (OSError, ValueError, KeyError) as error:
+            decky.logger.error("graphics: %r", error)
+            return {"error": "DISK", "detail": type(error).__name__}
+
+    async def graphics_state(self):
+        left, self.graphics_left = self.graphics_left, {"waiting": self.graphics_left["waiting"], "undone": []}
+        packages = await self._graphics(self.graphics.list_packages, lock=False)
+        return {**packages, "left": left}
+
+    async def graphics_scan(self, games: list):
+        """Looks at each game; `graphics_progress` tells how far it is."""
+        for job in self.graphics_jobs.values():
+            job["gone"] = True
+        id_ = os.urandom(8).hex()
+        job = self.graphics_jobs[id_] = {"gone": False}
+        loop = asyncio.get_running_loop()
+
+        def tell(now):
+            asyncio.run_coroutine_threadsafe(decky.emit("graphics_progress", {**now, "jobId": id_}), loop)
+
+        async def run():
+            # a game that runs needs the disk more
+            while self.playing and not job["gone"]:
+                await asyncio.sleep(5)
+            rows = await self._graphics(self.graphics.scan, games[:2000], tell, lambda: job["gone"], lock=False)
+            self.graphics_jobs.pop(id_, None)
+            await decky.emit("graphics_progress", {"jobId": id_, "done": True, "cancelled": job["gone"], "error": rows.get("error") if isinstance(rows, dict) else None})
+
+        job["task"] = asyncio.create_task(run())
+        return {"jobId": id_, "total": len(games)}
+
+    async def graphics_cancel(self, job: str):
+        if one := self.graphics_jobs.get(job):
+            one["gone"] = True
+
+    async def graphics_import(self, path: str):
+        """GameHub-Graphics.zip, GameHub-Runtime.zip, or one package."""
+        runtimes = await self._graphics(self._bring_runtimes, str(path))
+        if runtimes.get("added"):
+            return runtimes
+        return await self._graphics(self.graphics.bring, str(path))
+
+    def _bring_runtimes(self, path):
+        own = os.path.join(decky.DECKY_USER_HOME, ".local/share/gamehub/runtimes")
+        added = []
+        if not zipfile.is_zipfile(path):
+            return {"added": []}
+        with zipfile.ZipFile(path) as bundle:
+            for entry in bundle.infolist():
+                name = entry.filename.replace("\\", "/").rsplit("/", 1)[-1]
+                if name not in BROUGHT or entry.file_size > MOST_OF_A_RUNTIME:
+                    continue
+                os.makedirs(own, exist_ok=True)
+                file = os.path.join(own, name)
+                with bundle.open(entry) as source, open(file + ".new", "wb") as out:
+                    shutil.copyfileobj(source, out, 1 << 20)
+                if self._hash(file + ".new") == BROUGHT[name]:
+                    os.replace(file + ".new", file)
+                    added.append(name)
+                else:
+                    os.remove(file + ".new")
+        return {"added": added}
+
+    async def graphics_profiles(self):
+        return await self._graphics(self.graphics.profiles, lock=False)
+
+    async def graphics_fetch(self):
+        """The packages from their authors' pages; `graphics_fetch` tells how far."""
+        loop = asyncio.get_running_loop()
+        last = [0.0]
+
+        def tell(now):
+            if time.monotonic() - last[0] > 0.4 or now.get("unpacking"):
+                last[0] = time.monotonic()
+                asyncio.run_coroutine_threadsafe(decky.emit("graphics_fetch", now), loop)
+
+        return await self._graphics(self.graphics.fetch, tell, self._certificates())
+
+    async def graphics_tune(self, install: str, extra: dict, sr: str | None = None, multiplier: int | None = None):
+        return await self._graphics(self.graphics.tune, install, extra, sr, int(multiplier) if multiplier else None)
+
+    async def _always_dlss(self):
+        """Games set up before go over to DLSS' frame generation as well."""
+        done = await self._graphics(self.graphics.always_dlss, self._certificates())
+        if isinstance(done, list) and done:
+            decky.logger.info("graphics: %s now takes DLSS", ", ".join(done))
+
+    async def graphics_forget(self, package: str):
+        return await self._graphics(self.graphics.forget, package) or {}
+
+    # ---- the PC that is streamed from
+
+    async def _remote(self, work, *args):
+        async with self.remote_lock:
+            try:
+                return await asyncio.to_thread(work, *args) or {}
+            except LookupError as error:
+                return {"error": str(error.args[0])}
+            except (OSError, ValueError) as error:
+                decky.logger.warning("remote: %s", type(error).__name__)
+                return {"error": type(error).__name__}
+
+    async def remote_state(self):
+        return await self._remote(self.remote.state)
+
+    async def remote_look(self, uuid: str):
+        return await self._remote(self.remote.look, str(uuid))
+
+    async def remote_refresh(self, uuid: str):
+        return await self._remote(self.remote.refresh, str(uuid))
+
+    async def remote_wake(self, uuid: str):
+        return await self._remote(self.remote.wake, str(uuid))
+
+    async def remote_woke(self, uuid: str, seconds: int):
+        return await self._remote(self.remote.woke, str(uuid), int(seconds))
+
+    async def remote_choose(self, uuid: str, wish: dict, app: int | None = None):
+        return await self._remote(self.remote.choose, str(uuid), dict(wish), app)
+
+    async def remote_prepare(self, uuid: str, app: int, add: bool = False):
+        return await self._remote(self.remote.prepare, str(uuid), int(app), bool(add))
+
+    async def remote_quit(self, uuid: str):
+        return await self._remote(self.remote.prepare_quit, str(uuid))
+
+    async def remote_open(self):
+        return await self._remote(self.remote.prepare_open)
+
+    # ---- the Game Hub on that PC
+
+    def _device_key(self, folder):
+        subprocess.run([os.path.join(self.bin, "gamehub-sync"), "--json", "device-key", folder], check=True, capture_output=True, timeout=30, env=self._environment())
+
+    async def _pc(self, work, *args):
+        try:
+            return await asyncio.to_thread(work, *args) or {}
+        except pc.PcError as error:
+            return {"error": str(error)}
+        except LookupError as error:
+            return {"error": str(error.args[0])}
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            decky.logger.warning("pc: %s", type(error).__name__)
+            return {"error": type(error).__name__}
+
+    async def pc_known(self, uuid: str):
+        return {"known": str(uuid) in await asyncio.to_thread(self.pc.known)}
+
+    async def pc_meet(self, uuid: str):
+        return await self._pc(self.pc.meet, str(uuid), os.uname().nodename if os.uname().nodename not in ("localhost", "") else "GPD WIN 5")
+
+    async def pc_met(self):
+        return await self._pc(self.pc.met)
+
+    async def pc_part(self, uuid: str):
+        return await self._pc(self.pc.part, str(uuid))
+
+    async def pc_ask(self, uuid: str, what: str, body: dict | None = None):
+        # the parts of a file go another way
+        if what not in PC_ASKS:
+            return {"error": "unknown"}
+        return await self._pc(functools.partial(self.pc.ask, str(uuid), what, dict(body or {}), seconds=30 if what == "shot" else 8))
+
+    async def pc_move(self, uuid: str, folder: str, path: str, here: str, up: bool):
+        """A file to the PC (`up`) or from it; how far it is goes out as an
+        event. One at a time."""
+        if self.pc.moving.get("on"):
+            return {"error": "already-moving"}
+        self.pc.moving = {"on": True}
+        loop, last = asyncio.get_running_loop(), [0.0]
+
+        def tell(part):
+            if time.monotonic() - last[0] > 0.4 or part >= 1:
+                last[0] = time.monotonic()
+                asyncio.run_coroutine_threadsafe(decky.emit("pc_move", {"part": part, "name": os.path.basename(path)}), loop)
+
+        try:
+            if up:
+                return {"done": True, **await self._pc(self.pc.send, str(uuid), str(folder), str(path), str(here), tell)}
+            done = await self._pc(lambda: {"path": self.pc.fetch(str(uuid), str(folder), str(path), str(here), tell)})
+            return {"done": "error" not in done, **done}
+        finally:
+            self.pc.moving = {}
+
+    async def pc_move_stop(self):
+        self.pc.moving["stop"] = True
+
+    async def remote_last(self):
+        return await asyncio.to_thread(self.remote.last)
+
+    async def find_program(self, program: str):
+        """A program that isn't where it was: the ones of the same name in what
+        is left of its folders, nearest first. Looks at names alone."""
+        path = os.path.realpath(str(program).strip().strip('"'))
+
+        def look():
+            name, at = os.path.basename(path).lower(), os.path.dirname(path)
+            began = time.monotonic()
+            # one folder above what is left, never a whole drive or home
+            while not os.path.isdir(at) and at != os.path.dirname(at):
+                at = os.path.dirname(at)
+            if at.count(os.sep) < 3 or at == os.path.realpath(decky.DECKY_USER_HOME):
+                return {"found": [], "folder": ""}
+            found = []
+            for here, folders, files in os.walk(at):
+                folders[:] = sorted(f for f in folders if here[len(at):].count(os.sep) < 6 and not f.startswith("."))
+                found += [os.path.join(here, one) for one in files if one.lower() == name]
+                if len(found) > 8 or time.monotonic() - began > 6:
+                    break
+            return {"found": sorted(found, key=len)[:8], "folder": at}
+
+        try:
+            return await asyncio.to_thread(look)
+        except OSError as error:
+            return {"error": str(error), "found": []}
+
+    async def graphics_look(self, program: str, choice: dict | None = None):
+        return await self._graphics(self.graphics.look, program, choice, lock=False)
+
+    async def graphics_plan(self, program: str, app: int, shortcut: bool, options: str, sr: str, fg: str, multiplier: int, proxy: str = "dxgi.dll", extra: dict | None = None, takeover: bool = False):
+        return await self._graphics(self.graphics.plan, program, app, shortcut, options, sr, fg, int(multiplier), proxy, extra, bool(takeover))
+
+    async def graphics_apply(self, install: str, plan: str, options: str):
+        return await self._graphics(self.graphics.apply, install, plan, options)
+
+    async def graphics_commit(self, install: str, receipt: str, options: str):
+        return await self._graphics(self.graphics.commit, install, receipt, options)
+
+    async def graphics_verify(self, install: str, since: int = 0):
+        return await self._graphics(self.graphics.verify, install, since)
+
+    async def graphics_rollback(self, install: str, receipt: str, options: str | None = None):
+        return await self._graphics(self.graphics.rollback, install, receipt, options)
+
+    # ---- a place a save may be in, before the user says yes to it
+
+    async def place_states(self, paths: list):
+        """For each: why nothing is there, or its files, newest first."""
+        return await asyncio.to_thread(lambda: [self._place_state(str(path)) for path in paths[:12]])
+
+    @staticmethod
+    def _place_state(path):
+        out = {"path": path, "state": "ok", "count": 0, "newestMs": 0, "bytes": 0, "files": []}
+        if not os.path.lexists(path):
+            # which part is missing: the drive, or only this folder
+            drive = re.match(r"(/run/media/[^/]+/[^/]+|/run/media/[^/]+|/mnt/[^/]+|/media/[^/]+/[^/]+)", path)
+            gone = bool(drive) and not (os.path.isdir(drive[1]) and (os.path.ismount(drive[1]) or os.listdir(drive[1])))
+            return {**out, "state": "drive" if gone else "gone"}
+        if not os.access(path, os.R_OK) or os.path.isdir(path) and not os.access(path, os.X_OK):
+            return {**out, "state": "denied"}
+        found, places = [], [path] if os.path.isfile(path) else []
+        if not places:
+            for at, folders, names in os.walk(path):
+                folders.sort()
+                if at[len(path):].count(os.sep) >= 6:
+                    folders.clear()
+                places.extend(os.path.join(at, name) for name in names)
+                if len(places) > 2000:
+                    break
+        for one in places:
+            # never a save, whatever folder it is in
+            if re.search(r"\.(exe|dll|sys|drv|ocx|asi|so(\.\d+)*|log|dmp|tmp)$", one, re.I):
+                continue
+            with contextlib.suppress(OSError):
+                info = os.lstat(one)
+                if stat.S_ISREG(info.st_mode):
+                    name = os.path.relpath(one, path) if one != path else os.path.basename(one)
+                    found.append({"name": name, "bytes": info.st_size, "modifiedMs": info.st_mtime_ns // 1_000_000})
+        found.sort(key=lambda one: -one["modifiedMs"])
+        if not found:
+            return {**out, "state": "empty"}
+        return {**out, "count": len(found), "newestMs": found[0]["modifiedMs"], "bytes": sum(one["bytes"] for one in found), "files": found[:40]}
+
+    async def disk_parts(self, games: list):
+        """What fills each drive, by what it is: measured, not guessed. A file
+        with two names counts once."""
+        return await asyncio.to_thread(self._disk_parts, [str(one) for one in games[:400]])
+
+    @staticmethod
+    def _disk_parts(games):
+        home = os.path.realpath(decky.DECKY_USER_HOME)
+        steams = [os.path.join(home, ".local/share/Steam")]
+        with contextlib.suppress(OSError):
+            with open(os.path.join(steams[0], "steamapps/libraryfolders.vdf"), encoding="utf-8", errors="replace") as file:
+                steams += re.findall(r'"path"\s+"([^"]+)"', file.read())
+        steams = list(dict.fromkeys(os.path.realpath(one) for one in steams if os.path.isdir(one)))
+        kinds = {
+            "cache": [*(f"{s}/steamapps/shadercache" for s in steams), f"{home}/.cache", *glob.glob(f"{home}/.var/app/*/cache")],
+            "prefix": [f"{s}/steamapps/compatdata" for s in steams],
+            "game": [*(f"{s}/steamapps/common" for s in steams), *games],
+        }
+        seen, drives = set(), {}
+        # the first kind that has a folder keeps it: a cache inside a game's
+        for kind, places in kinds.items():
+            for place in dict.fromkeys(os.path.realpath(one) for one in places):
+                if not os.path.isdir(place) or place in (home, "/", "/home", "/var/home"):
+                    continue
+                waiting = [place]
+                while waiting:
+                    at = waiting.pop()
+                    try:
+                        entries = list(os.scandir(at))
+                    except OSError:
+                        continue
+                    for entry in entries:
+                        with contextlib.suppress(OSError):
+                            info = entry.stat(follow_symlinks=False)
+                            if (info.st_dev, info.st_ino) in seen:
+                                continue
+                            if stat.S_ISDIR(info.st_mode):
+                                seen.add((info.st_dev, info.st_ino))
+                                waiting.append(entry.path)
+                            elif info.st_nlink > 1:
+                                seen.add((info.st_dev, info.st_ino))
+                            drive = drives.setdefault(info.st_dev, {"path": place, "game": 0, "prefix": 0, "cache": 0})
+                            drive[kind] += info.st_blocks * 512
+        out = []
+        for place in (home, *(one["path"] for one in drives.values())):
+            with contextlib.suppress(OSError):
+                dev = os.stat(place).st_dev
+                if any(one["dev"] == dev for one in out):
+                    continue
+                usage = shutil.disk_usage(place)
+                parts = {k: v for k, v in drives.get(dev, {"game": 0, "prefix": 0, "cache": 0}).items() if k != "path"}
+                used = usage.total - usage.free
+                parts["other"] = max(0, used - sum(parts.values()))
+                mount = place
+                while not os.path.ismount(mount) and mount != "/":
+                    mount = os.path.dirname(mount)
+                out.append({"dev": dev, "path": mount, "home": place == home, "total": usage.total, "used": used, "free": usage.free, **parts})
+        return {"drives": out}
+
+    # ---- what an earlier version took for a save
+
+    async def repaired(self):
+        return await self._run("repair", seconds=60)
+
+    async def undo_repair(self):
+        return await self._run("repair", "undo", seconds=60)
+
+    async def export_settings(self):
+        """The look and the lists, without anything of an account."""
+        kept = {"gamehub": "settings", "settings": self._settings().get("badge", {})}
+        return await self.keep_diagnosis("cai dat", kept)
+
+    async def import_settings(self, path: str):
+        def read():
+            if os.path.getsize(path) > 2_000_000:
+                raise ValueError("too large")
+            with open(path, encoding="utf-8") as file:
+                found = json.load(file)
+            if not isinstance(found, dict) or found.get("gamehub") != "settings":
+                raise ValueError("not a copy of the settings")
+            return {"settings": _known_settings(found.get("settings"))}
+
+        try:
+            return await asyncio.to_thread(read)
+        except (OSError, ValueError) as error:
+            return {"error": str(error)}
+
+    async def program_there(self, program: str):
+        """Whether a game's file is where it was: "yes", "no", or "drive"
+        when the drive it is on isn't connected."""
+        path = str(program).strip().strip('"')
+
+        def look():
+            if os.path.isfile(path):
+                return "yes"
+            parts = path.split("/")
+            # /run/media/<user>/<drive>/…
+            if path.startswith("/run/media/") and len(parts) > 5:
+                return "no" if os.path.isdir("/".join(parts[:5])) else "drive"
+            return "no"
+
+        return await asyncio.to_thread(look)
+
+    async def runtimes(self, program: str):
+        """What the game brings along, and what Microsoft has."""
+        path = str(program).strip().strip('"')
+        try:
+            own = await asyncio.to_thread(_runtimes, path) if os.path.exists(path) else []
+        except OSError as error:
+            return {"error": str(error)}
+        return {"own": own, "microsoft": [{"id": id_, "name": one[0]} for id_, one in MICROSOFT.items()]}
+
+    async def prepare_runtimes(self, app: int, program: str, wanted: list, more: list):
+        """Writes down what the next start of the game installs:
+        {"runner", "list"}. `wanted`: paths of what `runtimes` found."""
+        app, path = int(app), str(program).strip().strip('"')
+        own = os.path.join(decky.DECKY_USER_HOME, ".local/share/gamehub/runtimes")
+
+        def write():
+            os.makedirs(own, exist_ok=True)
+            rows = []
+            for id_ in more:
+                if id_ not in MICROSOFT:
+                    continue
+                _, address, options, known = MICROSOFT[id_]
+                file = os.path.join(own, address.rsplit("/", 1)[1])
+                if not os.path.isfile(file) or (known and self._hash(file) != known):
+                    self._bring(address, file, known)
+                rows.append((file, options))
+                if id_ == "dx9":
+                    rows.append(("prefix:gamehub-dx/DXSETUP.exe", "/silent"))
+            # only what was found beside this very game
+            here = {one["path"]: one["options"] for one in _runtimes(path)}
+            rows += [(one, here[one]) for one in wanted if one in here]
+            if not rows:
+                return {"error": "nothing"}
+            runner, list_ = os.path.join(own, "run"), os.path.join(own, f"{app}.list")
+            with open(runner + ".new", "w", encoding="utf-8") as file:
+                file.write(RUNNER)
+            os.chmod(runner + ".new", 0o755)
+            os.replace(runner + ".new", runner)
+            with contextlib.suppress(OSError):
+                os.remove(list_ + ".log")
+            with open(list_, "w", encoding="utf-8") as file:
+                file.writelines(f"{one}\t{options}\n" for one, options in rows)
+            return {"runner": runner, "list": list_, "count": len(rows)}
+
+        try:
+            return await asyncio.to_thread(write)
+        except (OSError, ValueError) as error:
+            return {"error": f"offline: {error}"}
+
+    @staticmethod
+    def _bring(address, file, known):
+        with urllib.request.urlopen(address, timeout=30, context=Plugin._certificates()) as answer:
+            host = urllib.parse.urlparse(answer.geturl())
+            if host.scheme != "https" or not re.search(r"(^|\.)(microsoft\.com|visualstudio\.com|aka\.ms)$", host.hostname or ""):
+                raise ValueError("not Microsoft's")
+            with open(file + ".new", "wb") as out:
+                size = 0
+                while data := answer.read(1 << 20):
+                    size += len(data)
+                    if size > MOST_OF_A_RUNTIME:
+                        raise ValueError("too large")
+                    out.write(data)
+        with open(file + ".new", "rb") as new:
+            if new.read(2) != b"MZ":
+                raise ValueError("damaged download")
+        if known and Plugin._hash(file + ".new") != known:
+            raise ValueError("damaged download")
+        os.replace(file + ".new", file)
+
+    async def runtimes_done(self, app: int):
+        """How it went: {"ended", "good", "bad"}; takes back what is left."""
+        base = os.path.join(decky.DECKY_USER_HOME, ".local/share/gamehub/runtimes", f"{int(app)}.list")
+
+        def read():
+            good, bad, ended = 0, [], False
+            with contextlib.suppress(OSError):
+                with open(base + ".log", encoding="utf-8", errors="replace") as file:
+                    for row in file:
+                        code, _, name = row.rstrip("\n").partition("\t")
+                        if code == "done":
+                            ended = True
+                        # 3010, 1638: wants a restart, or a newer one is there;
+                        # a program's end is told in eight bits
+                        elif code in ("0", str(3010 % 256), str(1638 % 256)):
+                            good += 1
+                        else:
+                            bad.append(f"{os.path.basename(name)} ({code})")
+            for left in (base, base + ".now"):
+                with contextlib.suppress(OSError):
+                    os.remove(left)
+            return {"ended": ended, "good": good, "bad": bad}
+
+        return await asyncio.to_thread(read)
+
+    async def game_runtimes(self, app: int, program: str = ""):
+        """How many runtimes Game Hub put into a game's prefix the last time, and
+        whether OptiScaler lies beside the game, whoever put it there."""
+        log = os.path.join(decky.DECKY_USER_HOME, ".local/share/gamehub/runtimes", f"{int(app)}.list.log")
+
+        def read():
+            good = 0
+            with contextlib.suppress(OSError):
+                with open(log, encoding="utf-8", errors="replace") as file:
+                    good = sum(1 for row in file if row.partition("\t")[0] in ("0", str(3010 % 256), str(1638 % 256)))
+            other = False
+            with contextlib.suppress(OSError, ValueError):
+                if program and os.path.exists(program):
+                    exe = graphics.resolve(program)
+                    folder = os.path.dirname(graphics.render_program(exe))
+                    other = any(name.lower() in ("optiscaler.ini", "nvngx.ini") for name in os.listdir(folder))
+            return {"good": good, "other": other}
+
+        return await asyncio.to_thread(read)
+
+    async def page_problem(self, page: str, problem: str, code: str = ""):
+        """A page that could not be drawn, for the log: where, in which
+        version, and nothing of the user's."""
+        text = _private(str(problem)[:2000], decky.DECKY_USER_HOME)
+        text = re.sub(r"(?i)(token|key|secret|password|auth)([=:]\s*)\S+", r"\1\2<hidden>", text)
+        decky.logger.error("page_problem route=%s version=%s code=%s: %s", re.sub(r"[^\w-]", "", str(page))[:40], getattr(decky, "DECKY_PLUGIN_VERSION", "?"), re.sub(r"[^\w-]", "", str(code))[:12], text)
+
+    async def record_probe(self, steam: int, shortcut: int):
+        return await asyncio.to_thread(_record_probe, decky.DECKY_USER_HOME, steam, shortcut)
+
+    async def trophy_files(self, wanted: list):
+        """For each game: the files its achievements were written to, and what
+        would write them. Reads only; nothing here says that one was reached."""
+
+        def look():
+            fields = self._shortcut_fields()
+            found = {}
+            for one in wanted[:200]:
+                shortcut, steam = int(one.get("shortcut") or 0), int(one.get("steam") or 0)
+                program = str(fields.get(shortcut, {}).get("exe") or "").strip().strip('"')
+                there = bool(program) and os.path.isfile(program)
+                records = _record_probe(decky.DECKY_USER_HOME, steam, shortcut) if steam else []
+                kept = self.beside_known.get(program)
+                if there and (not kept or time.time() - kept[0] > 600):
+                    kept = self.beside_known[program] = (time.time(), _beside(os.path.dirname(program))["keepers"])
+                found[str(shortcut)] = {
+                    "program": there,
+                    "records": records,
+                    "keepers": kept[1] if there and kept else [],
+                }
+            return found
+
+        return await asyncio.to_thread(look)
+
+    async def seek_sources(self, shortcut: int, steam: int, since: int = 0):
+        """Looks for a game's achievement files anew. `since` (seconds): also
+        which files with such a name were written after that."""
+
+        def look():
+            home = decky.DECKY_USER_HOME
+            program = str(self._shortcut_fields().get(shortcut, {}).get("exe") or "").strip().strip('"')
+            self.beside_known.pop(program, None)
+            fresh = []
+            for _, users in _prefix_users(home, steam, shortcut):
+                fresh += _written_lately(users, since or time.time() - 6 * 3600)
+            fresh.sort(key=lambda one: -one["modified"])
+            short = lambda path: re.sub(r"(?<=[/\\])[0-9a-fA-F-]{8,}(?=[/\\])", "…", _private(path.split("/drive_c/users/", 1)[-1], home))
+            return {"records": _record_probe(home, steam, shortcut) if steam else [], "fresh": [{**one, "path": short(one["path"])} for one in fresh[:6]]}
+
+        return await asyncio.to_thread(look)
+
+    async def cup_ground(self, shortcut: int, steam: int):
+        """Whether what keeps a game's achievements could write them: its
+        prefix is there, may be written, and the drive has room. Reads only."""
+
+        def look():
+            places = _prefix_users(decky.DECKY_USER_HOME, steam, shortcut)
+            # another copy of the game begins anew: told by its program
+            program = str(self._shortcut_fields().get(shortcut, {}).get("exe") or "").strip().strip('"')
+            copy = ""
+            with contextlib.suppress(OSError):
+                info = os.stat(program)
+                copy = hashlib.sha256(f"{program}/{info.st_size}/{info.st_mtime_ns // 10**9}".encode()).hexdigest()[:16]
+            if not places:
+                return {"prefix": False, "copy": copy}
+            shut = []
+            for app, users in places:
+                for who in ("steamuser", "Public"):
+                    path = os.path.join(users, who)
+                    if os.path.isdir(path) and not os.access(path, os.W_OK | os.X_OK):
+                        shut.append(who)
+                for number in {steam, shortcut}:
+                    for path in glob.glob(os.path.join(glob.escape(users), "*/*/*/*", str(number), "[Aa]chievements.*")) + glob.glob(os.path.join(glob.escape(users), "*/*/*", str(number), "[Aa]chievements.*")):
+                        if not os.access(path, os.W_OK):
+                            shut.append(os.path.basename(path))
+            free = min(shutil.disk_usage(users).free for _, users in places)
+            return {"copy": copy, "prefix": True, "writable": not shut, "shut": sorted(set(shut))[:4], "free": free}
+
+        try:
+            return await asyncio.to_thread(look)
+        except OSError as error:
+            return {"error": type(error).__name__}
+
+    async def choose_source(self, shortcut: int, steam: int, player: str):
+        """Whose file counts, where several players have one. Only the choice
+        is kept; no file of the game is touched."""
+
+        def write():
+            home = decky.DECKY_USER_HOME
+            known = _chosen_sources(home)
+            paths = [group for _, users in _prefix_users(home, steam, shortcut) for number in _uplay_ids().get(steam, []) for group in _players_files(users, number)]
+            mine = next((group for group in paths if any(_player(path)["id"] == player for path in group)), None)
+            if not mine:
+                return {"error": "not-there"}
+            kept = [path for path in known if path not in [os.path.realpath(one) for one in mine]]
+            kept.append(next(os.path.realpath(path) for path in mine if _player(path)["id"] == player))
+            path = os.path.join(home, ".config/gamehub/sync/achievement-sources.json")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path + ".new", "w", encoding="utf-8") as file:
+                json.dump(kept[-200:], file)
+            os.replace(path + ".new", path)
+            return {}
+
+        try:
+            return await asyncio.to_thread(write)
+        except OSError as error:
+            return {"error": type(error).__name__}
+
+    # ---- the screen off, while something loads
+
+    async def screen_rest(self, dark: bool, awake: bool = True):
+        """Turns the light of the screen off, or back to what it was. `awake`:
+        the device may not go to sleep meanwhile."""
+        async with self.rest_lock:
+            if not dark:
+                return await asyncio.to_thread(self.rest.light)
+            loop = asyncio.get_running_loop()
+            answer = await asyncio.to_thread(self.rest.dark, bool(awake), self._environment())
+            answer["heard"] = await asyncio.to_thread(self.rest.listen, lambda: asyncio.run_coroutine_threadsafe(self._screen_woke(), loop))
+            return answer
+
+    async def _screen_woke(self):
+        """A button was pressed: Steam's page may not have heard it."""
+        await self.screen_rest(False)
+        await decky.emit("screen_woke")
+
+    async def screen_loaded(self):
+        """Nothing loads any more: it may sleep again, the screen stays off."""
+        async with self.rest_lock:
+            return await asyncio.to_thread(self.rest.let_sleep)
 
     async def delete_entries(self, ids: list):
         return await self._run("timeline", "delete", *ids, seconds=60) if ids else {}
@@ -933,6 +2933,31 @@ class Plugin:
         answer = await self._run("choose", game, system, *([version] if version else []))
         return await self._then_look(answer, game)
 
+    async def look_into(self, game: str, system: str, version: str, aim: dict):
+        """A version's files and where each would be written. Writes nothing."""
+        return await self._run("inside", game, system, version, json.dumps(_aim(aim)), seconds=90)
+
+    async def choose_into(self, game: str, system: str, version: str, aim: dict):
+        """A version, under the number or in the folder the user says."""
+        answer = await self._run("choose-into", game, system, version, json.dumps(_aim(aim)), seconds=SYNC_SECONDS)
+        return await self._then_look(answer, game)
+
+    async def pin_version(self, id_: str, on: bool, note: str = ""):
+        """A version that stays on Drive for good, or no longer."""
+        words = [str(note)[:120]] if note else []
+        return await self._run("pin", id_, "on" if on else "off", *words, seconds=20)
+
+    async def keep_versions(self, count: int = 0):
+        """How many versions of each save are kept; 0 only asks."""
+        if count:
+            answer = await self._run("keep", str(int(count)), seconds=20)
+            if answer.get("error"):
+                return answer
+        return await self._run("keep", seconds=20)
+
+    async def compare_versions(self, game: str, system: str, older: str, newer: str):
+        return await self._run("compare", game, system, older, newer, seconds=60)
+
     async def confirm(self, games: list):
         return await self._then_look(await self._run("confirm", *games), *games)
 
@@ -965,6 +2990,13 @@ class Plugin:
 
     async def take_back(self, game: str, backup: str):
         return await self._run("take-back", game, backup, seconds=SYNC_SECONDS)
+
+    async def save_ids(self, game: str):
+        """The numbered folders one save can be brought from and to."""
+        return await self._run("ids", game, seconds=60)
+
+    async def carry_save(self, game: str, source: str, target: str):
+        return await self._then_look(await self._run("carry", game, source, target, seconds=SYNC_SECONDS), game)
 
     async def use_copy(self, game: str, prefix: str):
         return await self._then_look(await self._run("copy", game, prefix), game)
@@ -1145,15 +3177,18 @@ class Plugin:
 
     @staticmethod
     def _certificates():
-        """Decky's Python is a bundle that may not find the system's."""
+        """Keep both the runtime default trust anchors and the system bundle."""
+        context = ssl.create_default_context()
         for path in (
             "/etc/ssl/certs/ca-certificates.crt",
             "/etc/pki/tls/certs/ca-bundle.crt",
             "/etc/ssl/cert.pem",
         ):
             if os.path.exists(path):
-                return ssl.create_default_context(cafile=path)
-        return ssl.create_default_context()
+                with contextlib.suppress(OSError, ssl.SSLError):
+                    context.load_verify_locations(cafile=path)
+                break
+        return context
 
     @staticmethod
     def _parts(version):
@@ -1162,3 +3197,38 @@ class Plugin:
     async def cancel_connect(self):
         process, self.sign_in = self.sign_in, None
         await self._stop(process)
+
+
+# the last things the page asked for, how long each took, and where in the code
+# one broke; never what was asked or answered
+CALLS = collections.deque(maxlen=500)
+
+
+def _told(name, work):
+    @functools.wraps(work)
+    async def run(self, *args, **more):
+        began = time.monotonic()
+        row = {"atMs": int(time.time() * 1000), "name": name}
+        CALLS.append(row)
+        try:
+            answer = await work(self, *args, **more)
+            if isinstance(answer, dict) and answer.get("error"):
+                row["error"] = record.clean(str(answer["error"]))
+            return answer
+        except asyncio.CancelledError:
+            row["error"] = "cancelled"
+            raise
+        except Exception as error:
+            row["error"] = record.clean(repr(error))
+            row["where"] = [f"{os.path.basename(one.filename)}:{one.lineno} {one.name}" for one in traceback.extract_tb(error.__traceback__)][-8:]
+            decky.logger.exception("%s broke", name)
+            raise
+        finally:
+            row["ms"] = int((time.monotonic() - began) * 1000)
+
+    return run
+
+
+for _name, _work in list(vars(Plugin).items()):
+    if inspect.iscoroutinefunction(_work) and not _name.startswith("_"):
+        setattr(Plugin, _name, _told(_name, _work))

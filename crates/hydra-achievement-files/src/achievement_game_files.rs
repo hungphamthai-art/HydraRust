@@ -338,6 +338,47 @@ pub fn find_steam_settings_directories(executable: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// The settings of a stand-in for Ubisoft's client beside a game, and whether
+/// it was given a list of achievements: without one it writes none.
+pub fn uplay_stand_ins(executable: &Path) -> Vec<(PathBuf, bool)> {
+    let mut out: Vec<(PathBuf, bool)> = Vec::new();
+    for dir in collect_emulator_directories(executable) {
+        let names: Vec<String> = read_dir(&dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.name)
+            .collect();
+        let has = |name: &str| names.iter().find(|n| n.eq_ignore_ascii_case(name));
+        for kind in ["r1", "r2"] {
+            let loader = ["upc", "uplay"].iter().any(|who| {
+                ["", "64"]
+                    .iter()
+                    .any(|bits| has(&format!("{who}_{kind}_loader{bits}.dll")).is_some())
+            });
+            for who in ["upc", "uplay"] {
+                let Some(ini) = has(&format!("{who}_{kind}.ini")).filter(|_| loader) else {
+                    continue;
+                };
+                let path = dir.join(ini);
+                let on = has("achievements_schema.json").is_some()
+                    && crate::achievement_files::ini_parse(&path).is_ok_and(|ini| {
+                        ini.iter().any(|(section, values)| {
+                            section.eq_ignore_ascii_case("settings")
+                                && values.iter().any(|(k, v)| {
+                                    k.eq_ignore_ascii_case("achievements") && v == "1"
+                                })
+                        })
+                    });
+                if !out.iter().any(|(p, _)| *p == path) {
+                    out.push((path, on));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The folders searched around a game's executable.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Locations {
@@ -779,6 +820,7 @@ pub fn collect_game_files(
     for id in &ids {
         files.extend(nested.get(id).cloned().unwrap_or_default());
     }
+    files.extend(crate::uplay::files(query.object_id, query.folders));
     files.extend(game_directory_files(query.executable, cache));
     if let Some(executable) = query.executable {
         let locations = cache.get(executable);

@@ -170,8 +170,12 @@ pub fn all(folder: &Path) -> Vec<Pack> {
         .concat()
         .iter()
         .filter_map(|f| read_json(f).ok().flatten())
+        .chain(BUILT_IN.iter().filter_map(|p| serde_json::from_str(p).ok()))
         .collect()
 }
+
+/// For saves only this version can read. A fetched one of the same game wins.
+const BUILT_IN: &[&str] = &[include_str!("../packs/elden-ring.json")];
 
 /// Packs the user brought, beside those that are fetched.
 const OWN: &str = "own-packs";

@@ -31,6 +31,27 @@ pub struct SavedFile {
 }
 
 impl SavedFile {
+    /// A program or a part of Proton that an earlier version took for a save.
+    pub fn is_junk(&self) -> bool {
+        use hub_discovery::classify::{FileKind, Tags, classify};
+        if classify(&self.relative, Tags::default()) == FileKind::Program {
+            return true;
+        }
+        // a folder the user agreed to is written as `<custom>`: only the name is left
+        let name = self.relative.rsplit(['/', '\\']).next().unwrap_or_default();
+        if matches!(
+            name.to_lowercase().as_str(),
+            "wineopenxr64.json" | "wineopenxr.json"
+        ) {
+            return true;
+        }
+        let place = &self.place.portable;
+        place.strip_prefix("<winDrive>").is_some_and(|start| {
+            let below = format!("{start}/{}", self.relative).to_lowercase();
+            hub_discovery::learn::is_runtime(&below)
+        })
+    }
+
     fn key(&self) -> (&Place, &str) {
         (&self.place, &self.relative)
     }
@@ -289,14 +310,21 @@ impl History {
     /// The versions whose files are kept: the last few that differ, and the
     /// newest of each side of a conflict. The others are only names, which
     /// say what came from what. Every device finds the same ones.
-    pub fn kept(&self) -> HashSet<&str> {
+    pub fn kept(&self, pins: &crate::pins::Pins) -> HashSet<&str> {
         let heads: HashSet<&str> = self.heads().iter().map(|v| v.id.as_str()).collect();
         let mut all: Vec<&Version> = self.versions.values().collect();
         all.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then(a.id.cmp(&b.id)));
         let mut saves: Vec<&Version> = Vec::new();
         let mut played: HashSet<&str> = HashSet::new();
         let mut out = HashSet::new();
+        let mut counted = 0;
         for version in all {
+            // the user's own: beside the others, which keep their number
+            if pins.has(&version.id) {
+                saves.push(version);
+                out.insert(version.id.as_str());
+                continue;
+            }
             let head = heads.contains(version.id.as_str());
             let again = version
                 .playing
@@ -308,7 +336,8 @@ impl History {
             if saves.iter().any(|s| same_files(&s.files, &version.files)) {
                 // its files are kept anyway, unless under other names
                 out.insert(version.id.as_str());
-            } else if head || saves.len() < KEPT {
+            } else if head || counted < pins.count() {
+                counted += 1;
                 saves.push(version);
                 out.insert(version.id.as_str());
             }
@@ -376,6 +405,9 @@ pub struct State {
     /// yes to.
     #[serde(default)]
     pub suggested: BTreeMap<String, Vec<PathBuf>>,
+    /// Games whose `folders` the app found itself: the user picked the others.
+    #[serde(default)]
+    pub learned: BTreeSet<String>,
     /// The Wine prefix whose save is the game's, when several have one;
     /// without a choice, the one played last.
     #[serde(default)]
@@ -486,4 +518,25 @@ pub fn is_safe_relative(relative: &str) -> bool {
         && relative
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_proton_brought_is_no_save_in_a_folder_the_user_agreed_to() {
+        let file = |portable: &str, relative: &str| -> SavedFile {
+            serde_json::from_value(serde_json::json!({
+                "portable": portable,
+                "relative": relative,
+                "hash": "0", "size": 1, "modifiedMs": 0
+            }))
+            .unwrap()
+        };
+        assert!(file("<custom>", "wineopenxr64.json").is_junk());
+        assert!(file("<custom>", "bin/vrclient_x64.dll").is_junk());
+        assert!(file("<winDrive>c", "x.dll").is_junk());
+        assert!(!file("<custom>", "slot1.json").is_junk());
+    }
 }

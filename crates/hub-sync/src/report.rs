@@ -11,13 +11,14 @@ use std::path::{Path, PathBuf};
 use hub_discovery::machine::{self, LibraryGame, Machine};
 use hub_discovery::manifest::normalize;
 use hub_discovery::shortcuts;
+use hydra_achievement_files::achievement_formats::modified_ms;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::engine::now_ms;
 use crate::model::{Result, read_json, write_json};
 use crate::session::{Session, cached};
-use crate::{facts, milestones, packs, play, support, trophies};
+use crate::{facts, milestones, packs, play, retro, support, trophies};
 
 const REPORT: &str = "report.json.gz";
 const ASKED: &str = "asked.json";
@@ -75,6 +76,23 @@ pub fn last(folder: &Path) -> Option<Scan> {
 #[serde(rename_all = "camelCase", default)]
 struct Asked {
     at_ms: u64,
+}
+
+/// Without the user's name. Bazzite's `/home` is a link to `/var/home`: the
+/// same folder has both names.
+fn tilde(text: &str, home: &str) -> String {
+    if home.is_empty() {
+        return text.into();
+    }
+    let short = home
+        .strip_prefix("/var")
+        .filter(|h| h.starts_with("/home/"));
+    let bare = short.unwrap_or(home);
+    if bare.starts_with("/home/") {
+        text.replace(&format!("/var{bare}"), "~").replace(bare, "~")
+    } else {
+        text.replace(home, "~")
+    }
 }
 
 /// Asks the user's other devices to do the same when they are on.
@@ -249,6 +267,13 @@ fn names_in(dir: &Path) -> Vec<String> {
                 .into_owned();
             Some(name.replace('\\', "/"))
         })
+        // worlds and films are many, and say nothing
+        .filter(|n| {
+            let n = n.to_lowercase();
+            ![".forge", ".webm", ".bk2", ".pak", ".psarc", ".rpf", ".wem"]
+                .iter()
+                .any(|e| n.ends_with(e))
+        })
         .collect()
 }
 
@@ -276,7 +301,7 @@ fn saves_of(game: &Game, room: &mut u64, home: &str) -> Value {
         let text = if home.is_empty() {
             text
         } else {
-            text.replace(home, "~")
+            tilde(&text, home)
         };
         text.replace('\\', "/")
     };
@@ -344,6 +369,14 @@ fn report(
         .and_then(|m| m.home.as_deref())
         .map(|h| h.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // where a copy writes what was reached, so that a wrong place is seen
+    let records: Vec<_> = trophies::places(folder, machine)
+        .into_iter()
+        .map(|p| {
+            let files = trophies::records(folder, &p);
+            (p, files)
+        })
+        .collect();
     let mut room = MOST_BYTES;
     let mut saves = 0;
     let mut out = Vec::new();
@@ -389,6 +422,16 @@ fn report(
                 t.unlock.is_some(),
             ])).collect::<Vec<_>>()),
             "source": own.map(|t| t.source.clone()),
+            "records": records.iter().filter(|(p, _)| Some(p.steam) == game.steam)
+                .flat_map(|(_, files)| files).map(|f| {
+                    let about = std::fs::metadata(&f.path).ok();
+                    json!({
+                        "path": tilde(&f.path.to_string_lossy(), &home),
+                        "kind": format!("{:?}", f.source),
+                        "size": about.as_ref().map(std::fs::Metadata::len),
+                        "modifiedMs": modified_ms(&f.path),
+                    })
+                }).collect::<Vec<_>>(),
             "saves": files,
         }));
     }
@@ -402,7 +445,7 @@ fn report(
         "system": device.system,
         "packs": packs::all(folder).iter()
             .map(|p| json!([p.title, p.version])).collect::<Vec<_>>(),
-        "milestones": milestones::all(&history).len(),
+        "milestones": milestones::all(&history, &trophies).len(),
         "games": out,
     });
     Ok((whole, count, saves))
@@ -421,6 +464,33 @@ fn keep(folder: &Path, report: &Value) -> Result<()> {
         std::fs::write(&new, &bytes).map_err(|e| e.to_string())?;
         std::fs::rename(&new, dir.join(REPORT)).map_err(|e| e.to_string())
     })
+}
+
+const CHECKS: &str = "checks";
+const MOST_OF_A_CHECK: u64 = 8 << 20;
+
+/// What the user looked at on this device, a game or all of them, goes the
+/// same way: to their own Drive, and from there to their other devices. One
+/// file for each name, the newest.
+pub fn hand_in(session: &Session, name: &str, file: &Path) -> Result<()> {
+    let size = std::fs::metadata(file).map_err(|e| e.to_string())?.len();
+    if size > MOST_OF_A_CHECK {
+        return Err("too large".into());
+    }
+    let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
+    let name = match normalize(name) {
+        name if name.is_empty() => "game".to_string(),
+        name => name.chars().take(60).collect(),
+    };
+    let own = play::device(&session.folder)?.id;
+    play::writing(&session.folder, |base| {
+        let dir = base.join(own).join(CHECKS);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let new = dir.join(format!("{name}.tmp"));
+        std::fs::write(&new, &bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&new, dir.join(format!("{name}.json"))).map_err(|e| e.to_string())
+    })?;
+    session.sync_history().map(|_| ())
 }
 
 /// Puts every device's report where Claude can be shown it: beside the
@@ -485,7 +555,20 @@ pub fn scan(
     let _ = trophies::learn_all(&folder, machine);
     now.step = Step::Reading;
     tell(&now);
-    let news = trophies::scan(&folder, machine)?;
+    let mut news = trophies::scan(&folder, machine)?;
+    if connected {
+        // an older save may know what the one here has forgotten
+        match retro::scan(session, &|title| {
+            tell(&Scan {
+                step: Step::Reading,
+                title: title.into(),
+                ..Scan::default()
+            });
+        }) {
+            Ok(more) => news.extend(more),
+            Err(error) => eprintln!("older saves: {error}"),
+        }
+    }
     let (whole, games, saves) = report(&folder, machine, &|done, total, title| {
         tell(&Scan {
             step: Step::Saves,

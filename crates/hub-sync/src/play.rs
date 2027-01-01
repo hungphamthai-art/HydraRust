@@ -354,8 +354,9 @@ pub fn history(folder: &Path) -> Vec<Entry> {
             .map(|e| e.path())
             .filter(|p| {
                 p.extension().is_some_and(|e| e == "json")
-                    && p.file_name()
-                        .is_some_and(|n| n != "edits.json" && n != "trophies.json")
+                    && p.file_name().is_some_and(|n| {
+                        n != "edits.json" && n != "trophies.json" && n != crate::accounts::FILE
+                    })
             })
             .collect();
         // the newest first: a device may have been given another name
@@ -397,6 +398,11 @@ fn running(folder: &Path) -> Vec<Event> {
         .ok()
         .flatten()
         .unwrap_or_default()
+}
+
+/// Whether a game that is counted runs on this device now.
+pub fn is_running(folder: &Path) -> bool {
+    !running(folder).is_empty()
 }
 
 /// Sends this device's history and gets the others'. True when another device
@@ -955,7 +961,11 @@ impl Tracker {
             }
             running.marked = Instant::now();
             let marks = running.marks.get_or_insert_with(|| {
-                milestones::Running::new(history(&self.folder), &running.event)
+                milestones::Running::new(
+                    history(&self.folder),
+                    &trophies::all(&self.folder),
+                    &running.event,
+                )
             });
             let reached = marks.reached(&running.event);
             if !reached.is_empty() {
@@ -1074,6 +1084,15 @@ pub struct Summary {
     pub days: Vec<Part>,
     /// The last twelve months, as `2026-12`.
     pub months: Vec<Part>,
+    /// Half a year of days that were played on, the oldest first.
+    pub calendar: Vec<Part>,
+    /// Days in a row that were played on: until now, and the most ever.
+    pub streak: usize,
+    pub longest: usize,
+    /// The day with the most hours.
+    pub best: Option<Part>,
+    /// What was played on, by the system.
+    pub systems: Vec<Part>,
     pub devices: Vec<Part>,
     /// The one played last first.
     pub games: Vec<GamePlay>,
@@ -1118,6 +1137,7 @@ fn summary_at(entries: &[Entry], today: NaiveDate, zone: FixedOffset) -> Summary
     }
     // two devices may have the same earlier total, from the same account
     let mut earlier: HashMap<usize, (u64, String)> = HashMap::new();
+    let mut by_day: BTreeMap<NaiveDate, u64> = BTreeMap::new();
     for entry in entries.iter().rev() {
         let event = &entry.event;
         if !matches!(event.kind, Kind::Played | Kind::Earlier) {
@@ -1187,6 +1207,8 @@ fn summary_at(entries: &[Entry], today: NaiveDate, zone: FixedOffset) -> Summary
         if day.year() == today.year() {
             out.year_ms += played;
         }
+        *by_day.entry(day).or_default() += played;
+        add(&mut out.systems, &entry.system, played);
         let day_name = day.to_string();
         if let Some(part) = out.days.iter_mut().find(|p| p.name == day_name) {
             part.played_ms += played;
@@ -1204,6 +1226,28 @@ fn summary_at(entries: &[Entry], today: NaiveDate, zone: FixedOffset) -> Summary
         .filter(|e| e.event.kind == Kind::Played)
         .map(|e| e.event.played_ms)
         .sum();
+    let first = today - Days::new(26 * 7 - 1);
+    let part = |(day, played): (&NaiveDate, &u64)| Part {
+        name: day.to_string(),
+        played_ms: *played,
+    };
+    out.calendar = by_day.range(first..).map(part).collect();
+    out.best = by_day.iter().max_by_key(|d| *d.1).map(part);
+    let mut run = 0;
+    let mut before: Option<NaiveDate> = None;
+    for day in by_day.keys() {
+        run = if before.is_some_and(|b| b + Days::new(1) == *day) {
+            run + 1
+        } else {
+            1
+        };
+        before = Some(*day);
+        out.longest = out.longest.max(run);
+    }
+    // today isn't over: yesterday's row still stands
+    out.streak = before
+        .filter(|b| *b + Days::new(1) >= today)
+        .map_or(0, |_| run);
     out.average_ms = counted / out.sessions.max(1) as u64;
     for (at, (played, device)) in earlier {
         out.games[at].total_ms += played;

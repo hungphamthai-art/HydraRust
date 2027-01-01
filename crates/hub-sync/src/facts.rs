@@ -218,6 +218,12 @@ pub fn of(bytes: &[u8]) -> Option<Facts> {
     if bytes.starts_with(b"GVAS") {
         return unreal::read(bytes);
     }
+    if let Some(all) = crate::elden_ring::read(bytes) {
+        return Some(Facts {
+            kind: "elden-ring",
+            all,
+        });
+    }
     let text = text_of(bytes)?;
     let start = text.trim_start();
     let facts = if start.starts_with(['{', '[']) {

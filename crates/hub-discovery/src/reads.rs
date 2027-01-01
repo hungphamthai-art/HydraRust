@@ -21,6 +21,7 @@ mod platform {
     use walkdir::WalkDir;
 
     use super::Seen;
+    use crate::learn::below;
 
     /// The system's limit is shared with every other program.
     const MAX_FOLDERS: usize = 6_000;
@@ -42,15 +43,15 @@ mod platform {
             })
         }
 
-        /// Also everything below `root`, except what `skip` says.
-        pub fn watch(&mut self, root: &Path, skip: &dyn Fn(usize, &str) -> bool) {
+        /// Also everything below `root`, except what `skip` says of the path
+        /// below it.
+        pub fn watch(&mut self, root: &Path, skip: &dyn Fn(&str) -> bool) {
             let walk = WalkDir::new(root)
                 .max_depth(10)
                 .into_iter()
                 .filter_entry(|e| {
                     e.file_type().is_dir()
-                        && (e.depth() == 0
-                            || !skip(e.depth(), &e.file_name().to_string_lossy().to_lowercase()))
+                        && (e.depth() == 0 || !skip(&below(root, e.path()).to_lowercase()))
                 });
             for folder in walk.flatten() {
                 if self.folders.len() >= MAX_FOLDERS {
@@ -75,7 +76,7 @@ mod platform {
                 let files = WalkDir::new(&folder).max_depth(4).into_iter().flatten();
                 let files = files.filter(|e| e.file_type().is_file());
                 self.seen.written.extend(files.map(|e| e.into_path()));
-                self.watch(&folder, &|_, _| false);
+                self.watch(&folder, &|_| false);
             }
         }
 
@@ -130,7 +131,7 @@ mod platform {
             None
         }
 
-        pub fn watch(&mut self, _root: &Path, _skip: &dyn Fn(usize, &str) -> bool) {}
+        pub fn watch(&mut self, _root: &Path, _skip: &dyn Fn(&str) -> bool) {}
 
         pub fn take_in(&mut self) {}
     }

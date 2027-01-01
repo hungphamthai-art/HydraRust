@@ -65,3 +65,5 @@ Game Hub's readers of Steam's local statistics and of emulators' trophies were
 written with the help of PSerban93/Achievements (MIT, (c) 2025 JokerVerse),
 RemakeCode/sentinel (MIT, (c) 2026 Remake Code) and
 Lacro59/playnite-successstory-plugin (MIT, (c) 2020 Lacro59).
+Where Elden Ring's save keeps its events was learnt from
+ClayAmore/ER-Save-Editor (MIT, (c) 2024 ClayAmore).

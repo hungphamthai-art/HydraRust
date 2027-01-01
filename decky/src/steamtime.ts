@@ -1,4 +1,5 @@
-import { addEventListener, callable, removeEventListener } from "@decky/api";
+import { callable } from "./calls";
+import { addEventListener, removeEventListener } from "@decky/api";
 
 /**
  * The hours Steam shows for the games the user added to it by hand.
@@ -139,6 +140,53 @@ export async function hoursAgain(): Promise<void> {
   await askDetails();
   await sendAgain();
 }
+
+/** Where a game stands on Steam's own first page: the numbers it draws there
+ * while that page is open, and otherwise by the time it keeps for that. */
+const front: { at: number; list: number[] } = ((window as any).__gamehubFront ??= { at: 0, list: [] });
+let ordered: { at: number; list: Map<number, number> } | undefined;
+
+/** The numbers Steam's first page was given, from what it drew. */
+function readFront(known: (id: number) => boolean): number[] | undefined {
+  const main = (window as any).SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance;
+  const page: Document | undefined = main?.BrowserWindow?.document ?? main?.m_BrowserWindow?.document;
+  if (!page || !/\/library\/home/.test(String(main?.m_history?.location?.pathname ?? ""))) return undefined;
+  for (const picture of [...page.querySelectorAll("img")].slice(0, 30)) {
+    const key = Object.keys(picture).find((name) => name.startsWith("__reactFiber$"));
+    let node = key ? (picture as any)[key] : undefined;
+    for (let up = 0; node && up < 60; up++, node = node.return) {
+      const props = node.memoizedProps;
+      if (!props || typeof props !== "object") continue;
+      for (const value of Object.values(props)) {
+        if (Array.isArray(value) && value.length >= 3 && value.length <= 60 && value.every((one) => typeof one === "number" && known(one))) return value as number[];
+      }
+    }
+  }
+  return undefined;
+}
+
+export function steamOrder(): Map<number, number> {
+  if (ordered && Date.now() - ordered.at < 3000) return ordered.list;
+  const list = new Map<number, number>();
+  try {
+    const { appStore, collectionStore } = window as any;
+    const all: any[] = appStore?.allApps ?? collectionStore?.allAppsCollection?.allApps ?? [];
+    const time = (app: any) => Math.max(Number(app.rt_last_time_played_or_installed) || 0, Number(app.rt_last_time_played) || 0, Number(app.rt_last_time_locally_played) || 0);
+    const timed = all.filter((app) => app && (app.app_type === 1 || app.app_type === SHORTCUT) && time(app) > 0).sort((a, b) => time(b) - time(a));
+    const known = new Map<number, any>(all.map((app) => [app?.appid, app]));
+    const drawn = readFront((id) => known.has(id));
+    if (drawn) Object.assign(front, { at: Date.now() / 1000, list: [...drawn] });
+    // played since that page was last seen: those come first there too
+    const since = front.list.length ? timed.filter((app) => time(app) > front.at) : [];
+    for (const id of [...since.map((app) => app.appid), ...front.list, ...timed.map((app) => app.appid)]) if (!list.has(id >>> 0)) list.set(id >>> 0, list.size);
+  } catch {
+    // another Steam: Game Hub's own order stays
+  }
+  ordered = { at: Date.now(), list };
+  return list;
+}
+/** For the fault report: both orders, by number. */
+export const frontOf = () => ({ drawn: front.list.slice(0, 20), at: front.at, used: [...steamOrder().keys()].slice(0, 20) });
 
 /** The hours of Steam's own games on this device: Steam counts them on every
  * device itself, they are only shown. */

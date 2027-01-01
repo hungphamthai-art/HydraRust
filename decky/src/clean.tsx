@@ -1,10 +1,13 @@
-import { ConfirmModal, DialogButton, Focusable, ModalRoot, showModal, staticClasses } from "@decky/ui";
+import { ConfirmModal, Focusable, ModalRoot, showModal, staticClasses } from "@decky/ui";
+import { GoButton as DialogButton } from "./busy";
 import { useEffect, useRef, useState } from "react";
 import { LuBrush, LuCheckSquare, LuLock, LuSearch, LuSquare, LuTrash2, LuX } from "react-icons/lu";
 
+import { callable } from "./calls";
 import { get, nameOf, parentOf, why } from "./browse";
 import type { Root } from "./browse";
-import { ACCENT, AMBER, Button, Card, Empty, GREEN, Head, List, ListRow, Meter, SUB, Tabs, Text, line } from "./kit";
+import { ACCENT, AMBER, Button, Card, Empty, GREEN, Head, List, ListRow, Meter, SUB, Tabs, Text } from "./kit";
+import { state } from "./data";
 import { ago, deleteJunk, explain, listJunk, say, size } from "./shared";
 import type { Junk } from "./shared";
 
@@ -170,12 +173,131 @@ function Details({ item, tick, closeModal }: { item: Item; tick: () => void; clo
   );
 }
 
+/** Empty, a part, or all of a group is ticked. */
+function Ring({ part }: { part: number }) {
+  return (
+    <span style={{ width: "22px", height: "22px", flex: "none", borderRadius: "50%", boxSizing: "border-box", border: `2px solid ${part ? ACCENT : "#ffffff52"}`, display: "flex", alignItems: "center", justifyContent: "center" }}>
+      {part > 0 && <span style={{ width: part === 1 ? "12px" : "10px", height: part === 1 ? "12px" : "3px", borderRadius: "6px", background: ACCENT }} />}
+    </span>
+  );
+}
+
+/** One drive: what is on it, what could go, what is free. */
+function Space({ root, freeable }: { root: Root; freeable: number }) {
+  const free = root.free ?? 0;
+  const whole = root.total ?? 0;
+  if (!whole) {
+    return (
+      <Card>
+        <Text bold>{root.path.startsWith("/run/media") ? nameOf(root.path) : "Bộ nhớ trong"}</Text>
+        <Text size={12} color={SUB}>
+          Còn trống {size(free)}
+        </Text>
+      </Card>
+    );
+  }
+  const used = whole - free;
+  const can = Math.min(freeable, used);
+  const parts: [string, number, string][] = [
+    ["Đang dùng", used - can, ACCENT],
+    ["Có thể dọn", can, AMBER],
+    ["Trống", free, "#ffffff2e"],
+  ];
+  return (
+    <Card>
+      <Text size={12} color={SUB}>
+        {root.path.startsWith("/run/media") ? nameOf(root.path) : "Bộ nhớ trong"}
+      </Text>
+      <div style={{ fontSize: "24px", lineHeight: "32px", fontWeight: 700, whiteSpace: "nowrap" }}>
+        {size(used)} <span style={{ fontSize: "15px", color: SUB }}>/ {size(whole)}</span>
+      </div>
+      <div style={{ display: "flex", gap: "3px", height: "10px", margin: "6px 0 8px", borderRadius: "5px", overflow: "hidden" }}>
+        {parts.filter(([, bytes]) => bytes > 0).map(([name, bytes, color]) => (
+          <span key={name} style={{ width: `${(bytes / whole) * 100}%`, minWidth: "4px", background: color }} />
+        ))}
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "3px 12px", fontSize: "12px", color: SUB }}>
+        {parts.filter(([, bytes]) => bytes > 0).map(([name, bytes, color]) => (
+          <span key={name} style={{ display: "flex", alignItems: "center", gap: "5px" }}>
+            <span style={{ width: "8px", height: "8px", borderRadius: "2px", background: color }} />
+            {name} {size(bytes)}
+          </span>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
+interface Drive {
+  path: string;
+  home: boolean;
+  total: number;
+  used: number;
+  free: number;
+  game: number;
+  prefix: number;
+  cache: number;
+  other: number;
+}
+const measure = callable<[games: string[]], { drives?: Drive[] }>("disk_parts");
+let measured: Drive[] | undefined;
+const PARTS: [keyof Drive, string, string][] = [
+  ["game", "Game", "var(--gh-accent)"],
+  ["prefix", "Prefix", "#5aa9e6"],
+  ["cache", "Cache", "#e3c078"],
+  ["other", "Khác", "#5f7390"],
+  ["free", "Trống", "#0e151f"],
+];
+/** What fills the drives, as it was measured. */
+function Drives() {
+  const [list, setList] = useState(measured);
+  useEffect(() => {
+    let gone = false;
+    get<{ games: { path: string }[] }>("places")
+      .then((answer) => measure(answer.games.map((one) => one.path)))
+      .then((answer) => {
+        measured = answer.drives;
+        if (!gone) setList(measured);
+      })
+      .catch(() => undefined);
+    return () => void (gone = true);
+  }, []);
+  if (!list) return <Card><Text size={13} color={SUB}>Đang đo dung lượng từng nhóm</Text></Card>;
+  return (
+    <>
+      {list.map((drive) => (
+        <Card key={drive.path}>
+          <Text size={12} color={SUB}>
+            {drive.home ? "Bộ nhớ trong" : nameOf(drive.path)}
+          </Text>
+          <div style={{ fontSize: "20px", lineHeight: "28px", fontWeight: 700 }}>
+            {size(drive.used)} <span style={{ fontSize: "14px", color: SUB, fontWeight: 400 }}>/ {size(drive.total)}</span>
+          </div>
+          <div style={{ display: "flex", gap: "2px", height: "10px", margin: "6px 0 8px", borderRadius: "5px", overflow: "hidden" }}>
+            {PARTS.filter(([key]) => Number(drive[key]) > 0).map(([key, name, color]) => (
+              <span key={name} style={{ width: `${(Number(drive[key]) / drive.total) * 100}%`, minWidth: "3px", background: color }} />
+            ))}
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "3px 10px", fontSize: "12px", color: SUB }}>
+            {PARTS.filter(([key]) => Number(drive[key]) > 0).map(([key, name, color]) => (
+              <span key={name} style={{ display: "flex", alignItems: "center", gap: "6px", whiteSpace: "nowrap" }}>
+                <span style={{ width: "8px", height: "8px", flex: "none", borderRadius: "2px", background: color, boxShadow: key === "free" ? "inset 0 0 0 1px #ffffff40" : undefined }} />
+                {name} {size(Number(drive[key]))}
+              </span>
+            ))}
+          </div>
+        </Card>
+      ))}
+    </>
+  );
+}
+
 export function Clean() {
   const [now, setNow] = useState<Sweep>();
   const [roots, setRoots] = useState<Root[]>([]);
   const [problem, setProblem] = useState("");
   const [, again] = useState(0);
-  const [show, setShow] = useState<"all" | "safe" | "old">("all");
+  const [show, setShow] = useState<"all" | "safe" | "old" | "picked">("all");
   const [prefixes, setPrefixes] = useState(false);
   const gone = useRef(false);
   const redraw = () => gone.current || again((count) => count + 1);
@@ -201,9 +323,9 @@ export function Clean() {
   }, [busy]);
 
   const items = [...(now?.items ?? []), ...junks];
-  // ticked from the start: what programs make again
+  // Review first, even when the scanner considers an item safe.
   if (now?.step === "done" && !busy && !ticked && items.length) {
-    ticked = new Set(items.filter((one) => one.safe).map((one) => one.path));
+    ticked = new Set();
   }
   const picked = items.filter((one) => ticked?.has(one.path) && !one.kept);
   const total = (list: Item[]) => list.reduce((sum, one) => sum + one.size, 0);
@@ -325,24 +447,18 @@ export function Clean() {
   };
 
   const shown = items
-    .filter((one) => show !== "safe" || one.safe)
+    .filter((one) => show==="picked"?picked.includes(one):show !== "safe" || (one.safe && !one.kept))
     .sort((a, b) => (show === "old" ? a.modifiedMs - b.modifiedMs : b.size - a.size));
   const ready = now?.step === "done" && !busy;
   return (
     <>
-      <Card>
-        <Text size={14} bold wrap>
-          Quét và dọn cả máy
-        </Text>
-        <Text size={12} color={SUB} wrap>
-          Bạn chọn từng mục trước khi dọn. Game đang cài, save, ảnh và tài liệu của bạn không bị đụng tới.
-        </Text>
-        {roots.map((root) => (
-          <Text key={root.path} size={12} color={SUB}>
-            {root.path}: trống {size(root.free ?? 0)}
-          </Text>
-        ))}
-      </Card>
+      {!state.settings.classic && <Drives />}
+      {state.settings.classic && roots.map((root) => (
+        <Space key={root.path} root={root} freeable={items.filter((one) => !one.kept && (root.path.startsWith("/run/media") ? one.path.startsWith(root.path) : !one.path.startsWith("/run/media"))).reduce((sum, one) => sum + one.size, 0)} />
+      ))}
+      <Text size={12} color={SUB} wrap>
+        Bạn chọn từng mục trước khi dọn. Game đang cài, save, ảnh và tài liệu không bị thay đổi.
+      </Text>
       {problem && <Empty>{problem}</Empty>}
       {busy ? (
         <Card>
@@ -404,50 +520,51 @@ export function Clean() {
       {ready && !items.length && !now?.error && <Empty>Máy sạch rồi, không có gì thừa.</Empty>}
       {ready && items.length > 0 && (
         <>
-          <Card>
-            <div style={line}>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <Text size={12} color={SUB}>
-                  {now?.stopped ? "Đã dừng giữa chừng, thấy được" : "Có thể dọn"}
-                </Text>
-                <Text size={22} bold>
-                  {size(total(items.filter((one) => !one.kept)))}
-                </Text>
-              </div>
-            </div>
-            {ALL.map((kind) => [kind, total(items.filter((one) => one.kind === kind && !one.kept))] as const)
-              .filter(([, bytes]) => bytes > 0)
-              .map(([kind, bytes]) => (
-                <div key={kind} style={{ marginTop: "7px" }}>
-                  <div style={{ ...line, justifyContent: "space-between" }}>
-                    <Text size={12}>{KINDS[kind]}</Text>
-                    <Text size={12} color={SUB}>
-                      {size(bytes)}
-                    </Text>
-                  </div>
-                  <Meter part={bytes / Math.max(1, total(items.filter((one) => !one.kept)))} />
-                </div>
-              ))}
-          </Card>
+          <div>
+            <div style={{ fontSize: "24px", lineHeight: "30px", fontWeight: 700, color: ACCENT }}>{size(total(items.filter((one) => !one.kept)))}</div>
+            <Text size={12} color={SUB}>
+              {now?.stopped ? "Có thể giải phóng, quét chưa hết" : "Dung lượng có thể giải phóng"}
+            </Text>
+          </div>
+          <List>
+            {ALL.map((kind) => [kind, items.filter((one) => one.kind === kind && !one.kept)] as const)
+              .filter(([, list]) => list.length > 0)
+              .map(([kind, list]) => {
+                const on = list.filter((one) => ticked?.has(one.path)).length;
+                return (
+                  <ListRow
+                    key={kind}
+                    left={<Ring part={on / list.length} />}
+                    title={KINDS[kind]}
+                    text={`${size(total(list))} · ${on ? `đã chọn ${on}/${list.length}` : `${list.length} mục`}`}
+                    right={<span />}
+                    open={() => {
+                      ticked ??= new Set();
+                      for (const one of list) on === list.length ? ticked.delete(one.path) : ticked.add(one.path);
+                      redraw();
+                    }}
+                  />
+                );
+              })}
+          </List>
           <Button main disabled={!picked.length} icon={<LuTrash2 />} open={sure}>
-            Dọn {picked.length} mục, {size(total(picked))}
+            Dọn {size(total(picked))} đã chọn
           </Button>
           <Focusable style={{ display: "flex", gap: "8px" }}>
-            <Button open={() => all((one) => one.safe)}>Chỉ mục an toàn</Button>
+            <Button open={() => all((one) => one.safe)}>Chọn mục an toàn</Button>
             <Button open={() => all(() => false)}>Bỏ chọn hết</Button>
           </Focusable>
+          <Head>Chi tiết từng mục</Head>
           <Tabs
             value={show}
             change={setShow}
             options={[
               ["all", "Lớn nhất"],
               ["old", "Cũ nhất"],
-              ["safe", "An toàn"],
+              ["safe", "An toàn"],["picked","Đã chọn "+picked.length],
             ]}
           />
-          <Text size={11} color={SUB} wrap>
-            A chọn hoặc bỏ chọn, X xem chi tiết.
-          </Text>
+          {!shown.length && <Empty>Không có mục nào trong nhóm này.</Empty>}
           {ALL.map((kind) => [kind, shown.filter((one) => one.kind === kind)] as const)
             .filter(([, list]) => list.length > 0)
             .map(([kind, list]) => (

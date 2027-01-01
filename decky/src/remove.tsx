@@ -29,7 +29,7 @@ export function removeGame(game: Whole, done: () => void): void {
   showModal(
     <ConfirmModal
       strTitle={`Xóa ${game.title}?`}
-      strDescription="Bỏ game khỏi Steam và xóa giờ chơi của game trong Game Hub. File game và save vẫn còn. Muốn xóa cả file: vào Tải game, mục Thư mục."
+      strDescription="Game được gỡ khỏi Steam và thư viện, kèm giờ chơi trong Game Hub. File game và save được giữ nguyên. Để xóa file, dùng Công cụ, Quản lý file."
       strOKButtonText="Xóa"
       strCancelButtonText="Hủy"
       bDestructiveWarning

@@ -4,7 +4,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use hydra_db::{Db, keys};
@@ -581,6 +582,7 @@ impl Extraction {
 
     /// Handles a finished download by what kind of thing came down.
     pub(crate) fn handle(&self) {
+        let _turn = turn();
         let Some(download) = self.download() else {
             return;
         };
@@ -665,6 +667,7 @@ impl Extraction {
     /// file is reported as an unsupported format, a folder's archives are
     /// extracted without the completion notification.
     pub(crate) fn handle_requested(&self) {
+        let _turn = turn();
         let Some(download) = self.download() else {
             return;
         };
@@ -690,6 +693,34 @@ impl Extraction {
         } else if self.extract_files_in_directory(&path, None) {
             self.set_extraction_complete(false);
         }
+    }
+}
+
+/// How many are unpacked at once: the drive has to do it all.
+static MOST: AtomicUsize = AtomicUsize::new(usize::MAX);
+static UNPACKING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+pub fn set_most(count: usize) {
+    MOST.store(count.max(1), Ordering::Relaxed);
+    UNPACKING.1.notify_all();
+}
+
+/// Its turn: the next one begins when it is dropped.
+pub(crate) struct Turn;
+
+pub(crate) fn turn() -> Turn {
+    let mut now = UNPACKING.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *now >= MOST.load(Ordering::Relaxed) {
+        now = UNPACKING.1.wait(now).unwrap_or_else(|e| e.into_inner());
+    }
+    *now += 1;
+    Turn
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *UNPACKING.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        UNPACKING.1.notify_all();
     }
 }
 

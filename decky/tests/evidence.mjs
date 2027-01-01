@@ -1,0 +1,13 @@
+import {strict as assert} from "node:assert";
+import {stamp,verifiedList,orderByRarity,evidence} from "../src/evidence.ts";
+assert.equal(stamp([['A',1],['B',2]]),stamp([['B',2],['A',1]]));
+assert.notEqual(stamp([['A',1]]),stamp([['B',1]]));
+const input={trophies:[{unlock:{how:'manual'}},{unlock:{how:'detected'},trust:"reconstructed"},{unlock:null}]};
+const out=verifiedList(input);
+assert.equal(out.unlocked,1);
+assert.equal(out.trophies[0].unlock,null);
+assert.equal(input.trophies[0].unlock.how,"manual");
+assert.match(evidence(out.trophies[1]),/Khôi phục/);
+assert.match(evidence(out.trophies[2]),/Chưa/);
+assert.deepEqual(orderByRarity([{},{percent:10},{percent:0}]),[{percent:0},{percent:10},{}]);
+console.log("Evidence tests passed");

@@ -42,6 +42,10 @@ pub enum AchievementSource {
     Silksong,
     AchievementHook,
     Sovereign,
+    /// By the numbers of Ubisoft, see [`crate::uplay`].
+    UplayJson,
+    UplayCfg,
+    UplaySpool,
 }
 
 /// An unlock read from a file.
@@ -259,6 +263,9 @@ fn locations(source: AchievementSource, f: &Folders) -> Vec<(PathBuf, &'static [
         | AchievementSource::GeometryDash
         | AchievementSource::Silksong
         | AchievementSource::Sovereign
+        | AchievementSource::UplayJson
+        | AchievementSource::UplayCfg
+        | AchievementSource::UplaySpool
         | AchievementSource::AchievementHook => Vec::new(),
     }
 }
@@ -566,7 +573,10 @@ pub fn process_goldberg(json: &Value) -> Vec<Unlock> {
     let earned = |v: &Value| match v.get("earned") {
         Some(Value::Bool(b)) => *b,
         Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::String(s)) => !matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no"
+        ),
         _ => false,
     };
     let time = |v: &Value| {
@@ -694,7 +704,22 @@ pub fn parse_checked(path: &Path, source: AchievementSource) -> Option<Vec<Unloc
                 process_default(&ini_parse(path)?, "HaveAchieved", "HaveAchievedTime")
             }
             AchievementSource::IniAchieved => process_ini_achieved(&ini_parse(path)?),
-            AchievementSource::Goldberg | AchievementSource::RemoteEarnedJson => {
+            AchievementSource::UplayCfg => {
+                let bytes = std::fs::read(path)?;
+                match crate::uplay::read_cfg(&achievement_formats::decode_text(&bytes)) {
+                    Some(list) => list,
+                    None => return Ok(None),
+                }
+            }
+            AchievementSource::UplaySpool => {
+                match crate::uplay::read_spool(&std::fs::read(path)?) {
+                    Some(list) => list,
+                    None => return Ok(None),
+                }
+            }
+            AchievementSource::Goldberg
+            | AchievementSource::UplayJson
+            | AchievementSource::RemoteEarnedJson => {
                 process_goldberg(&json_parse(path)?)
             }
             AchievementSource::UserStats => process_user_stats(&ini_parse(path)?),

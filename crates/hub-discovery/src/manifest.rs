@@ -2,15 +2,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Os {
     Windows,
     Linux,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Rule {
     /// The path as the manifest writes it (`<winAppData>/Game/*.sav`).
     pub template: String,
@@ -26,7 +26,7 @@ impl Rule {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Game {
     pub name: String,
     pub steam: Option<u64>,
@@ -38,7 +38,11 @@ pub struct Game {
     pub has_registry: bool,
 }
 
-#[derive(Clone, Default)]
+/// The form of what [`Manifest::pack`] writes; another number when a field
+/// changes, so that an old file is not read for a new one.
+const PACKED: u32 = 1;
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Manifest {
     pub games: Vec<Game>,
     steam: HashMap<u64, usize>,
@@ -195,6 +199,24 @@ impl Manifest {
         Ok(out)
     }
 
+    /// The list as it was read, in a form that is there at once: the text it
+    /// comes from takes many seconds. `of`: which text it was read from.
+    pub fn pack(&self, of: &str) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&(PACKED, of, self)).map_err(|e| e.to_string())
+    }
+
+    /// What [`Manifest::pack`] wrote; `None` when it is another text's, or
+    /// broken.
+    pub fn unpack(bytes: &[u8], of: &str) -> Option<Manifest> {
+        // looked at first, before the whole is read
+        let head = format!("[{PACKED},{},", serde_json::to_string(of).ok()?);
+        if !bytes.starts_with(head.as_bytes()) {
+            return None;
+        }
+        let (_, _, own): (u32, String, Manifest) = serde_json::from_slice(bytes).ok()?;
+        Some(own)
+    }
+
     /// Adds a game the manifest doesn't know (one of the user's library).
     pub fn add(&mut self, game: Game) -> usize {
         let at = self.games.len();
@@ -239,5 +261,30 @@ impl Manifest {
             Some([at]) => Some(*at),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_packed_list_is_the_same_list() {
+        let list = Manifest::parse(
+            "Alan Wake:\n  steam: {id: 108710}\n  installDir: {Alan Wake: {}}\n  files:\n    <winDocuments>/Remedy/*.sav:\n      tags: [save]\n      when: [{os: windows}]\nWake:\n  alias: Alan Wake\n",
+        )
+        .unwrap();
+        let bytes = list.pack("a 1 2").unwrap();
+        let again = Manifest::unpack(&bytes, "a 1 2").unwrap();
+        for own in [&list, &again] {
+            let at = own.by_steam(108_710).unwrap();
+            assert_eq!(own.by_name("wake"), Some(at));
+            assert_eq!(own.by_dir("alan wake"), Some(at));
+            assert_eq!(own.games[at].rules[0].os, Some(vec![Os::Windows]));
+        }
+        // another text, a cut file, no file
+        assert!(Manifest::unpack(&bytes, "a 1 3").is_none());
+        assert!(Manifest::unpack(&bytes[..bytes.len() - 4], "a 1 2").is_none());
+        assert!(Manifest::unpack(b"", "a 1 2").is_none());
     }
 }

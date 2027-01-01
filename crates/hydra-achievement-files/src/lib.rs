@@ -7,6 +7,7 @@ pub mod achievement_files;
 pub mod achievement_formats;
 pub mod achievement_game_files;
 pub mod achievement_games;
+pub mod uplay;
 
 use serde_json::{Value, json};
 

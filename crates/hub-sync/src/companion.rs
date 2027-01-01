@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use hub_discovery::classify::{Tags, classify};
+use hub_discovery::classify::{FileKind, Tags, classify};
 use hub_discovery::manifest::normalize;
 use hub_discovery::process::Process;
 use serde::Serialize;
@@ -56,6 +56,9 @@ pub enum Step {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Note {
+    /// One time the game ran: what follows it is about this time only.
+    pub session: String,
+    pub game: Option<String>,
     pub step: Step,
     pub title: String,
     pub steam: Option<u64>,
@@ -69,6 +72,7 @@ pub struct Note {
 }
 
 struct Playing {
+    session: String,
     event: Event,
     /// The sync's id; `None`: a game no list has.
     game: Option<String>,
@@ -159,8 +163,142 @@ pub struct Companion {
 
 /// What there is to do now that a game was closed.
 pub struct Closed {
+    pub session: String,
     pub game: Option<String>,
     pub title: String,
+    pub steam: Option<u64>,
+    pub shortcut: Option<u32>,
+    /// Where its save is known to be: written last while the game closes.
+    pub places: Vec<PathBuf>,
+}
+
+/// How one time a game ran ended for its save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum End {
+    /// Sent just now, and the cloud's newest is what is here.
+    Synced,
+    /// It was the cloud's newest already.
+    Unchanged,
+    Conflict,
+    Offline,
+    Failed,
+    /// No save of it is known here.
+    NoSave,
+    /// Steam Cloud, or the user, sees to it.
+    NotOurs,
+}
+
+/// Said once for every [`Step::Closed`], of that game and no other.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Finished {
+    pub session: String,
+    pub job: String,
+    pub game: Option<String>,
+    pub title: String,
+    pub steam: Option<u64>,
+    pub shortcut: Option<u32>,
+    pub status: End,
+    /// The version in the cloud that is what is here now.
+    pub revision: Option<String>,
+    pub verified_remote: bool,
+    pub message: Option<String>,
+}
+
+impl Finished {
+    /// Read from what the sync says of this very game. `sent`: a version was
+    /// made of it while it ran or now.
+    pub fn of(closed: &Closed, job: &str, result: &Result<Outcome>) -> Finished {
+        let mut out = Finished {
+            session: closed.session.clone(),
+            job: job.into(),
+            game: closed.game.clone(),
+            title: closed.title.clone(),
+            steam: closed.steam,
+            shortcut: closed.shortcut,
+            status: End::NoSave,
+            revision: None,
+            verified_remote: false,
+            message: None,
+        };
+        let Some(game) = &closed.game else {
+            return out;
+        };
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                out.status = End::Failed;
+                out.message = Some(error.clone());
+                return out;
+            }
+        };
+        let mine = outcome.games.iter().filter(|g| g.game == *game);
+        let Some(save) = mine.max_by_key(|g| (has_files(g), g.local_modified_ms)) else {
+            return out;
+        };
+        out.message.clone_from(&save.message);
+        out.revision = save
+            .versions
+            .iter()
+            .find(|v| v.newest)
+            .map(|v| v.id.clone());
+        out.status = if save.message.as_deref() == Some("steam-cloud") {
+            End::NotOurs
+        } else {
+            match save.status {
+                Status::Ignored => End::NotOurs,
+                Status::Conflict | Status::NeedsConfirmation => End::Conflict,
+                _ if outcome.offline.is_some() => {
+                    out.message.clone_from(&outcome.offline);
+                    End::Offline
+                }
+                Status::Synced if outcome.uploaded.contains(&save.title) => End::Synced,
+                Status::Synced => End::Unchanged,
+                _ if !has_files(save) => End::NoSave,
+                _ => End::Failed,
+            }
+        };
+        out.verified_remote = matches!(out.status, End::Synced | End::Unchanged);
+        out
+    }
+}
+
+/// The game writes its last files while it closes: until two looks a second
+/// apart see the same, or `most` is over. Whether they did.
+pub fn settle(places: &[PathBuf], every: Duration, most: Duration) -> bool {
+    let look = || {
+        let mut files: Vec<(PathBuf, u64, Option<std::time::SystemTime>)> = places
+            .iter()
+            .flat_map(|p| {
+                WalkDir::new(p)
+                    .max_depth(8)
+                    .into_iter()
+                    .flatten()
+                    .take(MAX_FILES)
+            })
+            .filter(|e| e.file_type().is_file())
+            .filter_map(|e| {
+                let meta = e.metadata().ok()?;
+                Some((e.into_path(), meta.len(), meta.modified().ok()))
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let begun = Instant::now();
+    let mut before = look();
+    loop {
+        std::thread::sleep(every);
+        let now = look();
+        if now == before {
+            return true;
+        }
+        if begun.elapsed() >= most {
+            return false;
+        }
+        before = now;
+    }
 }
 
 fn of<'a>(outcome: &'a Outcome, event: &Event) -> Option<&'a GameStatus> {
@@ -187,7 +325,10 @@ fn newest(places: &[PathBuf]) -> u64 {
                 .filter(|e| e.file_type().is_file())
                 .filter(|e| {
                     let below = e.path().strip_prefix(place).unwrap_or(e.path());
-                    !classify(&below.to_string_lossy(), Tags::default()).is_disposable()
+                    {
+                        let kind = classify(&below.to_string_lossy(), Tags::default());
+                        !kind.is_disposable() && kind != FileKind::Program
+                    }
                 })
                 .collect::<Vec<_>>()
         })
@@ -201,6 +342,8 @@ fn newest(places: &[PathBuf]) -> u64 {
 fn note(step: Step, playing: &Playing) -> Note {
     let save = playing.save.as_ref();
     Note {
+        session: playing.session.clone(),
+        game: playing.game.clone(),
         step,
         title: playing.event.title.clone(),
         steam: playing.event.steam,
@@ -303,8 +446,12 @@ impl Companion {
             playing.close(session, tell);
             tell(&note(Step::Closed, playing));
             closed.push(Closed {
+                session: std::mem::take(&mut playing.session),
                 game: playing.game.take(),
                 title: std::mem::take(&mut playing.event.title),
+                steam: playing.event.steam,
+                shortcut: playing.event.shortcut,
+                places: playing.save.take().map(|s| s.places).unwrap_or_default(),
             });
             false
         });
@@ -319,6 +466,7 @@ impl Companion {
         tell: &dyn Fn(&Note),
     ) -> Playing {
         let mut playing = Playing {
+            session: uuid::Uuid::new_v4().simple().to_string(),
             save: None,
             finder: None,
             found: false,

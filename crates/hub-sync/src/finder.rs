@@ -69,6 +69,9 @@ pub struct Found {
     pub looks: bool,
     /// The game was seen writing it: no question left.
     pub sure: bool,
+    /// There is a slot in it, not only something that was written.
+    #[serde(default)]
+    pub payload: bool,
 }
 
 /// One game being looked at.
@@ -186,7 +189,7 @@ impl Finder {
         if let Some(reads) = &mut self.reads {
             // the user's own folders are read by everything
             for root in list.iter().filter(|r| r.own) {
-                reads.watch(&root.path, &|depth, name| is_noise(root, depth, name));
+                reads.watch(&root.path, &|below| is_noise(root, below));
             }
         }
         self.roots.extend(list);
@@ -356,6 +359,7 @@ impl Finder {
                 likely: likely(&c),
                 looks: c.reasons.contains(&Reason::LooksLikeSave),
                 sure: likely(&c) && c.confidence == Confidence::High,
+                payload: c.has_payload(),
                 files: c
                     .files
                     .iter()
@@ -375,6 +379,7 @@ impl Finder {
                     likely: true,
                     looks: true,
                     sure: false,
+                    payload: true,
                 }),
             }
         }
@@ -396,6 +401,9 @@ impl Finder {
                 continue;
             };
             let below = file.strip_prefix(&root.path).unwrap_or(file);
+            if root.is_runtime(&below.to_string_lossy()) {
+                continue;
+            }
             // by any name: only this game keeps data in its prefix
             let data = file
                 .extension()
@@ -426,8 +434,12 @@ fn only_the_best(found: &mut Vec<Found>) {
     found.sort_by_key(|f| !f.likely);
 }
 
+/// Without a slot in it nothing is likely, whoever wrote it.
 fn likely(found: &Candidate) -> bool {
     let has = |r| found.reasons.contains(&r);
+    if !found.has_payload() {
+        return false;
+    }
     found.confidence >= Confidence::Medium && has(Reason::LooksLikeSave)
         || has(Reason::WrittenByGame) && has(Reason::GamesOwnFolder)
 }
@@ -435,6 +447,7 @@ fn likely(found: &Candidate) -> bool {
 /// After a game nobody asked about closed: a sure find becomes its save, a
 /// likely one waits for the user's yes. True when there is one of them.
 pub fn keep(session: &mut Session, game: &str, places: &[Found]) -> Result<bool> {
+    let places: Vec<&Found> = places.iter().filter(|p| p.payload).collect();
     let sure: Vec<PathBuf> = places
         .iter()
         .filter(|p| p.sure)
@@ -442,6 +455,11 @@ pub fn keep(session: &mut Session, game: &str, places: &[Found]) -> Result<bool>
         .collect();
     if !sure.is_empty() {
         session.set_folders(game, sure)?;
+        // found by the app, not picked by the user: see `repair`
+        session.with_engine(|engine| {
+            engine.state.learned.insert(game.into());
+            engine.save_state()
+        })?;
         return Ok(true);
     }
     let likely: Vec<PathBuf> = places

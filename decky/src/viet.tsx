@@ -1,12 +1,14 @@
-import { ConfirmModal, Focusable, ModalRoot, showModal, staticClasses, DialogButton } from "@decky/ui";
-import { addEventListener, callable, openFilePicker, removeEventListener } from "@decky/api";
+import { ConfirmModal, Focusable, ModalRoot, showModal, staticClasses, } from "@decky/ui";
+import { GoButton as DialogButton } from "./busy";
+import { addEventListener, openFilePicker, removeEventListener } from "@decky/api";
 import { useEffect, useReducer, useState } from "react";
 import { LuLanguages, LuTrash2 } from "react-icons/lu";
 
+import { callable } from "./calls";
 import { notify, state } from "./data";
 import type { Whole } from "./data";
 import { AMBER, Art, Button, Card, Empty, GREEN, Head, List, ListRow, Meter, SUB, Tabs, Text, grow, line } from "./kit";
-import type { Go } from "./pages";
+import type { Go } from "./parts";
 import { ago, explain, minor, say, size } from "./shared";
 import { plain } from "./steamtime";
 
@@ -302,7 +304,7 @@ function Language({ one }: { one: Installed }) {
   }
   return (
     <>
-      <Tabs
+      <Tabs secondary
         value={one.on ? "vi" : "original"}
         change={(value) => change(value === "vi")}
         options={[
@@ -338,6 +340,7 @@ const dropInstalled = (one: Installed) =>
 
 export function Viet() {
   const { installed, offered, moving, error, looking, at } = useViet();
+  const [group,setGroup]=useState<"all"|"new"|"installed">("all");
   useEffect(() => {
     if (Date.now() - known.at > 20000) load();
   }, []);
@@ -349,6 +352,8 @@ export function Viet() {
           <Text wrap>{explain(error)}</Text>
         </Card>
       )}
+      <Tabs value={group} change={setGroup} options={[["all","Tất cả"],["new","Chờ cài "+offered.length],["installed","Đã cài "+installed.length]]}/>
+      {group!=="installed" && <>
       {offered.length > 0 && <Head right={offered.length}>Chờ cài</Head>}
       {offered.map((offer) => (
         <OfferCard key={offer.id} offer={offer} busy={!!moving} />
@@ -360,8 +365,10 @@ export function Viet() {
             : "Chưa có Việt hoá nào trên Drive. Trên PC: mở Game Hub, mục Việt hoá, chọn game rồi bấm Lưu lên Drive."}
         </Empty>
       )}
-      {installed.length > 0 && <Head right={installed.length}>Đã cài</Head>}
-      {installed.map((one) => (
+      </>}
+      {group==="installed" && !installed.length && <Empty>Chưa cài bản Việt hóa nào.</Empty>}
+      {group!=="new" && installed.length > 0 && <Head right={installed.length}>Đã cài</Head>}
+      {group!=="new" && installed.map((one) => (
         <Card key={one.dir} style={{ display: "flex", flexDirection: "column", gap: "9px" }}>
           <div style={line}>
             <Art title={one.title} steam={steamOf(one.title)} shape="small" style={{ width: "58px", height: "34px", borderRadius: "6px" }} />

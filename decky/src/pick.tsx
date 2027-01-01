@@ -1,7 +1,8 @@
-import { DialogButton, Focusable, ModalRoot, Spinner, TextField, staticClasses } from "@decky/ui";
-import { callable } from "@decky/api";
+import { Focusable, ModalRoot, Spinner, TextField, staticClasses } from "@decky/ui";
+import { GoButton as DialogButton } from "./busy";
 import { useEffect, useState } from "react";
 
+import { callable } from "./calls";
 import { chooseNumber } from "./data";
 import { Art } from "./kit";
 import { explain, minor } from "./shared";

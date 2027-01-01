@@ -211,6 +211,11 @@ fn once_running(job: impl FnOnce(&mut gpui::App) + 'static, cx: &mut gpui::App) 
 }
 
 fn main() {
+    // the same program, as the one that gives the screen back: see hub_remote
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    if hub_remote::guard(&words) {
+        return;
+    }
     // the hidden Steam reads' child process (Linux): it reads one page and
     // exits, before the lock, the logs and the window
     #[cfg(target_os = "linux")]
@@ -626,6 +631,7 @@ fn main() {
                 whats_new::schedule(cx);
                 recap_takeover::schedule(cx);
                 services::hub_sync::start(app::db());
+                services::remote::start(app::db());
                 // Game Hub runs beside Hydra: services::electron_cleanup, which
                 // uninstalls the older app, is never started
             };

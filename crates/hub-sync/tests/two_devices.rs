@@ -891,3 +891,55 @@ fn an_empty_save_costs_nothing_to_send() {
     assert_eq!(pc.sync(&store).restored, ["ELDEN RING"]);
     assert!(pc.read("ER0000.sl2") == Some(text));
 }
+
+/// Steam Cloud brings the save itself: Drive only gets a copy.
+#[test]
+fn what_steam_cloud_keeps_is_only_sent() {
+    let w = world();
+    let cloud = |d: &Device| put(&d.steam().join("userdata/7/1245620/remotecache.vdf"), "x");
+    cloud(&w.deck);
+    w.deck.write("ER0000.sl2", "level 1");
+    assert_eq!(w.deck.sync(&w.store).uploaded, ["ELDEN RING"]);
+    // the PC has a copy that Steam Cloud doesn't know, and plays on
+    assert_eq!(w.pc.sync(&w.store).restored, ["ELDEN RING"]);
+    w.pc.write("ER0000.sl2", "level 22");
+    assert_eq!(w.pc.sync(&w.store).uploaded, ["ELDEN RING"]);
+    for _ in 0..2 {
+        let seen = w.deck.sync(&w.store);
+        assert!(seen.restored.is_empty() && seen.uploaded.is_empty());
+        assert_eq!(elden(&seen).status, Status::Synced);
+        assert_eq!(w.deck.read("ER0000.sl2").unwrap(), "level 1");
+    }
+    // both went on: sent without a question here, and asked about there
+    w.deck.write("ER0000.sl2", "level 333");
+    let seen = w.deck.sync(&w.store);
+    assert_eq!(seen.uploaded, ["ELDEN RING"]);
+    assert_eq!(elden(&seen).status, Status::Synced);
+    let seen = w.pc.sync(&w.store);
+    assert_eq!(elden(&seen).status, Status::Conflict);
+    assert_eq!(w.pc.read("ER0000.sl2").unwrap(), "level 22");
+    // the choice there changes nothing here, and is here when asked for
+    w.pc.choose(&w.store, elden(&seen), None);
+    assert!(w.deck.sync(&w.store).restored.is_empty());
+    assert_eq!(w.deck.read("ER0000.sl2").unwrap(), "level 333");
+    let seen = w.deck.sync(&w.store);
+    let theirs = elden(&seen).versions.iter().find(|v| v.newest).unwrap();
+    w.deck.choose(&w.store, elden(&seen), Some(&theirs.id));
+    assert_eq!(w.deck.read("ER0000.sl2").unwrap(), "level 22");
+    assert!(w.deck.sync(&w.store).uploaded.is_empty());
+}
+
+/// Installed, and never started here: Steam brings it.
+#[test]
+fn steam_cloud_brings_the_first_save_too() {
+    let w = world();
+    w.pc.write("ER0000.sl2", "level 1");
+    w.pc.sync(&w.store);
+    put(
+        &w.deck.steam().join("userdata/7/1245620/remotecache.vdf"),
+        "x",
+    );
+    let seen = w.deck.sync(&w.store);
+    assert!(seen.restored.is_empty() && w.deck.read("ER0000.sl2").is_none());
+    assert_eq!(elden(&seen).message.as_deref(), Some("steam-cloud"));
+}

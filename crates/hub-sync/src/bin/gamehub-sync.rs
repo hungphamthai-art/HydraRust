@@ -4,11 +4,15 @@
 //! ```text
 //! gamehub-sync status | sync [game]           what each save is; bring all up to date
 //! gamehub-sync choose <game> <system> [id]    settle a conflict or bring a version back
+//! gamehub-sync pin <version> on|off [note]    keep a version for good
+//! gamehub-sync keep [count]                   how many are kept without that
+//! gamehub-sync compare <game> <system> <version> <version>
 //! gamehub-sync confirm|ignore <game>
 //! gamehub-sync connect [client_secret.json]   sign in to Google Drive
 //! gamehub-sync folders <game> [path]...       its save is these; none: find it again
 //! gamehub-sync find <game> | finding | stop-finding   find it while it is played
 //! gamehub-sync copy <game> <prefix>           which of several saves is the game's
+//! gamehub-sync repair [plan|undo]             places wrongly taken for a save
 //! gamehub-sync clean [path]...                list old prefixes and shaders; delete
 //! gamehub-sync live                           how the running sync goes on
 //! gamehub-sync watch                          sync when games close
@@ -37,18 +41,22 @@ use std::time::{Duration, Instant};
 
 use hub_discovery::machine::Machine;
 use hub_discovery::process;
+use hub_sync::accounts;
+use hub_sync::check;
 use hub_sync::clean;
-use hub_sync::companion::{Arrivals, Companion, Note, sync_games};
+use hub_sync::companion::{Arrivals, Closed, Companion, Finished, Note, settle, sync_games};
 use hub_sync::engine::{Outcome, Phase, Status, live};
+use hub_sync::epic;
 use hub_sync::finder;
 use hub_sync::guard;
-use hub_sync::model::Result;
+use hub_sync::model::{Result, read_json};
 use hub_sync::near::Near;
 use hub_sync::patches::{self, Moving};
+use hub_sync::pins;
 use hub_sync::play::{self, Games, Tracker};
 use hub_sync::session::{Session, cached, computer_name, default_folder};
 use hub_sync::trace;
-use hub_sync::{milestones, outside, packs, report, support, trophies, why};
+use hub_sync::{milestones, outside, packs, repair, report, support, trophies};
 use serde_json::json;
 
 const LEARN_AFTER: Duration = Duration::from_secs(90);
@@ -66,6 +74,9 @@ const BUSY_RETRIES: usize = 60;
 const SOON: Duration = Duration::from_millis(1_200);
 const NEAR_EVERY: Duration = Duration::from_secs(5 * 60);
 const AFTER_GAME: Duration = Duration::from_secs(3);
+/// Then until its save stays the same this long, and no longer than that.
+const SETTLE_EVERY: Duration = Duration::from_secs(1);
+const SETTLE_MOST: Duration = Duration::from_secs(30);
 /// What the other devices sent is looked for this often: it should be here
 /// before the user is.
 const NEWS_EVERY: Duration = Duration::from_secs(60);
@@ -169,7 +180,12 @@ impl App {
         std::thread::spawn(move || {
             // the saves come first
             std::thread::sleep(LEARN_AFTER);
+            rest::behind_games();
             loop {
+                // the computer is the game's while one runs
+                while play::is_running(&folder) {
+                    std::thread::sleep(GAMES_AGE);
+                }
                 let machine = match &home {
                     Some(home) => Some(Machine::linux(home)),
                     None => Machine::current(),
@@ -181,6 +197,8 @@ impl App {
                     println!("{}", json!({ "reached": news }));
                     let _ = std::io::stdout().flush();
                 }
+                drop(machine);
+                rest::give_back();
                 std::thread::sleep(LEARN_EVERY);
             }
         });
@@ -197,10 +215,11 @@ impl App {
             };
             let mut seen = None;
             loop {
-                let now = outside::changed(&home);
+                let now = outside::changed(&home).max(epic::changed(&home));
                 if now != seen {
                     seen = now;
-                    let list = outside::all(&[], Some(&home));
+                    let mut list = outside::all(&[], Some(&home));
+                    list.extend(epic::read(&folder, &[], Some(&home)));
                     for news in trophies::take_in(&folder, &list).unwrap_or_default() {
                         println!("{}", json!({ "reached": news }));
                         let _ = std::io::stdout().flush();
@@ -213,6 +232,15 @@ impl App {
                 });
             }
         });
+    }
+
+    fn steam_roots(&self) -> Vec<PathBuf> {
+        match &self.session.home {
+            Some(home) => Some(Machine::linux(home)),
+            None => Machine::current(),
+        }
+        .map(|m| m.steam_roots)
+        .unwrap_or_default()
     }
 
     fn scan(&mut self, asking: bool) -> Result<()> {
@@ -240,6 +268,7 @@ impl App {
         let mut read: Option<Instant> = None;
         let mut next = Instant::now();
         let mut news_next = Instant::now();
+        let mut looked = Instant::now();
         let mut arrivals = Arrivals::default();
         let mut near: Option<Arc<Near>> = None;
         let mut near_next = Instant::now();
@@ -291,6 +320,14 @@ impl App {
             if !connected {
                 continue;
             }
+            // a game needs the memory more; what comes up meanwhile reads it
+            // again, and is over long before the next look
+            if companion.is_playing() && looked.elapsed() > GAMES_AGE {
+                looked = Instant::now();
+                if self.session.rest() {
+                    rest::give_back();
+                }
+            }
             for sent in companion.send(&mut self.session) {
                 match sent {
                     Ok(title) => println!("{}", json!({ "sent": title })),
@@ -305,9 +342,24 @@ impl App {
                     guard_power(&self.session, near);
                 }
             }
-            let mut due: Vec<String> = closed.into_iter().filter_map(|c| c.game).collect();
+            let mut due: Vec<String> = closed.iter().filter_map(|c| c.game.clone()).collect();
             if !due.is_empty() {
                 std::thread::sleep(AFTER_GAME);
+                let places: Vec<PathBuf> = closed.iter().flat_map(|c| c.places.clone()).collect();
+                settle(&places, SETTLE_EVERY, SETTLE_MOST);
+            }
+            // a game closed is a job of its own: what is said of it can't be
+            // taken for another's
+            let jobs: Vec<(Closed, String)> = closed
+                .into_iter()
+                .map(|c| (c, uuid::Uuid::new_v4().simple().to_string()))
+                .collect();
+            for (closed, job) in &jobs {
+                println!(
+                    "{}",
+                    json!({ "job": { "session": closed.session, "job": job, "game": closed.game,
+                            "title": closed.title, "status": "uploading" } })
+                );
             }
             due.extend(near_news);
             if !std::mem::replace(&mut begun, true) {
@@ -347,6 +399,15 @@ impl App {
             due.sort();
             due.dedup();
             if !everything && due.is_empty() {
+                // a game no list has: nothing is synced, and that is said
+                for (closed, job) in &jobs {
+                    let nothing = Ok(Outcome::default());
+                    println!(
+                        "{}",
+                        json!({ "finished": Finished::of(closed, job, &nothing) })
+                    );
+                }
+                let _ = std::io::stdout().flush();
                 continue;
             }
             let mut result = Err(String::new());
@@ -361,6 +422,12 @@ impl App {
                     Err(error) if error.starts_with("busy:") => std::thread::sleep(LOOK_EVERY),
                     _ => break,
                 }
+            }
+            for (closed, job) in &jobs {
+                println!(
+                    "{}",
+                    json!({ "finished": Finished::of(closed, job, &result) })
+                );
             }
             match result {
                 Ok(outcome) => println!(
@@ -384,8 +451,42 @@ impl App {
             if let Err(error) = self.session.sync_history() {
                 println!("{}", json!({ "offline": error }));
             }
+            rest::give_back();
         }
     }
+}
+
+/// What a program that waits behind every game owes them.
+mod rest {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    mod system {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+            fn setpriority(which: i32, who: u32, priority: i32) -> i32;
+        }
+        /// Only the thread that asks, as Linux counts them.
+        const PROCESS: i32 = 0;
+        const LOW: i32 = 15;
+
+        pub fn give_back() {
+            // SAFETY: it takes no pointer, and any thread may call it.
+            unsafe { malloc_trim(0) };
+        }
+
+        pub fn behind_games() {
+            // SAFETY: numbers only; that it is refused changes nothing.
+            unsafe { setpriority(PROCESS, 0, LOW) };
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    mod system {
+        pub fn give_back() {}
+        pub fn behind_games() {}
+    }
+    /// This thread works only when nobody else wants to.
+    pub use system::behind_games;
+    /// Gives the memory that a big piece of work needed to the system again.
+    pub use system::give_back;
 }
 
 /// Sends what was played before the computer sleeps or goes off.
@@ -523,6 +624,26 @@ fn run(app: &mut App) -> Result<()> {
             Ok(())
         }
         // for the page, also while another process syncs
+        // what a paired PC knows this device by: made once, kept here alone
+        ["device-key", dir] => {
+            let made = rcgen::generate_simple_self_signed(vec!["gamehub-device".to_string()])
+                .map_err(|e| e.to_string())?;
+            let dir = Path::new(dir);
+            let own = |name: &str, text: String| {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                options
+                    .open(dir.join(name))
+                    .and_then(|mut file| file.write_all(text.as_bytes()))
+                    .map_err(|e| format!("device-key: {e}"))
+            };
+            own("device.key", made.signing_key.serialize_pem())?;
+            own("device.crt", made.cert.pem())?;
+            println!("{}", json!({ "ok": true }));
+            Ok(())
+        }
         ["live"] => {
             let (running, mut live) = live(&app.session.folder);
             // between two syncs: what is known of every game
@@ -545,6 +666,42 @@ fn run(app: &mut App) -> Result<()> {
             let outcome = app.session.sync(Some(game), true)?;
             print(app, outcome)
         }
+        ["pin", id, on @ ("on" | "off"), note @ ..] => {
+            pins::set(&app.session.folder, id, *on == "on", &note.join(" "))
+        }
+        ["keep", count] => {
+            let count = count.parse().map_err(|_| "how many?")?;
+            pins::set_count(&app.session.folder, count)
+        }
+        ["keep"] => {
+            println!(
+                "{}",
+                json!({ "keep": pins::all(&app.session.folder).count() })
+            );
+            Ok(())
+        }
+        ["compare", game, system, older, newer] => {
+            let found = app
+                .session
+                .with_engine(|e| e.compare(game, system, older, newer))?;
+            println!("{}", json!(found));
+            Ok(())
+        }
+        // what is in a version, and where it would go; a third word says where
+        // instead, as JSON
+        ["inside", game, system, id, aim @ ..] => {
+            let aim = aim_of(aim)?;
+            let found = app
+                .session
+                .with_engine(|e| e.look_into(game, system, id, &aim))?;
+            println!("{}", json!(found));
+            Ok(())
+        }
+        ["choose-into", game, system, id, aim] => {
+            let aim = aim_of(&[*aim])?;
+            app.session
+                .with_engine(|e| e.choose_into(game, system, id, &aim))
+        }
         ["choose", game, system] => app.session.choose(game, system, None),
         ["choose", game, system, id] => app.session.choose(game, system, Some(id)),
         ["confirm", games @ ..] if !games.is_empty() => games
@@ -565,6 +722,12 @@ fn run(app: &mut App) -> Result<()> {
         }
         // which of several prefixes has the game's save
         ["copy", game, prefix] => app.session.use_copy(game, Path::new(prefix)),
+        // a save under one account's number goes under another's
+        ["ids", game] => {
+            println!("{}", json!({ "ids": app.session.ids(game) }));
+            Ok(())
+        }
+        ["carry", game, from, to] => app.session.carry(game, Path::new(from), Path::new(to)),
         ["clean"] => {
             let more = app.options.in_use.clone();
             let list = app.session.with_engine(|e| clean::list(e, &more))?;
@@ -599,6 +762,24 @@ fn run(app: &mut App) -> Result<()> {
                 }
             }
             println!("{}", json!({ "traces": list }));
+            Ok(())
+        }
+        // what was unlinked, what would be, and all of it back
+        ["repair"] => {
+            println!("{}", json!({ "repair": repair::last(&app.session.folder) }));
+            Ok(())
+        }
+        ["repair", "plan"] => {
+            let state = read_json(&app.session.folder.join("state.json"))?.unwrap_or_default();
+            println!("{}", json!({ "plan": repair::plan(&state) }));
+            Ok(())
+        }
+        ["repair", "undo"] => {
+            let folder = app.session.folder.clone();
+            let back = app
+                .session
+                .with_engine(|e| repair::undo(&folder, &mut e.state))?;
+            println!("{}", json!({ "back": back }));
             Ok(())
         }
         ["take-back", game, backup] => app.session.take_back(game, backup),
@@ -684,16 +865,24 @@ fn run(app: &mut App) -> Result<()> {
             Ok(())
         }
         ["scan"] => app.scan(true),
+        ["scan", "hand-in", name, file] => {
+            report::hand_in(&app.session, name, Path::new(file))?;
+            println!("{}", json!({ "sent": true }));
+            Ok(())
+        }
         ["scan", "last"] => {
             println!("{}", json!({ "scan": report::last(&app.session.folder) }));
             Ok(())
         }
         ["trophies"] => {
+            let games = trophies::all(&app.session.folder);
+            let marks = milestones::all(&play::history(&app.session.folder), &games);
             println!(
                 "{}",
                 json!({
-                    "games": trophies::all(&app.session.folder),
-                    "milestones": milestones::all(&play::history(&app.session.folder)),
+                    "games": games,
+                    "epic": epic::named(&app.session.folder, &app.steam_roots()),
+                    "milestones": marks,
                 })
             );
             Ok(())
@@ -733,27 +922,68 @@ fn run(app: &mut App) -> Result<()> {
             println!("{}", json!({ "title": title, "news": news }));
             Ok(())
         }
-        // why a game's achievements show or don't
-        ["trophies", "why", title, steam] => {
+        // what Steam says of its own games: a list as JSON
+        ["trophies", "steam", list] => {
+            let list: Vec<trophies::FromSteam> =
+                serde_json::from_str(list).map_err(|e| e.to_string())?;
+            let count = trophies::from_client(&app.session.folder, &app.steam_roots(), list)?;
+            println!("{}", json!({ "count": count }));
+            Ok(())
+        }
+        // whether playing it now will bring them
+        ["trophies", "check", title, steam] => {
             app.session.machine()?;
             let machine = match &app.session.home {
                 Some(home) => Some(Machine::linux(home)),
                 None => Machine::current(),
             };
             let folder = &app.session.folder;
-            let checks = why::of(folder, machine.as_ref(), title, steam.parse().ok());
-            println!("{}", json!({ "checks": checks }));
+            let found = check::of(folder, machine.as_ref(), title, steam.parse().ok());
+            println!("{}", json!(found));
             Ok(())
         }
-        // what Steam says of its own games: a list as JSON
-        ["trophies", "steam", list] => {
-            let list: Vec<trophies::FromSteam> =
+        // the list of a game of Epic's, as its store has it
+        ["trophies", "epic", sandbox, list] => {
+            let list: Vec<trophies::Definition> =
                 serde_json::from_str(list).map_err(|e| e.to_string())?;
-            let count = trophies::from_steam(&app.session.folder, &list)?;
-            println!("{}", json!({ "count": count }));
+            epic::keep_list(&app.session.folder, sandbox, &list)?;
+            let home = app
+                .session
+                .home
+                .clone()
+                .or_else(|| Machine::current()?.home);
+            let found = epic::read(&app.session.folder, &app.steam_roots(), home.as_deref());
+            let news = trophies::take_in(&app.session.folder, &found)?;
+            println!("{}", json!({ "news": news }));
+            Ok(())
+        }
+        // whose achievements in Steam are the user's
+        ["trophies", "accounts"] => {
+            let list = accounts::list(&app.session.folder, &app.steam_roots())?;
+            println!("{}", json!({ "accounts": list }));
+            Ok(())
+        }
+        ["trophies", "accounts", "choose", ids @ ..] => {
+            let ids: Vec<u64> = ids.iter().filter_map(|id| id.parse().ok()).collect();
+            accounts::choose(&app.session.folder, ids)?;
+            // the numbers of the last time do without the list of games
+            let _ = app.session.machine();
+            let machine = match &app.session.home {
+                Some(home) => Some(Machine::linux(home)),
+                None => Machine::current(),
+            };
+            trophies::scan(&app.session.folder, machine.as_ref())?;
+            let list = accounts::list(&app.session.folder, &app.steam_roots())?;
+            println!("{}", json!({ "accounts": list }));
             Ok(())
         }
         // the whole list of one game
+        ["trophies", "rehearse", title, steam, writer] => {
+            let steam = steam.parse().map_err(|_| "not a Steam number")?;
+            let done = trophies::rehearse(&app.session.folder, title, steam, writer)?;
+            println!("{}", json!(done));
+            Ok(())
+        }
         ["trophies", "learn", title, steam] => {
             let steam = steam.parse().map_err(|_| "not a Steam number")?;
             let machine = match &app.session.home {
@@ -802,6 +1032,13 @@ fn run(app: &mut App) -> Result<()> {
         ),
         _ => Err("unknown command".into()),
     }
+}
+
+fn aim_of(words: &[&str]) -> Result<hub_sync::engine::Aim> {
+    words.first().map_or_else(
+        || Ok(hub_sync::engine::Aim::default()),
+        |text| serde_json::from_str(text).map_err(|_| "bad-id".to_string()),
+    )
 }
 
 fn main() -> ExitCode {

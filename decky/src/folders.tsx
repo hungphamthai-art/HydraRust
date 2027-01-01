@@ -1,10 +1,15 @@
-import { ConfirmModal, DialogButton, Focusable, ModalRoot, TextField, showModal, staticClasses } from "@decky/ui";
+import { backPath } from "./detect";
+import { ConfirmModal, Focusable, Menu, MenuItem, ModalRoot, TextField, showContextMenu, showModal, staticClasses } from "@decky/ui";
+import { GoButton as DialogButton } from "./busy";
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import {
   LuArchive,
-  LuArrowDownUp,
   LuCheckSquare,
+  LuClipboardPaste,
+  LuCopy,
+  LuFileCog,
+  LuScissors,
   LuCornerLeftUp,
   LuFile,
   LuFolder,
@@ -12,6 +17,7 @@ import {
   LuGamepad2,
   LuHardDrive,
   LuHome,
+  LuMoreHorizontal,
   LuPause,
   LuPlay,
   LuSquare,
@@ -21,11 +27,12 @@ import {
 
 import { get, nameOf, parentOf, pickFolder, rootName, why } from "./browse";
 import type { Entry, Folder, Root } from "./browse";
-import { games as known, notify, playedMs } from "./data";
+import { change, games as known, notify, playedMs, state } from "./data";
 import { runNow, toInstall, toSteam } from "./game";
 import { OWN, Rows, playShortcut } from "./install";
-import { ACCENT, Art, Button, Card, Empty, GREEN, Head, List, ListRow, Meter, Press, SUB, Text, line, pad, shortcutOf } from "./kit";
+import { ACCENT, Art, IconButton, Button, Card, Empty, GREEN, Head, List, ListRow, Meter, Press, SUB, Text, line, pad, shortcutOf } from "./kit";
 import { ago, say, size } from "./shared";
+import { fold } from "./library";
 import { plain } from "./steamtime";
 
 /** The user's files, as in a file manager: copy, move, rename, pack, unpack,
@@ -71,6 +78,7 @@ let here: string | undefined;
 let held: { paths: string[]; copy: boolean } | undefined;
 let order: "name" | "size" | "new" = "name";
 const ORDERS = { name: "Tên", size: "Lớn nhất", new: "Mới nhất" } as const;
+const MODES = ["Tất cả", "File chạy", "File nén"];
 
 /** The page opens in this folder. */
 export function openAt(path?: string): void {
@@ -80,7 +88,6 @@ export function openAt(path?: string): void {
 const programs = (name: string) => /\.(exe|msi|bat|appimage|sh|x86_64)$/i.test(name);
 const windows = (name: string) => /\.(exe|msi|bat)$/i.test(name);
 const packed = (name: string) => /\.(zip|rar|7z|7z\.001|zip\.001|tar|gz|xz|iso)$/i.test(name);
-const setup = (name: string) => /setup|install/i.test(name) && !/unins/i.test(name);
 const many = (paths: string[]) => (paths.length === 1 ? nameOf(paths[0]) : `${paths.length} mục`);
 
 /** Steam goes on starting the game where it is now. */
@@ -120,13 +127,27 @@ function keepBoth(copy: boolean, paths: string[], to: string, changed: () => voi
     say(many(paths), "Đang nằm ở đây rồi.");
     return;
   }
+  const replace = async () => {
+    // what was there goes into the bin, not away
+    const old = others.map((path) => `${to}/${nameOf(path)}`);
+    try {
+      const failed = (await get<Done>("trash", { paths: old })).failed ?? [];
+      if (failed.length) throw new Error(failed[0][1]);
+      await bring(copy, others, to, changed);
+    } catch (error) {
+      say(many(others), why(error));
+      changed();
+    }
+  };
   showModal(
     <ConfirmModal
       strTitle={`${nameOf(to)} đã có ${many(others)}`}
-      strDescription="Giữ cả hai thì bản mới có thêm số ở cuối tên. Không có gì bị ghi đè."
+      strDescription="Giữ cả hai: bản mới có thêm số ở cuối tên. Thay: bản cũ vào thùng rác, lấy lại được."
       strOKButtonText="Giữ cả hai"
-      strCancelButtonText="Thôi"
+      strMiddleButtonText="Thay bản cũ"
+      strCancelButtonText="Bỏ qua"
       onOK={() => bring(copy, others, to, changed, true)}
+      onMiddleButton={replace}
     />,
   );
 }
@@ -268,6 +289,25 @@ function Actions(props: {
       {label}
     </DialogButton>
   );
+  const square = (sign: ReactNode, name: string, run: () => void, off = false) => (
+    <DialogButton
+      disabled={off}
+      style={{ minWidth: 0, height: "76px", padding: "8px 4px", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: "8px", borderRadius: "12px", fontSize: "14px", opacity: off ? 0.35 : 1 }}
+      onClick={() => {
+        props.closeModal?.();
+        run();
+      }}
+    >
+      <span style={{ display: "flex", fontSize: "23px" }}>{sign}</span>
+      {name}
+    </DialogButton>
+  );
+  const paste = () => {
+    const what = held;
+    if (!what) return;
+    held = undefined;
+    void bring(what.copy, what.paths, entry.path, changed);
+  };
   const folder = parentOf(entry.path);
   const to = (copy: boolean) => () =>
     pickFolder(`${copy ? "Chép" : "Chuyển"} ${entry.name} vào đâu?`, copy ? "Chép vào đây" : "Chuyển vào đây", folder, (path) =>
@@ -287,34 +327,31 @@ function Actions(props: {
         {bytes === undefined ? "đang đo dung lượng" : size(bytes)}
         {entry.modifiedMs ? `, sửa ${ago(entry.modifiedMs)}` : ""}
       </div>
-      <Rows>
+      <Focusable flow-children="grid" style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: "8px", marginBottom: "8px" }}>
+        {square(<LuCopy />, "Sao chép", hold(true))}
+        {square(<LuScissors />, "Di chuyển", hold(false))}
+        {square(<LuClipboardPaste />, "Dán", paste, !(held && entry.dir && !held.paths.includes(entry.path)))}
+        {square(<LuArchive />, "Giải nén", () => void unpack(entry.path, folder, changed, go), entry.dir || !packed(entry.name))}
+        {square(<LuFileCog />, "Chọn EXE", () => toSteam(entry.dir ? { folder: entry.path, done: changed } : { program: entry.path, done: changed }), !entry.dir && !program)}
+        {square(<LuTrash2 />, "Xóa", () => trash([entry.path], bytes, changed))}
+      </Focusable>
+      <Rows style={{ maxHeight: "38vh" }}>
         {entry.dir && button("Mở thư mục", () => go(entry.path))}
-        {entry.dir && button("Đây là game: chọn file chạy, thêm vào Steam", () => toSteam({ folder: entry.path, done: changed }))}
-        {program && !setup(entry.name) && button("Thêm vào Steam", () => toSteam({ program: entry.path, done: changed }))}
-        {program && windows(entry.name) && button("Đây là file cài: chọn chỗ rồi cài", () => toInstall(entry.path))}
-        {program && button("Chạy luôn", () => void runNow(entry.path))}
-        {!entry.dir && packed(entry.name) && (
-          <Focusable style={{ display: "flex", gap: "8px" }}>
-            {button("Giải nén ra đây", () => void unpack(entry.path, folder, changed, go))}
-            {button("Giải nén vào…", () =>
-              pickFolder(`Giải nén ${entry.name} vào đâu?`, "Giải nén vào đây", folder, (path) => unpack(entry.path, path, changed, go)),
-            )}
-          </Focusable>
-        )}
+        {program && windows(entry.name) && button("Cài đặt từ file này", () => toInstall(entry.path))}
+        {program && button("Chạy file này", () => void runNow(entry.path))}
+        {!entry.dir && packed(entry.name) &&
+          button("Giải nén vào thư mục khác", () =>
+            pickFolder(`Giải nén ${entry.name} vào đâu?`, "Giải nén vào đây", folder, (path) => unpack(entry.path, path, changed, go)),
+          )}
         <Focusable style={{ display: "flex", gap: "8px" }}>
-          {button("Chép vào…", to(true))}
-          {button("Chuyển vào…", to(false))}
-        </Focusable>
-        <Focusable style={{ display: "flex", gap: "8px" }}>
-          {button("Sao chép", hold(true))}
-          {button("Cắt", hold(false))}
+          {button("Chép tới…", to(true))}
+          {button("Chuyển tới…", to(false))}
         </Focusable>
         <Focusable style={{ display: "flex", gap: "8px" }}>
           {button("Đổi tên", () => showModal(<Rename entry={entry} done={changed} />))}
           {button("Nén", () => askPack([entry.path], changed))}
         </Focusable>
-        {props.mark && button("Chọn thêm mục khác", props.mark)}
-        {button("Xóa", () => trash([entry.path], bytes, changed))}
+        {props.mark && button("Chọn nhiều mục", props.mark)}
       </Rows>
     </ModalRoot>
   );
@@ -426,7 +463,7 @@ const icon = (entry: Entry, marked: boolean | undefined) =>
   marked !== undefined ? (
     marked ? <LuCheckSquare color={ACCENT} style={{ flex: "none" }} /> : <LuSquare color={SUB} style={{ flex: "none" }} />
   ) : entry.dir ? (
-    <LuFolder color={GREEN} size={19} style={{ flex: "none" }} />
+    <LuFolder color={ACCENT} size={21} style={{ flex: "none" }} />
   ) : windows(entry.name) ? (
     <LuPlay color="#67c1f5" size={19} style={{ flex: "none" }} />
   ) : packed(entry.name) ? (
@@ -443,10 +480,10 @@ function Way({ path, roots, go }: { path: string; roots: Root[]; go: (path?: str
   const below = root ? path.slice(root.path.length).split("/").filter(Boolean) : path.split("/").filter(Boolean);
   const steps = below.map((name, at) => ({ name, path: `${root?.path ?? ""}/${below.slice(0, at + 1).join("/")}` }));
   const all = [...(root ? [{ name: rootName(root), path: root.path }] : []), ...steps].slice(-3);
-  const chip = { padding: "5px 9px", fontSize: "12px", minWidth: 0, maxWidth: "150px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } as const;
+  const chip = { padding: "5px 10px", lineHeight: "22px", minWidth: "36px", textAlign: "center", boxSizing: "border-box", fontSize: "12px", maxWidth: "150px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } as const;
   return (
     <Focusable style={{ display: "flex", flexWrap: "wrap", gap: "5px", alignItems: "center" }}>
-      <Press open={() => go(undefined)} style={{ ...chip, display: "flex" }}>
+      <Press open={() => go(undefined)} style={{ ...chip, minHeight: "34px", display: "flex", alignItems: "center", justifyContent: "center" }}>
         <LuHome />
       </Press>
       {all.map((one) => (
@@ -460,6 +497,8 @@ function Way({ path, roots, go }: { path: string; roots: Root[]; go: (path?: str
 
 export function Folders() {
   const [path, setPath] = useState(here);
+  const [mode, setMode] = useState(0);
+  const [asked, setAsked] = useState("");
   const [start, setStart] = useState<Start>();
   const [folder, setFolder] = useState<Folder>();
   const [bin, setBin] = useState<Thrown[]>();
@@ -472,6 +511,8 @@ export function Folders() {
   const moving = start?.moving;
   const go = (next?: string) => {
     here = next;
+    setMode(0);
+    setAsked("");
     setFrom(path);
     setMarked(undefined);
     setFolder(undefined);
@@ -497,7 +538,7 @@ export function Folders() {
   useEffect(() => {
     const back = () => {
       if (marked) setMarked(undefined);
-      else if (path) go(folder?.up ?? undefined);
+      else if (path) go(backPath(path, start?.roots.map(root=>root.path) ?? [], folder?.up));
       else return false;
       return true;
     };
@@ -505,7 +546,7 @@ export function Folders() {
     return () => {
       if (pad.back === back) pad.back = undefined;
     };
-  }, [path, folder, !!marked]);
+  }, [path, folder, !!marked, start]);
 
   const put = async () => {
     const what = held;
@@ -550,7 +591,33 @@ export function Folders() {
       />,
     );
 
-  const entries = [...(folder?.entries ?? [])];
+  const kept = state.settings.folders ?? [];
+  const keep = (one: string) =>
+    change({ ...state.settings, folders: kept.includes(one) ? kept.filter((other) => other !== one) : [...kept, one].slice(-12) });
+  const options = () =>
+    path &&
+    showContextMenu(
+      <Menu label={nameOf(path)}>
+        <MenuItem onSelected={() => toSteam({ folder: path, done: changed })}>Tìm file chạy, thêm vào Steam</MenuItem>
+        <MenuItem onSelected={() => keep(path)}>{kept.includes(path) ? "Bỏ khỏi thư mục hay dùng" : "Thêm vào thư mục hay dùng"}</MenuItem>
+        {(Object.keys(ORDERS) as (keyof typeof ORDERS)[])
+          .filter((name) => name !== order)
+          .map((name) => (
+            <MenuItem
+              key={name}
+              onSelected={() => {
+                order = name;
+                changed();
+              }}
+            >
+              Xếp theo {ORDERS[name].toLowerCase()}
+            </MenuItem>
+          ))}
+        {MODES.map((name, at) => at !== mode && <MenuItem key={name} onSelected={() => setMode(at)}>{at ? `Chỉ ${name.toLowerCase()}` : "Hiện tất cả"}</MenuItem>)}
+      </Menu>,
+    );
+  const words = fold(asked);
+  const entries = (folder?.entries ?? []).filter((one) => !words || fold(one.name).includes(words)).filter(e=>!mode || e.dir || (mode===1?/\.(exe|msi|appimage|x86_64|sh)$/i:/\.(zip|rar|7z|tar|gz|xz)$/i).test(e.name));
   if (order === "size") entries.sort((a, b) => b.size - a.size);
   if (order === "new") entries.sort((a, b) => (b.modifiedMs ?? 0) - (a.modifiedMs ?? 0));
   const chosen = entries.filter((one) => marked?.has(one.path)).map((one) => one.path);
@@ -614,7 +681,7 @@ export function Folders() {
           </Focusable>
         </Card>
       )}
-      {problem && <Empty>{problem}</Empty>}
+      {problem && <><Empty>{problem}</Empty><Button open={()=>{setProblem("");changed();}}>Thử lại</Button></>}
       {!path && !start && !problem && <Empty>Đang xem các ổ</Empty>}
       {!path && start && (
         <>
@@ -630,6 +697,23 @@ export function Folders() {
               />
             ))}
           </List>
+          {kept.length > 0 && (
+            <>
+              <Head>Hay dùng</Head>
+              <List>
+                {kept.map((one) => (
+                  <ListRow
+                    key={one}
+                    left={<LuFolder color={ACCENT} size={19} style={{ flex: "none" }} />}
+                    title={nameOf(one)}
+                    text={parentOf(one)}
+                    open={() => go(one)}
+                    more={[() => keep(one), "Bỏ khỏi hay dùng"]}
+                  />
+                ))}
+              </List>
+            </>
+          )}
           {start.games.length > 0 && (
             <>
               <Head right={start.games.length}>Game đã cài ngoài Steam</Head>
@@ -679,29 +763,30 @@ export function Folders() {
       {path && (
         <>
           <Way path={path} roots={start?.roots ?? []} go={go} />
-          <Focusable style={{ display: "flex", gap: "8px" }}>
-            <Button icon={<LuCornerLeftUp />} open={() => go(folder?.up ?? undefined)}>
-              Lên
-            </Button>
-            <Button icon={<LuFolderPlus />} open={() => showModal(<NewFolder path={path} done={changed} />)}>
-              Tạo
-            </Button>
-            <Button
-              icon={<LuArrowDownUp />}
-              open={() => {
-                const all = Object.keys(ORDERS) as (keyof typeof ORDERS)[];
-                order = all[(all.indexOf(order) + 1) % all.length];
-                changed();
-              }}
-            >
-              {ORDERS[order]}
-            </Button>
+          <Focusable flow-children="horizontal" style={{ display: "flex", alignItems: "center", gap: "7px" }}>
+            <div className="gh-search" style={{ flex: 1, minWidth: 0 }}>
+              <TextField {...({ placeholder: "Tìm ở đây" } as object)} value={asked} bShowClearAction onChange={(event) => setAsked(event.target.value)} />
+            </div>
+            <IconButton name="Lên thư mục trên" open={() => go(backPath(path, start?.roots.map((root) => root.path) ?? [], folder?.up))}>
+              <LuCornerLeftUp />
+            </IconButton>
+            <IconButton name="Thư mục mới" open={() => showModal(<NewFolder path={path} done={changed} />)}>
+              <LuFolderPlus />
+            </IconButton>
+            <IconButton name="Xếp, lọc, thêm" open={options}>
+              <LuMoreHorizontal />
+            </IconButton>
           </Focusable>
-          <Text size={11} color={SUB} wrap>
-            A mở, X thao tác, Y chọn nhiều, B lên thư mục trên, LT và RT cuộn nhanh.
-          </Text>
+          {(mode > 0 || order !== "name") && (
+            <Text size={12} color={SUB}>
+              {[mode ? MODES[mode] : "", order !== "name" ? ORDERS[order].toLowerCase() : ""].filter(Boolean).join(", ")}, {entries.length} mục
+            </Text>
+          )}
+          {!state.settings.classic && (
+            <ListRow left={<LuCornerLeftUp size={19} color={SUB} style={{ flex: "none" }} />} title="Thư mục cha" open={() => go(backPath(path, start?.roots.map((root) => root.path) ?? [], folder?.up))} right={<span />} />
+          )}
           {!folder && !problem && <Empty>Đang mở</Empty>}
-          {folder && !entries.length && <Empty>Thư mục trống.</Empty>}
+          {folder && !entries.length && <Empty>{asked ? `Không có mục nào chứa “${asked}”.` : mode ? "Không có mục khớp bộ lọc." : "Thư mục trống."}</Empty>}
           {!!entries.length && (
             <List>
               {entries.map((entry, at) => (

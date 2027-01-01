@@ -16,3 +16,4 @@ pub mod settings;
 pub mod shop;
 pub mod timeline;
 pub mod trophies;
+pub mod remote;

@@ -1,4 +1,5 @@
-import { callable } from "@decky/api";
+import { callable } from "./calls";
+import { stamp } from "./evidence";
 
 import { loadTrophies } from "./data";
 import { steamsOwn } from "./steamtime";
@@ -18,14 +19,26 @@ interface FromSteam {
 }
 const send = callable<[games: FromSteam[]], { count?: number; error?: string }>("steam_trophies");
 
-const KEY = "gamehub-steam-trophies";
-/** What was sent, as `number of achievements` by game. */
-function sent(): Record<number, number> {
-  try {
-    return JSON.parse(localStorage.getItem(KEY) ?? "{}");
-  } catch {
-    return {};
-  }
+const accounts = callable<[],{accounts?:{id:number;current:boolean;mine:boolean}[]}>("steam_accounts");
+const fingerprints = new Map<string,string>();
+async function owner() {
+  const response = await accounts().catch(()=>undefined);
+  const current = response?.accounts?.filter(one=>one.current) ?? [];
+  return current.length===1 && current[0].mine ? current[0].id : undefined;
+}
+function reached(list:One[]):[string,number][] {
+  return [...new Map(list.filter(t=>t.bAchieved===true && typeof t.strID==="string" && t.strID.trim())
+    .map(t=>[t.strID,Number.isFinite(t.rtUnlocked) && t.rtUnlocked>0 ? t.rtUnlocked*1000 : 0] as const)).entries()];
+}
+export async function refreshSteam(appid:number) {
+  const id = await owner();
+  if (!id) return "Hãy kiểm tra tài khoản trong Cài đặt";
+  const game = steamsOwn().find(g=>g.appid===appid);
+  const list = game && await ask(appid);
+  if(!game || !list) return "Steam chưa trả dữ liệu";
+  if(await owner()!==id) return "Tài khoản đã đổi, bỏ qua kết quả";
+  const answer=await send([{steam:appid,title:game.title,reached:reached(list)}]);
+  return answer.error ? "Chưa lưu được kết quả Steam" : "";
 }
 
 /** All that Steam knows were reached in a game; nothing: it didn't answer. */
@@ -51,39 +64,38 @@ async function ask(appid: number): Promise<One[] | undefined> {
 
 let going: Promise<void> | undefined;
 /** Asks for one game, or for all that were played. */
-export function steamTrophies(only?: number, again = false): Promise<void> {
+type Told = (title: string, done: number, total: number) => void;
+export function steamTrophies(only?: number, again = false, told?: Told): Promise<void> {
   const last = going ?? Promise.resolve();
-  const now = last.then(() => take(only, again)).catch(() => undefined);
+  const now = last.then(() => take(only, again, told)).catch(() => undefined);
   going = now;
   return now;
 }
 
-async function take(only?: number, again = false): Promise<void> {
-  const known = sent();
+async function take(only?: number, again = false, told?: Told): Promise<void> {
+  const account = await owner();
+  if (!account) return;
   const games = steamsOwn().filter((game) => (only ? game.appid === only : game.minutes > 0));
   let batch: FromSteam[] = [];
   let news = false;
   const flush = async () => {
     if (!batch.length) return;
+    if (await owner() !== account) { batch=[]; return; }
     const answer = await send(batch).catch(() => ({ error: "?", count: 0 }));
     if (!answer.error) {
-      for (const game of batch) known[game.steam] = game.reached.length;
-      try {
-        localStorage.setItem(KEY, JSON.stringify(known));
-      } catch {
-        // asked again the next time
-      }
+      for (const game of batch) fingerprints.set(account+":"+game.steam, stamp(game.reached));
       news = true;
     }
     batch = [];
   };
-  for (const game of games) {
+  for (const [at, game] of games.entries()) {
+    told?.(game.title, at, games.length);
     const list = await ask(game.appid);
-    if (!list || (!only && !again && known[game.appid] === list.length)) continue;
+    if (!list || (!only && !again && fingerprints.get(account+":"+game.appid) === stamp(reached(list)))) continue;
     batch.push({
       title: game.title,
       steam: game.appid,
-      reached: list.map((one) => [one.strID, (one.rtUnlocked || 0) * 1000]),
+      reached: reached(list),
     });
     if (batch.length >= 6) await flush();
   }
@@ -100,7 +112,7 @@ export function startSteamTrophies(): () => void {
     watch = (window as any).SteamClient.Apps.RegisterForAchievementChanges(() => {
       // several come at once
       clearTimeout(again);
-      again = setTimeout(() => steamTrophies(), 5000);
+      again = setTimeout(() => steamTrophies(), 1300);
     });
   } catch {
     // not in this Steam: the next start finds them

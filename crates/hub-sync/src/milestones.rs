@@ -9,7 +9,7 @@ use hub_discovery::manifest::normalize;
 use serde::Serialize;
 
 use crate::play::{Entry, Event, Kind};
-use crate::trophies::Definition;
+use crate::trophies::{Definition, GameTrophies};
 
 const HOUR: u64 = 3_600_000;
 /// What a name of one begins with.
@@ -20,60 +20,102 @@ enum What {
     Hours(u64),
     Days(u64),
     InARow(u64),
-    /// Of one sitting.
-    Long(u64),
+    /// So many of a hundred of the game's own achievements.
+    Part(u64),
+    /// So many of them that few players have.
+    Rare(u64),
     All,
 }
 
+/// None comes by itself: the first hours of a game have none.
 const LIST: &[(&str, &str, &str, What)] = &[
-    ("hour-1", "Khởi đầu", "Chơi đủ 1 giờ", What::Hours(1)),
-    ("hour-5", "Vào guồng", "Chơi đủ 5 giờ", What::Hours(5)),
+    ("hour-10", "Nhập cuộc", "Chơi 10 giờ", What::Hours(10)),
     (
-        "day-3",
-        "Quay lại",
-        "Chơi trong 3 ngày khác nhau",
-        What::Days(3),
+        "day-7",
+        "Theo đuổi",
+        "Trở lại trong 7 ngày khác nhau",
+        What::Days(7),
+    ),
+    ("hour-25", "Am hiểu", "Chơi 25 giờ", What::Hours(25)),
+    (
+        "part-25",
+        "Đặt nền móng",
+        "Đạt 25% thành tựu của game",
+        What::Part(25),
     ),
     (
-        "long-3",
-        "Mê quá",
-        "Chơi 3 giờ trong một phiên",
-        What::Long(3),
+        "rare-1",
+        "Vượt số đông",
+        "Đạt một thành tựu dưới 10% người chơi có",
+        What::Rare(1),
     ),
-    ("hour-10", "Quen tay", "Chơi đủ 10 giờ", What::Hours(10)),
+    ("row-7", "Bền bỉ", "Chơi 7 ngày liên tiếp", What::InARow(7)),
+    ("hour-50", "Thành thạo", "Chơi 50 giờ", What::Hours(50)),
     (
-        "row-3",
-        "Ba ngày liền",
-        "Chơi 3 ngày liên tiếp",
-        What::InARow(3),
+        "part-50",
+        "Nửa chặng đường",
+        "Đạt 50% thành tựu của game",
+        What::Part(50),
     ),
     (
-        "day-10",
-        "Khách quen",
-        "Chơi trong 10 ngày khác nhau",
-        What::Days(10),
+        "day-30",
+        "Gắn bó",
+        "Trở lại trong 30 ngày khác nhau",
+        What::Days(30),
     ),
-    ("hour-25", "Dân chuyên", "Chơi đủ 25 giờ", What::Hours(25)),
+    ("hour-100", "Tinh thông", "Chơi 100 giờ", What::Hours(100)),
     (
-        "row-7",
-        "Trọn tuần",
-        "Chơi 7 ngày liên tiếp",
-        What::InARow(7),
+        "rare-5",
+        "Tinh hoa",
+        "Đạt 5 thành tựu dưới 10% người chơi có",
+        What::Rare(5),
     ),
-    ("hour-50", "Lão làng", "Chơi đủ 50 giờ", What::Hours(50)),
     (
-        "hour-100",
-        "Huyền thoại",
-        "Chơi đủ 100 giờ",
-        What::Hours(100),
+        "part-100",
+        "Chinh phục",
+        "Đạt mọi thành tựu của game",
+        What::Part(100),
     ),
+    ("hour-200", "Bậc thầy", "Chơi 200 giờ", What::Hours(200)),
     (
         "all",
-        "Bạch kim Game Hub",
+        "Huyền thoại",
         "Đạt mọi cột mốc của game này",
         What::All,
     ),
 ];
+/// Fewer players have a rare one, in a hundred.
+const RARE: f64 = 10.;
+
+/// What of a game's own achievements was reached.
+#[derive(Clone, Debug, Default)]
+pub struct Own {
+    pub total: usize,
+    /// When each was, in order; 0: nobody knows.
+    pub at_ms: Vec<u64>,
+    /// The same of the rare ones.
+    pub rare_ms: Vec<u64>,
+}
+
+impl Own {
+    pub fn of(game: &GameTrophies) -> Own {
+        let own = || game.trophies.iter().filter(|t| !t.hub && !t.own);
+        let times = |rare: bool| {
+            let mut out: Vec<u64> = own()
+                .filter(|t| !rare || t.definition.percent.is_some_and(|p| p < RARE))
+                .filter_map(|t| Some(t.unlock.as_ref()?.at_ms))
+                .collect();
+            out.sort_unstable();
+            out
+        };
+        Own {
+            // a list that isn't whole says nothing of parts
+            total: if game.complete { own().count() } else { 0 },
+            at_ms: times(false),
+            rare_ms: times(true),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -105,7 +147,7 @@ fn day(event: &Event) -> Option<NaiveDate> {
 }
 
 /// How far one game is. `events`: its own, in any order.
-pub fn of(events: &[&Event]) -> Vec<Milestone> {
+pub fn of(events: &[&Event], own: &Own) -> Vec<Milestone> {
     // two devices may know the same earlier hours: the most of them counts
     let earlier = events
         .iter()
@@ -122,7 +164,6 @@ pub fn of(events: &[&Event]) -> Vec<Milestone> {
         all
     });
     let total: u64 = earlier + played.iter().map(|e| e.played_ms).sum::<u64>();
-    let longest = played.iter().map(|e| e.played_ms).max().unwrap_or(0);
     let run_before = |day: &NaiveDate| {
         (0..)
             .take_while(|back| days.contains_key(&(*day - Days::new(*back))))
@@ -156,13 +197,17 @@ pub fn of(events: &[&Event]) -> Vec<Milestone> {
                     .find(|(d, _)| run_before(d) >= need)
                     .map(|(_, at)| *at),
             ),
-            What::Long(need) => (
-                longest / HOUR,
+            // a game without achievements isn't asked for any
+            What::Part(_) | What::Rare(_) if own.total == 0 => continue,
+            What::Part(part) => {
+                let need = (own.total as u64 * part).div_ceil(100).max(1);
+                let at = own.at_ms.get(need as usize - 1).copied();
+                (own.at_ms.len() as u64, need, at)
+            }
+            What::Rare(need) => (
+                own.rare_ms.len() as u64,
                 need,
-                played
-                    .iter()
-                    .find(|e| e.played_ms >= need * HOUR)
-                    .map(|e| e.ended_ms),
+                own.rare_ms.get(need as usize - 1).copied(),
             ),
             What::All => {
                 let done = out.iter().filter(|m| m.at_ms.is_some()).count();
@@ -191,7 +236,7 @@ fn is_of(event: &Event, title: &str, steam: Option<u64>) -> bool {
 }
 
 /// Every game that was played, by its title.
-pub fn all(entries: &[Entry]) -> BTreeMap<String, Vec<Milestone>> {
+pub fn all(entries: &[Entry], trophies: &[GameTrophies]) -> BTreeMap<String, Vec<Milestone>> {
     let mut seen = BTreeSet::new();
     let mut out = BTreeMap::new();
     for entry in entries {
@@ -201,12 +246,20 @@ pub fn all(entries: &[Entry]) -> BTreeMap<String, Vec<Milestone>> {
         {
             continue;
         }
-        let own: Vec<&Event> = entries
+        let played: Vec<&Event> = entries
             .iter()
             .map(|e| &e.event)
             .filter(|e| is_of(e, &event.title, event.steam))
             .collect();
-        out.insert(event.title.clone(), of(&own));
+        let own = trophies
+            .iter()
+            .find(|t| {
+                event.steam.is_some() && t.steam == event.steam
+                    || normalize(&t.title) == normalize(&event.title)
+            })
+            .map(Own::of)
+            .unwrap_or_default();
+        out.insert(event.title.clone(), of(&played, &own));
     }
     out
 }
@@ -214,29 +267,38 @@ pub fn all(entries: &[Entry]) -> BTreeMap<String, Vec<Milestone>> {
 /// A running game, so that a mark is said when it is reached.
 pub struct Running {
     before: Vec<Event>,
+    /// As it was when the game began: a new achievement is told by itself.
+    own: Own,
     told: HashSet<String>,
 }
 
 impl Running {
-    pub fn new(entries: Vec<Entry>, now: &Event) -> Running {
+    pub fn new(entries: Vec<Entry>, trophies: &[GameTrophies], now: &Event) -> Running {
         let before: Vec<Event> = entries
             .into_iter()
             .map(|e| e.event)
             .filter(|e| e.id != now.id && is_of(e, &now.title, now.steam))
             .collect();
-        let own: Vec<&Event> = before.iter().collect();
-        let told = of(&own)
+        let own = trophies
+            .iter()
+            .find(|t| {
+                now.steam.is_some() && t.steam == now.steam
+                    || normalize(&t.title) == normalize(&now.title)
+            })
+            .map(Own::of)
+            .unwrap_or_default();
+        let told = of(&before.iter().collect::<Vec<_>>(), &own)
             .into_iter()
             .filter(|m| m.at_ms.is_some())
             .map(|m| m.name)
             .collect();
-        Running { before, told }
+        Running { before, own, told }
     }
 
     pub fn reached(&mut self, now: &Event) -> Vec<Milestone> {
-        let mut own: Vec<&Event> = self.before.iter().collect();
-        own.push(now);
-        of(&own)
+        let mut played: Vec<&Event> = self.before.iter().collect();
+        played.push(now);
+        of(&played, &self.own)
             .into_iter()
             .filter(|m| m.at_ms.is_some() && self.told.insert(m.name.clone()))
             .collect()
@@ -268,33 +330,40 @@ mod tests {
     }
 
     #[test]
-    fn hours_and_days_are_marked_when_they_are_full() {
-        let events = [session(0, 1), session(1, 1), session(2, 3), session(9, 4)];
-        let list = of(&events.iter().collect::<Vec<_>>());
+    fn hours_days_and_achievements_are_marked_when_they_are_full() {
+        let events: Vec<Event> = (0..7).map(|day| session(day, 2)).collect();
+        let events: Vec<&Event> = events.iter().collect();
+        let list = of(&events, &Own::default());
+        assert_eq!(names(&list), ["hub-hour-10", "hub-day-7", "hub-row-7"]);
+        // nothing is asked of a game that has none
+        assert!(!list.iter().any(|m| m.name.contains("part")));
+        let ten = &list[0];
+        assert_eq!(ten.at_ms, Some(events[4].ended_ms));
+        let own = Own {
+            total: 9,
+            at_ms: vec![0, 5, 8, 9, 10],
+            rare_ms: vec![9],
+        };
+        let list = of(&events, &own);
+        let at = |name: &str| list.iter().find(|m| m.name == name).unwrap();
         assert_eq!(
-            names(&list),
-            [
-                "hub-hour-1",
-                "hub-hour-5",
-                "hub-day-3",
-                "hub-long-3",
-                "hub-row-3"
-            ]
+            (at("hub-part-25").at_ms, at("hub-part-25").need),
+            (Some(8), 3)
         );
-        let five = list.iter().find(|m| m.name == "hub-hour-5").unwrap();
-        assert_eq!(five.at_ms, Some(events[2].ended_ms));
-        let ten = list.iter().find(|m| m.name == "hub-hour-10").unwrap();
-        assert_eq!((ten.have, ten.need, ten.at_ms), (9, 10, None));
+        assert_eq!(at("hub-part-50").at_ms, Some(10));
+        assert_eq!(at("hub-part-100").at_ms, None);
+        assert_eq!(at("hub-rare-1").at_ms, Some(9));
+        assert_eq!((at("hub-rare-5").have, at("hub-rare-5").need), (1, 5));
     }
 
     #[test]
     fn one_is_said_once_while_playing() {
         let mut now = session(5, 0);
-        let mut running = Running::new(Vec::new(), &now);
+        let mut running = Running::new(Vec::new(), &[], &now);
         assert!(running.reached(&now).is_empty());
-        now.played_ms = HOUR;
-        assert_eq!(names(&running.reached(&now)), ["hub-hour-1"]);
-        now.played_ms = 2 * HOUR;
+        now.played_ms = 10 * HOUR;
+        assert_eq!(names(&running.reached(&now)), ["hub-hour-10"]);
+        now.played_ms = 11 * HOUR;
         assert!(running.reached(&now).is_empty());
     }
 }

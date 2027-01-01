@@ -47,6 +47,7 @@ pub struct Session {
 }
 
 const CACHED: &str = "outcome.json";
+const PACKED_MANIFEST: &str = "manifest.packed";
 
 /// What the last looks found, of every game.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -173,13 +174,44 @@ impl Session {
             .ok()
             .and_then(|e| Some(e.parent()?.join("manifest.yaml")));
         for path in [Some(own), packaged].into_iter().flatten() {
-            if let Ok(text) = std::fs::read_to_string(&path)
-                && let Ok(manifest) = Manifest::parse(&text)
-            {
+            if let Some(manifest) = self.read_manifest(&path) {
                 return Ok(manifest);
             }
         }
         Err("the game list could not be downloaded".into())
+    }
+
+    /// A list from its file, or from what an earlier look made of the same
+    /// file: every command needs it, and reading the text takes seconds.
+    fn read_manifest(&self, path: &Path) -> Option<Manifest> {
+        let about = std::fs::metadata(path).ok()?;
+        let modified = about.modified().ok()?;
+        let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let of = format!("{} {} {}", path.display(), about.len(), since.as_nanos());
+        let packed = self.folder.join(PACKED_MANIFEST);
+        if let Ok(bytes) = std::fs::read(&packed)
+            && let Some(manifest) = Manifest::unpack(&bytes, &of)
+        {
+            return Some(manifest);
+        }
+        let manifest = Manifest::parse(&std::fs::read_to_string(path).ok()?).ok()?;
+        // without it the next look takes longer, nothing else; two that write
+        // at once must not mix
+        if let Ok(bytes) = manifest.pack(&of) {
+            let new = self
+                .folder
+                .join(format!("{PACKED_MANIFEST}.{}", std::process::id()));
+            if std::fs::write(&new, bytes).is_err() || std::fs::rename(&new, &packed).is_err() {
+                let _ = std::fs::remove_file(&new);
+            }
+        }
+        Some(manifest)
+    }
+
+    /// Lets go of the list of all games, the biggest thing here: it is there
+    /// again when it is needed. True when there was one.
+    pub fn rest(&mut self) -> bool {
+        self.manifest.take().is_some()
     }
 
     /// This computer with the library, and the game list with the library's
@@ -203,6 +235,7 @@ impl Session {
             if cfg!(target_os = "linux")
                 && let Some(mut list) = shortcuts::all(&machine.steam_roots)
             {
+                crate::epic::rename(&mut list);
                 list.retain(|s| !shortcuts::NOT_GAMES.contains(&s.title.as_str()));
                 names.extend(list.iter().map(|s| s.title.clone()));
                 machine.add_shortcuts(&list, manifest);
@@ -552,6 +585,34 @@ impl Session {
         })
     }
 
+    /// Where a game's save was found the last time.
+    fn places_of(&self, game: &str) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for one in cached(&self.folder).outcome.games {
+            if one.game == game {
+                out.extend(one.places);
+                out.extend(
+                    one.copies
+                        .into_iter()
+                        .map(|c| c.prefix)
+                        .filter(|p| !p.join("drive_c").is_dir()),
+                );
+            }
+        }
+        out
+    }
+
+    /// The numbered folders of a game's save that one can be brought from
+    /// and to, see [`crate::shift`].
+    pub fn ids(&self, game: &str) -> Vec<Vec<crate::shift::Id>> {
+        crate::shift::ids(&self.places_of(game))
+    }
+
+    pub fn carry(&mut self, game: &str, from: &Path, to: &Path) -> Result<()> {
+        let places = self.places_of(game);
+        self.with_engine(|engine| crate::shift::carry(engine, game, &places, from, to))
+    }
+
     /// The folders and files that are a game's save; none goes back to what is
     /// found.
     pub fn set_folders(&mut self, game: &str, paths: Vec<PathBuf>) -> Result<()> {
@@ -580,6 +641,7 @@ impl Session {
                 return engine.move_place(game, &[], one);
             }
             engine.state.suggested.remove(game);
+            engine.state.learned.remove(game);
             engine.state.asked.remove(game);
             engine.state.moved.remove(game);
             engine.state.moved_now.remove(game);

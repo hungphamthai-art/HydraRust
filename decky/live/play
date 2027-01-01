@@ -1,0 +1,30 @@
+#!/bin/sh
+# Game Hub: reads the achievements of a game that writes none down, while it
+# runs. Steam starts this before the game; whatever is missing here, the game
+# starts as it always did.
+here=$(dirname "$(readlink -f "$0")")
+game=
+for part in "$@"; do
+  case $part in *.[eE][xX][eE]) game=$part ;; esac
+done
+folder=$(dirname "$game")
+has() { [ -n "$(find "$folder" -maxdepth 1 -iname "$1" -print -quit 2>/dev/null)" ]; }
+if has gtaiv.exe || has maxpayne3.exe; then
+  bits=32 targets=gtaiv.exe,maxpayne3.exe
+else
+  bits= targets=rdr2.exe,gta5.exe,gta5_enhanced.exe,rdr.exe
+fi
+helper=$here/hydra-wine-helper$bits.exe
+hook=$here/hydra_achievement_hook$bits.dll
+if [ -z "$game" ] || [ ! -f "$game" ] || [ ! -f "$helper" ] || [ ! -f "$hook" ]; then
+  exec "$@"
+fi
+export HYDRA_HELPER_GAME="$game" HYDRA_HELPER_HOOK="$hook" HYDRA_HELPER_TARGETS="$targets"
+export HYDRA_HELPER_ROOT="$folder" HYDRA_HOOK_LOGS="$here/logs"
+# the last program of the command is the game: the helper starts it instead
+for part in "$@"; do
+  shift
+  [ "$part" = "$game" ] && part=$helper
+  set -- "$@" "$part"
+done
+exec "$@"

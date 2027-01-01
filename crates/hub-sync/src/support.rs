@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use hydra_achievement_files::achievement_game_files::{ACHIEVEMENTS_FILE_NAME, resolve_locations};
+use hydra_achievement_files::achievement_game_files::{
+    ACHIEVEMENTS_FILE_NAME, resolve_locations, uplay_stand_ins,
+};
 use hydra_achievement_files::achievement_games;
 use serde::{Deserialize, Serialize};
 
@@ -92,15 +94,34 @@ fn step(folder: &Path, place: &Place) -> Step {
         if !there.steam_settings.is_empty() {
             out = Step::Off;
         }
+        let ubisofts = uplay_stand_ins(program);
+        if ubisofts.iter().any(|(_, on)| *on) {
+            return Step::Ready;
+        }
+        if !ubisofts.is_empty() {
+            out = Step::Off;
+        }
     }
     if achievement_games::is_hooked(&place.steam.to_string()) {
-        return if cfg!(windows) {
+        return if cfg!(windows) || is_listened_to(folder, place) {
             Step::Live
         } else {
             Step::OnWindows
         };
     }
     out
+}
+
+/// The Decky plugin has Steam start a listener with it.
+fn is_listened_to(folder: &Path, place: &Place) -> bool {
+    let programs: Vec<std::path::PathBuf> = read_json(&folder.join("live-programs.json"))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    place
+        .executable
+        .as_ref()
+        .is_some_and(|e| programs.contains(e))
 }
 
 fn path(folder: &Path) -> std::path::PathBuf {

@@ -24,6 +24,7 @@ hydra-db = { path = "../hydra-db" }
 # custom themes (hydrathemes.shop): the CSS engine and the themes sublevel
 hydra-theme = { path = "../hydra-theme" }
 hub-discovery = { path = "../hub-discovery" }
+hub-remote = { path = "../hub-remote" }
 hub-store = { path = "../hub-store" }
 hub-sync = { path = "../hub-sync" }
 hydra-core = { path = "../hydra-core" }

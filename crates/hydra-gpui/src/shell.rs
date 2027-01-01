@@ -65,6 +65,7 @@ pub struct Shell {
     timeline: Option<Entity<crate::pages::timeline::TimelinePage>>,
     patches: Option<Entity<crate::pages::patches::PatchesPage>>,
     trophies: Option<Entity<crate::pages::trophies::TrophiesPage>>,
+    remote: Option<Entity<crate::pages::remote::RemotePage>>,
     settings: Option<Entity<crate::pages::settings::SettingsPage>>,
     notifications: Option<Entity<crate::pages::notifications::NotificationsPage>>,
     shop: Option<Entity<crate::pages::shop::ShopPage>>,
@@ -561,6 +562,7 @@ impl Shell {
             timeline: None,
             patches: None,
             trophies: None,
+            remote: None,
             settings: None,
             notifications: None,
             shop: None,
@@ -938,6 +940,25 @@ impl Shell {
                 }
             };
             page.update(cx, |p, _| p.on_enter());
+        }
+        if route == RouteName::Remote {
+            let page = match &self.remote {
+                Some(page) => page.clone(),
+                None => {
+                    let page = cx.new(crate::pages::remote::RemotePage::new);
+                    cx.subscribe_in(
+                        &page,
+                        window,
+                        |this: &mut Shell, _, ev: &NavEvent, window, cx| {
+                            this.on_nav(ev.clone(), window, cx)
+                        },
+                    )
+                    .detach();
+                    self.remote = Some(page.clone());
+                    page
+                }
+            };
+            page.update(cx, |p, cx| p.on_enter(cx));
         }
         if route != RouteName::Downloads
             && let Some(page) = &self.downloads
@@ -1433,6 +1454,9 @@ impl Render for Shell {
             }
             (RouteName::Trophies, _) if self.trophies.is_some() => {
                 self.trophies.clone().unwrap().into_any_element()
+            }
+            (RouteName::Remote, _) if self.remote.is_some() => {
+                self.remote.clone().unwrap().into_any_element()
             }
             (RouteName::Catalogue, _) if self.catalogue.is_some() => {
                 self.catalogue.clone().unwrap().into_any_element()

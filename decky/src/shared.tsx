@@ -1,7 +1,6 @@
+import { callable } from "./calls";
 import { Focusable } from "@decky/ui";
-import { callable } from "@decky/api";
 
-import { toast } from "./popup";
 import { useState } from "react";
 import { FaCloudDownloadAlt, FaCloudUploadAlt, FaGamepad, FaGoogleDrive, FaSearch } from "react-icons/fa";
 import type { CSSProperties, ReactNode } from "react";
@@ -25,6 +24,9 @@ export interface Version {
   files: number;
   size: number;
   newest: boolean;
+  /** Kept for good, and the user's words on it. */
+  pinned?: boolean;
+  note?: string;
 }
 
 /** One of several saves of a game: each time it is added to Steam again it
@@ -59,7 +61,7 @@ export interface Finding {
   game: string;
   title: string;
   running: boolean;
-  places: { path: string; files: string[]; likely: boolean; sure: boolean }[];
+  places: { path: string; files: string[]; likely: boolean; sure: boolean; modifiedMs?: number }[];
   error?: string;
 }
 
@@ -186,6 +188,8 @@ export const stopFinding = callable<[], void>("stop_finding");
 export const listJunk = callable<[inUse: string[]], { junk?: Junk[]; error?: string }>("list_junk");
 export const deleteJunk = callable<[paths: string[], inUse: string[]], Cleaned>("delete_junk");
 export interface Playing {
+  /** Which time it ran. */
+  session?: string;
   step: "fresh" | "ready" | "searching" | "found" | "needs-you" | "written" | "missing" | "closed";
   title: string;
   steam: number | null;
@@ -201,20 +205,20 @@ export function describePlaying(now: Playing): string {
   switch (now.step) {
     case "ready":
       return now.synced
-        ? `Save đã an toàn trên Drive, lưu ${ago(now.modifiedMs)}.`
-        : `Đã có save, lưu ${ago(now.modifiedMs)}. Đóng game là app đưa lên Drive.`;
+        ? `Save đã được đồng bộ, lần lưu gần nhất ${ago(now.modifiedMs)}.`
+        : `Đã nhận diện save, lần lưu gần nhất ${ago(now.modifiedMs)}. Tự động đồng bộ khi đóng game.`;
     case "fresh":
-      return "Bản cài mới này chưa có save. Đóng game, app chép save cũ vào rồi bạn mở lại.";
+      return "Bản cài đặt mới chưa có save. Đóng game để khôi phục save từ Drive, sau đó mở lại.";
     case "searching":
-      return "Chưa biết game này lưu ở đâu, đang tìm…";
+      return "Đang nhận diện vị trí save.";
     case "found":
-      return `Đã tìm thấy save${now.modifiedMs ? `, lưu ${ago(now.modifiedMs)}` : ""}.`;
+      return `Đã nhận diện vị trí save${now.modifiedMs ? `, lần lưu gần nhất ${ago(now.modifiedMs)}` : ""}.`;
     case "needs-you":
-      return "Save của game này cần bạn xem trong Game Hub.";
+      return "Save của game này cần được xác nhận trong Game Hub.";
     case "written":
-      return "Game vừa ghi save mới. Đóng game là app đưa lên Drive.";
+      return "Đã ghi nhận save mới. Tự động đồng bộ khi đóng game.";
     case "missing":
-      return "Không tìm thấy save. Mở Game Hub, mục Chưa thấy save, để tự chọn.";
+      return "Chưa nhận diện được save. Chọn thư mục save trong mục Cloud Save.";
     default:
       return "";
   }
@@ -225,15 +229,15 @@ export const connect = callable<[], { open?: string; error?: string }>("connect"
 
 export const WORDS: Record<Status, string> = {
   synced: "Đã đồng bộ",
-  "local-newer": "Save mới trên máy này",
-  "cloud-newer": "Save mới trên Drive",
-  conflict: "Xung đột, cần bạn chọn",
-  "local-missing": "Save trên máy này đã mất",
-  "not-installed": "Chưa cài game, save chờ sẵn trên Drive",
-  "needs-confirmation": "Cần xác nhận đúng game",
-  ignored: "Đã bỏ qua",
-  busy: "Game đang chạy",
-  blocked: "Chưa làm được",
+  "local-newer": "Chờ sao lưu",
+  "cloud-newer": "Drive có bản mới",
+  conflict: "Xung đột",
+  "local-missing": "Có trên Drive",
+  "not-installed": "Có trên Drive",
+  "needs-confirmation": "Chờ xác nhận",
+  ignored: "Không đồng bộ",
+  busy: "Đang chơi",
+  blocked: "Chưa đồng bộ được",
 };
 // what needs the user comes first
 export const ORDER: Status[] = [
@@ -250,7 +254,9 @@ export const ORDER: Status[] = [
 ];
 
 export const size = (bytes: number) =>
-  bytes >= 1024 ** 3
+  bytes >= 1000 * 1024 ** 3
+    ? `${(bytes / 1024 ** 4).toFixed(2)} TB`
+    : bytes >= 1024 ** 3
     ? `${(bytes / 1024 ** 3).toFixed(1)} GB`
     : bytes < 1024 * 1024
       ? `${Math.ceil(bytes / 1024)} KB`
@@ -269,6 +275,17 @@ export function explain(error: string): string {
   if (error.startsWith("not-connected")) return "Chưa đăng nhập Google Drive.";
   if (error.includes("client_secret")) return "Chưa thấy file client_secret….json trong thư mục Downloads.";
   if (error.includes("can't be a save folder")) return "Thư mục này quá rộng, không dùng làm chỗ lưu save được.";
+  if (error === "still-unpacking") return "Đang giải nén. Chờ xong rồi mới hủy được.";
+  if (error === "still-working") return "Game này chưa xử lý xong.";
+  if (error === "steam-slow") return "Steam chưa nhận game. Chờ một chút rồi bấm lại.";
+  if (error === "the program is gone") return "File chạy không còn ở đó. Bấm Dò lại.";
+  if (error === "choose-id") return "Máy này dùng ID khác với bản save. Bấm Đổi ID để chọn ID của bạn.";
+  if (error === "choose-folder" || error.startsWith("no place here")) return "App chưa biết game lưu ở đâu trên máy này. Bấm Chọn thư mục khác.";
+  if (error === "other-kind") return "Game đang lưu ở chỗ khác trên máy này và chỗ đó đã đồng bộ. Đây là bản cũ của chỗ kia, vẫn giữ trên Drive. Không cần làm gì.";
+  if (error === "bad-id") return "ID chỉ gồm chữ, số, gạch ngang và gạch dưới.";
+  if (error === "nothing-chosen") return "Chưa chọn file nào để ghi.";
+  if (error === "two-in-one") return "Hai file sẽ bị ghi chung một chỗ. Chọn ID hoặc thư mục khác.";
+  if (error === "no such version") return "Bản này không còn. Đồng bộ lại rồi xem.";
   if (error === "same-save") return "Bản này đã có sẵn trên Drive.";
   if (error === "empty-backup") return "Trong backup chỉ có file cài đặt của game này, không có save.";
   if (error.startsWith("no-backup: this game")) return "Backup này không có game đó.";
@@ -285,10 +302,13 @@ export function explain(error: string): string {
   if (error.includes("it was stopped")) return "Đã dừng. Bấm Cài lại thì tải tiếp từ chỗ cũ.";
   if (error.includes("leads out of the game")) return "Thư mục game có liên kết ra ngoài nên app không dám ghi.";
   if (error === "broken-save") return "Save trên máy này có vẻ bị hỏng vì tắt giữa lúc đang ghi. Chọn bản tốt gần nhất ở dưới.";
+  if (error === "steam-cloud") return "Steam Cloud giữ save trên máy này, app chỉ chép lên Drive.";
+  if (error.startsWith("id-inside")) return "Save này ghi ID bên trong và khác bản app biết, nên app không dám sửa. File gốc còn nguyên.";
+  if (error === "first-start") return "Drive có save cũ, còn máy này vừa tạo save mới. Muốn chơi tiếp save cũ thì chọn bản trên Drive.";
   if (error === "new-install") return "Bản cài mới có save riêng, khác save cũ. Chọn bản bạn muốn chơi tiếp.";
   if (error.includes("isn't one game's own")) return "Thư mục này có thể chứa thứ khác nên app không dám xóa.";
   if (error.startsWith("app-open:")) return "App Game Hub đang mở. Đóng app đó rồi thử lại.";
-  if (error === "disk-full") return "Ổ này không đủ chỗ trống. Chọn ổ khác ở mục Nguồn.";
+  if (error === "disk-full") return "Ổ này không đủ chỗ trống. Chọn ổ khác trong Nguồn tải.";
   if (error.startsWith("not-ours")) return "Thư mục này không phải do Game Hub tải, hoặc game đang chạy từ đó, nên app không xóa.";
   if (error.startsWith("file-kept")) return "Thư mục này của hệ thống, của Steam hoặc chứa nhiều thứ khác, app không động vào.";
   if (error === "file-there") return "Chỗ đó đã có thư mục cùng tên.";
@@ -528,4 +548,7 @@ export function GameRow({ game, moving, open }: { game: Game; moving: boolean; o
   );
 }
 
-export const say = (title: string, body: string) => toast({ kind: "done", title, text: body });
+let speak: (title: string, body: string) => void = () => undefined;
+/** Who shows it: set once, since the popup itself is made of what is here. */
+export const setSpeaker = (own: typeof speak): void => void (speak = own);
+export const say = (title: string, body: string) => speak(title, body);

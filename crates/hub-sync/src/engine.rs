@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hub_discovery::classify::is_settings;
+use hub_discovery::classify::{FileKind, Tags, classify, is_settings};
+use hub_discovery::expand::is_account_id;
 use hub_discovery::fingerprint::{hash_file, is_settled};
-use hub_discovery::machine::{Environment, Install, Machine};
+use hub_discovery::machine::{Environment, Install, Machine, Store as Shop};
 use hub_discovery::manifest::{Manifest, Os};
 use hub_discovery::mapping::{Target, target};
 use hub_discovery::process::{self, Process};
@@ -22,7 +23,9 @@ use crate::model::{
 };
 use crate::near;
 use crate::pack;
+use crate::pins;
 use crate::place::{self, NewFile};
+use crate::repair;
 use crate::store::Store;
 use crate::trace::{self, What};
 
@@ -59,6 +62,137 @@ pub enum Status {
     Blocked,
 }
 
+/// Where the user wants a version written, when not where it would go.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Aim {
+    /// A number in the path, and the one it becomes.
+    pub ids: BTreeMap<String, String>,
+    /// A folder for a place of the version, by its [`Spot::at`].
+    pub folders: BTreeMap<usize, PathBuf>,
+    /// Files that aren't written, as `place/below/it`.
+    pub skip: BTreeSet<String>,
+    /// Files that get another name, below their place.
+    pub names: BTreeMap<String, String>,
+    /// What only lies there goes to the backup, too.
+    pub clear: bool,
+    /// Only this time: the game's save stays where it was known to be.
+    pub once: bool,
+}
+
+impl Aim {
+    fn is_empty(&self) -> bool {
+        self.folders.is_empty()
+            && self.skip.is_empty()
+            && self.names.is_empty()
+            && !self.once
+            && self.ids.iter().all(|(from, to)| from == to)
+    }
+}
+
+/// A version, file by file, and where it goes.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Inside {
+    pub spots: Vec<Spot>,
+    pub ids: Vec<Number>,
+    /// What is there now and not in the version, and goes to the backup.
+    pub remove: Vec<PathBuf>,
+    /// The same, and stays.
+    pub beside: Vec<PathBuf>,
+    pub running: bool,
+    /// The folders of a number the user wrote.
+    #[serde(skip)]
+    roots: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Spot {
+    pub at: usize,
+    /// As the cloud calls it.
+    pub place: String,
+    /// The account it was saved under.
+    pub saved_id: Option<String>,
+    pub folder: Option<PathBuf>,
+    pub picked: bool,
+    pub error: Option<String>,
+    pub files: Vec<InsideFile>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsideFile {
+    pub relative: String,
+    pub size: u64,
+    pub modified_ms: u64,
+    #[serde(skip)]
+    pub hash: String,
+    pub target: Option<PathBuf>,
+    /// `new`, `same` or `changed`, against what is there now.
+    pub state: &'static str,
+    pub skipped: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Number {
+    pub id: String,
+    pub to: Option<String>,
+    /// The numbered folders there are where it goes.
+    pub beside: Vec<crate::shift::Id>,
+}
+
+/// Where the part of a path begins that is the game's or the player's own: a
+/// prefix has a number for a name too.
+fn private_start(path: &Path) -> usize {
+    let mut last = 0;
+    for (n, part) in path.components().enumerate() {
+        let name = part.as_os_str().to_string_lossy();
+        if name == "drive_c" || name == "compatdata" {
+            last = n + 1 + usize::from(name == "compatdata");
+        }
+    }
+    last.max(1)
+}
+
+/// `path` with its last part called `from` called `to`.
+fn with_last(path: &Path, from: &str, to: &str) -> PathBuf {
+    let parts: Vec<_> = path.components().collect();
+    let at = parts.iter().rposition(|p| p.as_os_str() == from);
+    parts
+        .iter()
+        .enumerate()
+        .map(|(n, part)| {
+            if Some(n) == at {
+                std::ffi::OsStr::new(to)
+            } else {
+                part.as_os_str()
+            }
+        })
+        .collect()
+}
+
+/// A file called like the number, `4111.sav`, is called like the new one.
+fn rename_stem(path: &Path, ids: &BTreeMap<String, String>) -> PathBuf {
+    let new = path
+        .file_stem()
+        .and_then(|stem| ids.get(&*stem.to_string_lossy()));
+    match (new, path.extension()) {
+        (Some(new), Some(end)) => path.with_file_name(format!("{new}.{}", end.to_string_lossy())),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Two versions of a save, side by side: names and sizes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Compared {
+    pub added: Vec<(String, u64)>,
+    pub removed: Vec<(String, u64)>,
+    pub changed: Vec<(String, u64, u64)>,
+    pub same: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionInfo {
@@ -68,6 +202,11 @@ pub struct VersionInfo {
     pub files: usize,
     pub size: u64,
     pub newest: bool,
+    /// The user wants it kept, and why.
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -207,11 +346,39 @@ struct Local {
     problem: Option<(Status, String)>,
 }
 
+/// Why a place of a version has no folder here.
+enum Miss {
+    /// The numbers there are instead of its own.
+    Account(Vec<String>),
+    Other(String),
+}
+
+/// The folders the save on this device is in, by what they are called in the
+/// cloud.
+fn known_places(local: Option<&Local>) -> HashMap<Place, &Path> {
+    local
+        .map(|l| {
+            l.locations
+                .iter()
+                .map(|p| {
+                    let place = Place {
+                        portable: p.portable.clone(),
+                        user_id: p.user_id.clone(),
+                    };
+                    (place, p.path.as_path())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub struct Engine<'a> {
     pub folder: PathBuf,
     pub store: &'a dyn Store,
     pub machine: &'a Machine,
     pub manifest: &'a Manifest,
+    /// Steam's numbers of the games whose saves Steam Cloud keeps here.
+    in_steam_cloud: Vec<u64>,
     pub processes: Vec<Process>,
     pub state: State,
     pub on_live: Option<OnLive>,
@@ -230,6 +397,11 @@ pub struct Engine<'a> {
     /// How long a save's folder counts as just made: see
     /// [`Engine::is_new_start`].
     pub new_for: Duration,
+    /// Where each game is in the manifest: asked for again and again, and
+    /// there are tens of thousands.
+    ids: std::sync::OnceLock<HashMap<String, usize>>,
+    /// Which versions the user wants to keep.
+    pins: pins::Pins,
     _lock: std::fs::File,
 }
 
@@ -289,6 +461,11 @@ fn is_steams(path: &Path) -> bool {
     path.contains("/Steam/userdata/") || path.contains("/Steam/config")
 }
 
+/// Only programs: an earlier version took Proton's folders for a save.
+fn is_all_junk(version: &Version) -> bool {
+    !version.files.is_empty() && version.files.iter().all(crate::model::SavedFile::is_junk)
+}
+
 impl<'a> Engine<'a> {
     /// `folder` holds this device's state. Fails while another sync runs here.
     pub fn open(
@@ -309,11 +486,15 @@ impl<'a> Engine<'a> {
                 .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
             write_json(&folder.join("state.json"), &state)?;
         }
+        repair::once(folder, &mut state)?;
         Ok(Engine {
+            ids: std::sync::OnceLock::new(),
+            pins: pins::all(folder),
             folder: folder.to_path_buf(),
             store,
             machine,
             manifest,
+            in_steam_cloud: crate::accounts::in_steam_cloud(&machine.steam_roots),
             processes,
             state,
             on_live: None,
@@ -348,10 +529,14 @@ impl<'a> Engine<'a> {
     }
 
     fn index_of(&self, game: &str) -> Option<usize> {
-        self.manifest
-            .games
-            .iter()
-            .position(|g| game_uuid(g) == game)
+        let ids = self.ids.get_or_init(|| {
+            let mut out = HashMap::with_capacity(self.manifest.games.len());
+            for (at, own) in self.manifest.games.iter().enumerate() {
+                out.entry(game_uuid(own)).or_insert(at);
+            }
+            out
+        });
+        ids.get(game).copied()
     }
 
     fn title_of(&self, game: &str) -> String {
@@ -734,6 +919,18 @@ impl<'a> Engine<'a> {
         self.save_state()
     }
 
+    /// Whether the game runs now.
+    pub(crate) fn runs(&self, game: &str) -> bool {
+        let steam = self
+            .index_of(game)
+            .and_then(|i| self.manifest.games[i].steam);
+        self.is_running(game, steam)
+    }
+
+    pub(crate) fn name_of(&self, game: &str) -> String {
+        self.title_of(game).to_string()
+    }
+
     /// See [`trace::take_back`]. The save it makes is this device's choice.
     pub fn take_back(&mut self, game: &str, backup: &str) -> Result<()> {
         let steam = self
@@ -919,7 +1116,7 @@ impl<'a> Engine<'a> {
             titles.push(here.title.clone());
             let empty = History::default();
             let history = histories.get(key).unwrap_or(&empty);
-            let kept = history.kept();
+            let kept = history.kept(&self.pins);
             if here.files.is_empty()
                 || history.versions.values().any(|v| {
                     kept.contains(v.id.as_str())
@@ -1062,6 +1259,11 @@ impl<'a> Engine<'a> {
                     {
                         version.files.retain(|f| !is_settings(&f.relative));
                     }
+                    // and Proton's own libraries; one with nothing else stays
+                    // as it is, the versions after it name it
+                    if version.files.iter().any(|f| !f.is_junk()) {
+                        version.files.retain(|f| !f.is_junk());
+                    }
                     let named = file
                         .path()
                         .file_stem()
@@ -1110,6 +1312,14 @@ impl<'a> Engine<'a> {
             return (Status::Conflict, None);
         }
         let head = heads[0];
+        // never a save: what is here goes on from it, whatever is known
+        if is_all_junk(head) {
+            return if files.is_empty() {
+                (Status::NotInstalled, None)
+            } else {
+                (Status::LocalNewer, None)
+            };
+        }
         if same_files(files, &fit(&head.files, files)) {
             return (Status::Synced, None);
         }
@@ -1127,8 +1337,18 @@ impl<'a> Engine<'a> {
                 let live = self.live_prefixes(game);
                 !live.is_empty() && !live.contains(last)
             });
+            // removed and downloaded again since the save was last here
+            let again = base.is_some_and(|base| {
+                self.installs_of(game).iter().any(|install| {
+                    std::fs::metadata(&install.dir)
+                        .and_then(|m| m.created())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .is_some_and(|t| t.as_millis() as u64 > base.created_ms)
+                })
+            });
             return match base {
-                Some(_) if !elsewhere => (Status::LocalMissing, None),
+                Some(_) if !elsewhere && !again => (Status::LocalMissing, None),
                 _ => (Status::CloudNewer, None),
             };
         }
@@ -1169,9 +1389,95 @@ impl<'a> Engine<'a> {
             {
                 (Status::LocalNewer, None)
             }
-            // no base: never synced here, and the two differ
+            // no base: never synced here, and the two differ. Mostly the game
+            // was started once before the old save could be put there
+            None if history
+                .versions
+                .values()
+                .all(|v| v.device_id != self.state.device_id) =>
+            {
+                (Status::Conflict, Some("first-start".into()))
+            }
             _ => (Status::Conflict, None),
         }
+    }
+
+    /// Steam Cloud brings this game's save itself: two that write the same
+    /// files would undo each other. Only of the copy Steam installed: one
+    /// the user added by hand has nobody else.
+    fn is_steams_to_write(&self, key: &str, local: Option<&Local>) -> bool {
+        let game = key.split('/').next().unwrap_or_default();
+        self.installs_of(game)
+            .iter()
+            .filter(|i| i.store == Shop::Steam)
+            .filter_map(|i| i.id.as_deref())
+            .filter(|id| id.parse().is_ok_and(|n| self.in_steam_cloud.contains(&n)))
+            .any(|id| {
+                local.and_then(|l| l.prefix.as_ref()).is_none_or(|p| {
+                    p.components()
+                        .any(|c| c.as_os_str().to_string_lossy() == *id)
+                })
+            })
+    }
+
+    /// The same for a save that is only sent. It goes on from what this
+    /// device sent last, so another device that has something else is asked,
+    /// and nothing is written here. With the version it goes on from.
+    fn judge_to_send(
+        &self,
+        key: &str,
+        local: Option<&Local>,
+        history: &History,
+    ) -> (Status, Option<String>, Option<Version>) {
+        if let Some((status, message)) = local.and_then(|l| l.problem.clone()) {
+            return (status, Some(message).filter(|m| !m.is_empty()), None);
+        }
+        let game = key.split('/').next().unwrap_or_default();
+        if self.state.ignored.contains(game) {
+            return (Status::Ignored, None, None);
+        }
+        let heads = history.heads();
+        let Some(local) = local.filter(|l| !l.files.is_empty()) else {
+            return (Status::CloudNewer, Some("steam-cloud".into()), None);
+        };
+        let files = &local.files;
+        if heads.is_empty() {
+            return (Status::LocalNewer, None, None);
+        }
+        if !history.is_complete() {
+            let message = "part of the history has not arrived yet";
+            return (Status::Blocked, Some(message.into()), None);
+        }
+        let kept = history.kept(&self.pins);
+        let same = |v: &Version| same_files(files, &fit(&v.files, files));
+        // a head first: the next one goes on from it
+        let sent = heads.iter().copied().find(|v| same(v)).or_else(|| {
+            let mut all = history.versions.values();
+            all.find(|v| kept.contains(v.id.as_str()) && same(v))
+        });
+        if let Some(sent) = sent {
+            return (
+                Status::Synced,
+                Some("steam-cloud".into()),
+                Some(sent.clone()),
+            );
+        }
+        let base = self
+            .state
+            .base
+            .get(key)
+            .and_then(|id| history.versions.get(id));
+        let base_files = base.map_or_else(Vec::new, |b| fit(&b.files, files));
+        if looks_broken(local, &base_files) {
+            return (Status::Conflict, Some("broken-save".into()), None);
+        }
+        let from = base.map(|base| {
+            let again = |v: &&&Version| {
+                same_files(&fit(&v.files, files), &base_files) && history.descends(&v.id, &base.id)
+            };
+            (*heads.iter().find(again).unwrap_or(&base)).clone()
+        });
+        (Status::LocalNewer, None, from)
     }
 
     fn describe(
@@ -1184,7 +1490,7 @@ impl<'a> Engine<'a> {
     ) -> GameStatus {
         let (game, system) = key.split_once('/').unwrap_or((key, ""));
         let heads: Vec<&str> = history.heads().iter().map(|v| v.id.as_str()).collect();
-        let kept = history.kept();
+        let kept = history.kept(&self.pins);
         let mut versions: Vec<&Version> = history
             .versions
             .values()
@@ -1237,6 +1543,8 @@ impl<'a> Engine<'a> {
                     files: v.files.len(),
                     size: v.files.iter().map(|f| f.size).sum(),
                     newest: heads.contains(&v.id.as_str()),
+                    pinned: self.pins.has(&v.id),
+                    note: self.pins.note(&v.id).map(String::from),
                 })
                 .collect(),
             copies: local.map_or_else(Vec::new, |l| l.copies.clone()),
@@ -1292,7 +1600,7 @@ impl<'a> Engine<'a> {
             .histories()
             .get(key)
             .map(|history| {
-                let kept = history.kept();
+                let kept = history.kept(&self.pins);
                 history
                     .versions
                     .values()
@@ -1345,12 +1653,17 @@ impl<'a> Engine<'a> {
     fn thin(&mut self) -> Result<()> {
         // what the others sent may use the same files
         self.store.pull(VERSIONS, &self.cloud_folder())?;
+        // and what the user said on another device stays
+        let base = self.folder.join(crate::play::FOLDER);
+        self.store
+            .pull_changed(crate::play::FOLDER, &base, &self.state.device_id)?;
+        self.pins = pins::all(&self.folder);
         let histories = self.histories();
         let (mut needed, mut old) = (BTreeSet::new(), BTreeSet::new());
         let mut done = Vec::new();
         for history in histories.values() {
             // a part that is still on its way may change what counts
-            let kept = history.is_complete().then(|| history.kept());
+            let kept = history.is_complete().then(|| history.kept(&self.pins));
             for version in history.versions.values() {
                 let hashes = version.stored();
                 if kept
@@ -1370,7 +1683,7 @@ impl<'a> Engine<'a> {
         self.state.thinned_ms = now_ms();
         let backups = std::fs::read_dir(self.folder.join("backups"));
         for game in backups.into_iter().flatten().flatten() {
-            place::keep_last(&game.path(), crate::model::KEPT);
+            place::keep_last(&game.path(), self.pins.count());
         }
         Ok(())
     }
@@ -1439,7 +1752,7 @@ impl<'a> Engine<'a> {
     }
 
     /// The environment a version's files go to when no save is here yet.
-    fn home_for(&self, game: &str, system: &str) -> Result<&Environment> {
+    fn home_for(&self, game: &str, system: &str) -> Result<&'a Environment> {
         let index = self.index_of(game);
         let owned: Vec<&Environment> = self
             .machine
@@ -1510,6 +1823,58 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Where the save already is, else where the game would look.
+    fn environment_of(
+        &self,
+        game: &str,
+        system: &str,
+        local: Option<&Local>,
+    ) -> Result<&'a Environment> {
+        let used = local.and_then(|l| {
+            l.locations
+                .iter()
+                .find(|p| !p.portable.starts_with("<base>") && !p.portable.starts_with("<root>"))
+                .map(|p| &self.machine.environments[p.environment_index])
+        });
+        match used {
+            Some(environment) => Ok(environment),
+            None => self.home_for(game, system),
+        }
+    }
+
+    /// The folder on this device for a place of a version.
+    fn place_here(
+        &self,
+        (game, index): (&str, usize),
+        known: &HashMap<Place, &Path>,
+        version: &Version,
+        place: &Place,
+        (environment, base): (&Environment, Option<&Path>),
+    ) -> std::result::Result<PathBuf, Miss> {
+        if let Some(path) = known.get(place) {
+            return Ok(path.to_path_buf());
+        }
+        if let Some(path) = self.picked(game, version, place) {
+            return Ok(path);
+        }
+        if place.portable.starts_with("<custom>") {
+            return Err(Miss::Other("choose-folder".into()));
+        }
+        match target(
+            &self.manifest.games[index],
+            &place.portable,
+            place.user_id.as_deref(),
+            environment,
+            base,
+        ) {
+            Target::Exact(path) => Ok(path),
+            Target::ChooseAccount(here) => Err(Miss::Account(here)),
+            Target::Confirm(_) | Target::Unknown => {
+                Err(Miss::Other(format!("no place here for {}", place.portable)))
+            }
+        }
+    }
+
     fn restore(&mut self, key: &str, local: Option<&Local>, version: &Version) -> Result<()> {
         if self.watch_processes {
             self.processes = process::list()?;
@@ -1524,6 +1889,9 @@ impl<'a> Engine<'a> {
         if version.files.is_empty() {
             return Err("this version has no files".into());
         }
+        if is_all_junk(version) {
+            return Err("this version has programs in it and no save".into());
+        }
         let mut version = version.clone();
         let files = self.as_here(game, local, &version);
         let mapped = files
@@ -1532,67 +1900,34 @@ impl<'a> Engine<'a> {
             .any(|(here, there)| (&here.place, &here.relative) != (&there.place, &there.relative));
         version.files = files;
         let version = &version;
-        // where the save already is, else where the game would look
-        let used = local.and_then(|l| {
-            l.locations
-                .iter()
-                .find(|p| !p.portable.starts_with("<base>") && !p.portable.starts_with("<root>"))
-                .map(|p| &self.machine.environments[p.environment_index])
-        });
-        let environment = match used {
-            Some(environment) => environment,
-            None => self.home_for(game, system)?,
-        };
+        let environment = self.environment_of(game, system, local)?;
         let prefix = environment.prefix().map(Path::to_path_buf);
         let installs = self.installs_of(game);
         let base = match installs.as_slice() {
             [one] => Some(one.dir.as_path()),
             _ => None,
         };
-        let known: HashMap<Place, &Path> = local
-            .map(|l| {
-                l.locations
-                    .iter()
-                    .map(|p| {
-                        let place = Place {
-                            portable: p.portable.clone(),
-                            user_id: p.user_id.clone(),
-                        };
-                        (place, p.path.as_path())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let known = known_places(local);
         let mut places: HashMap<&Place, PathBuf> = HashMap::new();
         for file in &version.files {
             if places.contains_key(&file.place) {
                 continue;
             }
-            let path = if let Some(path) = known.get(&file.place) {
-                path.to_path_buf()
-            } else if let Some(path) = self.picked(game, version, &file.place) {
-                path
-            } else if file.place.portable.starts_with("<custom>") {
-                return Err("choose-folder".into());
-            } else {
-                match target(
-                    &self.manifest.games[index],
-                    &file.place.portable,
-                    file.place.user_id.as_deref(),
-                    environment,
-                    base,
-                ) {
-                    Target::Exact(path) => path,
-                    Target::ChooseAccount(here) => {
-                        return Err(format!(
-                            "the save belongs to another account (here: {})",
-                            here.join(", ")
-                        ));
-                    }
-                    Target::Confirm(_) | Target::Unknown => {
-                        return Err(format!("no place here for {}", file.place.portable));
-                    }
+            let path = match self.place_here(
+                (game, index),
+                &known,
+                version,
+                &file.place,
+                (environment, base),
+            ) {
+                Ok(path) => path,
+                Err(Miss::Account(here)) => {
+                    return Err(format!(
+                        "the save belongs to another account (here: {})",
+                        here.join(", ")
+                    ));
                 }
+                Err(Miss::Other(error)) => return Err(error),
             };
             places.insert(&file.place, path);
         }
@@ -1710,6 +2045,42 @@ impl<'a> Engine<'a> {
                     .map_err(|e| format!("damaged download: {e}"))?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Every version whose files are still kept, with its game's name and
+    /// Steam's number. Reads what is on this device already.
+    pub(crate) fn kept_versions(&self) -> Vec<(String, Option<u64>, Version)> {
+        let mut out = Vec::new();
+        for (key, history) in self.histories() {
+            let game = key.split('/').next().unwrap_or_default();
+            let steam = self
+                .index_of(game)
+                .and_then(|i| self.manifest.games[i].steam);
+            let kept = history.kept(&self.pins);
+            for version in history.versions.values() {
+                if kept.contains(version.id.as_str()) && !self.state.thinned.contains(&version.id) {
+                    out.push((version.title.clone(), steam, version.clone()));
+                }
+            }
+        }
+        out.sort_by_key(|(_, _, v)| std::cmp::Reverse(v.created_ms));
+        out
+    }
+
+    /// A version's files in an empty folder that is no game's, only to be
+    /// read.
+    pub(crate) fn lay_out(&self, version: &Version, to: &Path) -> Result<()> {
+        let blobs = tempfile::tempdir().map_err(|e| e.to_string())?;
+        self.fetch(version, blobs.path())?;
+        for (at, file) in version.files.iter().enumerate() {
+            // two places may have a file of the same name
+            let target = to.join(at.to_string()).join(&file.relative);
+            if let Some(dir) = target.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            std::fs::copy(blobs.path().join(&file.hash), &target).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -1848,14 +2219,41 @@ impl<'a> Engine<'a> {
         all.dedup();
         let mut work: Vec<(usize, &String, Option<Version>)> = Vec::new();
         let mut starts: Vec<(usize, String)> = Vec::new();
+        let mut kept_by_steam: Vec<String> = Vec::new();
         for key in all {
             if only.is_some_and(|o| !key.starts_with(&format!("{o}/"))) {
                 continue;
             }
             let here = local.get(key);
             let history = histories.get(key).unwrap_or(&empty);
-            let (status, message) = self.judge(key, here, history);
-            let head = history.heads().first().map(|v| (*v).clone());
+            // nothing here, and in the cloud only what never was a save
+            let heads = history.heads();
+            if here.is_none() && !heads.is_empty() && heads.iter().all(|v| is_all_junk(v)) {
+                continue;
+            }
+            let steams = self.is_steams_to_write(key, here);
+            let (status, message, head) = if steams {
+                self.judge_to_send(key, here, history)
+            } else {
+                let (status, message) = self.judge(key, here, history);
+                let head = history.heads().first().map(|v| (*v).clone());
+                (status, message, head)
+            };
+            // the same game saves here in its other way, as a copy of it for
+            // Windows does beside Steam's own: nothing is lost, and there is
+            // nothing for the user to do
+            let game = key.split('/').next().unwrap_or_default();
+            let beside = local.iter().any(|(other, one)| {
+                other != key && other.split('/').next() == Some(game) && !one.files.is_empty()
+            });
+            let (status, message) = if status == Status::LocalMissing && beside {
+                (Status::NotInstalled, Some("other-kind".to_string()))
+            } else {
+                (status, message)
+            };
+            if steams {
+                kept_by_steam.push(key.clone());
+            }
             if act
                 && status == Status::Conflict
                 && let (Some(here), Some(head)) = (here, &head)
@@ -1885,6 +2283,7 @@ impl<'a> Engine<'a> {
             if act && outcome.offline.is_none() {
                 if status == Status::Conflict
                     && !self.while_playing
+                    && !steams
                     && let Some(here) = here
                     && let [head] = history.heads()[..]
                     && self.is_new_start(key, here, message.as_deref())
@@ -1895,7 +2294,7 @@ impl<'a> Engine<'a> {
                     (Status::LocalNewer, Some(_), head) => {
                         work.push((outcome.games.len(), key, head));
                     }
-                    (Status::CloudNewer, _, Some(head)) if !self.while_playing => {
+                    (Status::CloudNewer, _, Some(head)) if !self.while_playing && !steams => {
                         work.push((outcome.games.len(), key, Some(head)));
                     }
                     _ => {}
@@ -1972,7 +2371,10 @@ impl<'a> Engine<'a> {
                 let (Some(here), Some(history)) = (local.get(&key), histories.get(&key)) else {
                     continue;
                 };
-                if game.status != Status::Synced || here.files.is_empty() {
+                if game.status != Status::Synced
+                    || here.files.is_empty()
+                    || kept_by_steam.contains(&key)
+                {
                     continue;
                 }
                 let [head] = history.heads()[..] else {
@@ -2074,7 +2476,7 @@ impl<'a> Engine<'a> {
         let here = local.remove(&key).ok_or("there is no save in it")?;
         let histories = self.histories();
         let known = histories.get(&key).is_some_and(|history| {
-            let kept = history.kept();
+            let kept = history.kept(&self.pins);
             history.versions.values().any(|v| {
                 kept.contains(v.id.as_str()) && same_files(&fit(&v.files, &here.files), &here.files)
             })
@@ -2083,6 +2485,457 @@ impl<'a> Engine<'a> {
             return Ok(false);
         }
         self.upload(&key, &here, Vec::new()).map(|_| true)
+    }
+
+    /// What is in `newer` that isn't in `older`, file by file, by their
+    /// content. Reads nothing but the lists.
+    pub fn compare(&self, game: &str, system: &str, older: &str, newer: &str) -> Result<Compared> {
+        let histories = self.histories();
+        let history = histories.get(&key(game, system)).ok_or("unknown game")?;
+        let of = |id: &str| {
+            let version = history.versions.get(id).ok_or("unknown version")?;
+            let files: BTreeMap<String, (&str, u64)> = version
+                .files
+                .iter()
+                .map(|f| (f.relative.clone(), (f.hash.as_str(), f.size)))
+                .collect();
+            Ok::<_, String>(files)
+        };
+        let (before, after) = (of(older)?, of(newer)?);
+        let mut out = Compared::default();
+        for (name, (hash, size)) in &after {
+            match before.get(name) {
+                None => out.added.push((name.clone(), *size)),
+                Some((old, _)) if old == hash => out.same += 1,
+                Some((_, old)) => out.changed.push((name.clone(), *old, *size)),
+            }
+        }
+        out.removed = before
+            .iter()
+            .filter(|(name, _)| !after.contains_key(*name))
+            .map(|(name, (_, size))| (name.clone(), *size))
+            .collect();
+        Ok(out)
+    }
+
+    /// What is in a version, and where each of its files would go on this
+    /// device. Writes nothing.
+    pub fn look_into(&self, game: &str, system: &str, id: &str, aim: &Aim) -> Result<Inside> {
+        let key = key(game, system);
+        let histories = self.histories();
+        let version = histories
+            .get(&key)
+            .and_then(|h| h.versions.get(id))
+            .ok_or("no such version")?;
+        let report = scan(self.machine, self.manifest);
+        let mut local = self.local(report.detections, Some(game));
+        let mut inside = self.aimed(&key, local.remove(&key).as_ref(), version, aim)?;
+        inside.running = self.runs(game);
+        for spot in &mut inside.spots {
+            for file in &mut spot.files {
+                file.state = match &file.target {
+                    None => "",
+                    Some(path) if !path.is_file() => "new",
+                    Some(path)
+                        if std::fs::metadata(path).is_ok_and(|m| m.len() == file.size)
+                            && hash_file(path).ok().as_deref() == Some(&file.hash) =>
+                    {
+                        "same"
+                    }
+                    Some(_) => "changed",
+                };
+            }
+        }
+        Ok(inside)
+    }
+
+    fn aimed(
+        &self,
+        key: &str,
+        local: Option<&Local>,
+        version: &Version,
+        aim: &Aim,
+    ) -> Result<Inside> {
+        let (game, system) = key.split_once('/').ok_or("bad key")?;
+        let index = self
+            .index_of(game)
+            .ok_or("this game is not in the manifest")?;
+        for id in aim.ids.values() {
+            if id.len() > 40 || !is_safe_id(id) {
+                return Err("bad-id".into());
+            }
+        }
+        for path in aim.folders.values() {
+            let shared = self
+                .machine
+                .environments
+                .iter()
+                .flat_map(|e| e.places.folders.values())
+                .any(|place| place.starts_with(path));
+            if !path.is_absolute()
+                || !path.is_dir()
+                || path.components().count() < 3
+                || path.components().any(|c| c.as_os_str() == "..")
+                || path.starts_with(&self.folder)
+                || shared
+            {
+                return Err("this folder can't be a save folder".into());
+            }
+        }
+        for name in aim.names.values() {
+            if !is_safe_relative(name) {
+                return Err("file-name".into());
+            }
+        }
+        let steam = self.manifest.games[index].steam.map(|n| n.to_string());
+        let mut here = version.clone();
+        here.files = self.as_here(game, local, version);
+        let environment = self.environment_of(game, system, local);
+        let installs = self.installs_of(game);
+        let base = match installs.as_slice() {
+            [one] => Some(one.dir.as_path()),
+            _ => None,
+        };
+        let known = known_places(local);
+        let mut out = Inside::default();
+        let mut order: Vec<&Place> = Vec::new();
+        for (file, was) in here.files.iter().zip(&version.files) {
+            let at = if let Some(at) = order.iter().position(|p| **p == file.place) {
+                at
+            } else {
+                order.push(&file.place);
+                let at = order.len() - 1;
+                let mut spot = Spot {
+                    at,
+                    place: was.place.portable.clone(),
+                    saved_id: was.place.user_id.clone(),
+                    picked: aim.folders.contains_key(&at),
+                    ..Spot::default()
+                };
+                let found = match (aim.folders.get(&at), &environment) {
+                    (Some(path), _) => Ok(path.clone()),
+                    (None, Err(error)) => Err(Miss::Other(error.clone())),
+                    (None, Ok(environment)) => self.place_here(
+                        (game, index),
+                        &known,
+                        &here,
+                        &file.place,
+                        (environment, base),
+                    ),
+                };
+                match found {
+                    Ok(path) => spot.folder = Some(path),
+                    Err(Miss::Other(error)) => spot.error = Some(error),
+                    // as if its own number were here: the user says which one
+                    // it becomes
+                    Err(Miss::Account(others)) => {
+                        let own = file.place.user_id.clone();
+                        let other = others.first().cloned();
+                        let as_other = other.clone().and_then(|other| {
+                            let place = Place {
+                                portable: file.place.portable.clone(),
+                                user_id: Some(other),
+                            };
+                            let environment = environment.as_ref().ok()?;
+                            self.place_here(
+                                (game, index),
+                                &known,
+                                &here,
+                                &place,
+                                (environment, base),
+                            )
+                            .ok()
+                        });
+                        let own = own.or_else(|| other.clone());
+                        if let (Some(path), Some(own), Some(other)) = (as_other, own, other) {
+                            if !aim.ids.contains_key(&own) {
+                                spot.error = Some("choose-id".into());
+                            }
+                            spot.folder = Some(with_last(&path, &other, &own));
+                        } else {
+                            spot.error = Some("choose-id".into());
+                        }
+                    }
+                }
+                if let Some(folder) = &mut spot.folder {
+                    let start = private_start(folder);
+                    *folder = self.numbers(folder, start, steam.as_deref(), aim, &mut out);
+                }
+                out.spots.push(spot);
+                at
+            };
+            let target = match out.spots[at].folder.clone() {
+                Some(folder) => {
+                    let start = folder.components().count();
+                    // the user picked the folder of a number itself: not one
+                    // number in the other
+                    let relative = aim
+                        .names
+                        .get(&format!("{at}/{}", file.relative))
+                        .unwrap_or(&file.relative);
+                    let below = match relative.split_once('/') {
+                        Some((first, rest))
+                            if out.spots[at].picked
+                                && is_account_id(first)
+                                && folder
+                                    .file_name()
+                                    .is_some_and(|n| is_account_id(&n.to_string_lossy())) =>
+                        {
+                            rest
+                        }
+                        _ => relative.as_str(),
+                    };
+                    let path = below.split('/').fold(folder, |path, part| path.join(part));
+                    let path = self.numbers(&path, start, steam.as_deref(), aim, &mut out);
+                    Some(rename_stem(&path, &aim.ids))
+                }
+                None => None,
+            };
+            out.spots[at].files.push(InsideFile {
+                relative: file.relative.clone(),
+                size: file.size,
+                modified_ms: file.modified_ms,
+                hash: file.hash.clone(),
+                target,
+                state: "",
+                skipped: aim.skip.contains(&format!("{at}/{}", file.relative)),
+            });
+        }
+        let targets: Vec<&PathBuf> = out
+            .spots
+            .iter()
+            .flat_map(|s| s.files.iter().filter(|f| !f.skipped))
+            .filter_map(|f| f.target.as_ref())
+            .collect();
+        if targets.iter().collect::<BTreeSet<_>>().len() != targets.len() {
+            return Err("two-in-one".into());
+        }
+        // what only the other one had would mix two saves
+        let mut remove: BTreeSet<PathBuf> = BTreeSet::new();
+        for root in &out.roots {
+            for file in walkdir::WalkDir::new(root)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.file_type().is_file())
+                .take(5_000)
+            {
+                let below = file.path().strip_prefix(root).unwrap_or(file.path());
+                let kind = classify(&below.to_string_lossy(), Tags::default());
+                if matches!(
+                    kind,
+                    FileKind::Save | FileKind::SaveBackup | FileKind::Unknown
+                ) && !targets.contains(&&file.path().to_path_buf())
+                {
+                    remove.insert(file.into_path());
+                }
+            }
+        }
+        // under another number, or in another folder, this device's own files
+        // aren't touched
+        if aim.folders.is_empty()
+            && aim.ids.iter().all(|(from, to)| from == to)
+            && let Some(local) = local
+        {
+            remove.extend(
+                local
+                    .paths
+                    .values()
+                    .filter(|p| !targets.contains(p))
+                    .cloned(),
+            );
+        }
+        // as a whole it takes the place of what was there; what the user puts
+        // together by hand takes nothing away unless told to
+        if aim.is_empty() || aim.clear {
+            out.remove = remove.into_iter().collect();
+        } else {
+            out.beside = remove.into_iter().collect();
+        }
+        Ok(out)
+    }
+
+    /// The numbers of accounts in a path, from its `start`th part on: each is
+    /// noted with the ones beside it, and written as the user wants it.
+    fn numbers(
+        &self,
+        path: &Path,
+        start: usize,
+        steam: Option<&str>,
+        aim: &Aim,
+        out: &mut Inside,
+    ) -> PathBuf {
+        let mut now = PathBuf::new();
+        let parts: Vec<_> = path.components().collect();
+        for (n, part) in parts.iter().enumerate() {
+            let name = part.as_os_str().to_string_lossy();
+            let is_file = start > 0 && n + 1 == parts.len() && !path.is_dir() && name.contains('.');
+            let is_number = n >= start
+                && !is_file
+                && is_account_id(&name)
+                && !name.starts_with('0')
+                && name.bytes().filter(u8::is_ascii_digit).count() >= 3
+                && steam != Some(&*name);
+            if !is_number {
+                now.push(part);
+                continue;
+            }
+            if !out.ids.iter().any(|one| one.id == name) {
+                out.ids.push(Number {
+                    id: name.to_string(),
+                    to: aim.ids.get(&*name).cloned(),
+                    beside: crate::shift::beside(&now),
+                });
+            }
+            match aim.ids.get(&*name) {
+                Some(new) => {
+                    now.push(new);
+                    if *new != name && !out.roots.contains(&now) {
+                        out.roots.push(now.clone());
+                    }
+                }
+                None => now.push(part),
+            }
+        }
+        now
+    }
+
+    /// A version written where the user says: under another number, or in
+    /// another folder. What lay there goes to a backup that can be taken
+    /// back; the save under the old number stays as it is.
+    pub fn choose_into(&mut self, game: &str, system: &str, id: &str, aim: &Aim) -> Result<()> {
+        if aim.is_empty() {
+            return self.choose(game, system, Some(id));
+        }
+        self.store.pull(VERSIONS, &self.cloud_folder())?;
+        let key = key(game, system);
+        if self.runs(game) {
+            return Err("the game is running".into());
+        }
+        let report = scan(self.machine, self.manifest);
+        let mut local = self.local(report.detections, Some(game));
+        let here = local.remove(&key);
+        let histories = self.histories();
+        let history = histories.get(&key).cloned().unwrap_or_default();
+        let kept = history.kept(&self.pins);
+        let version = history
+            .versions
+            .get(id)
+            .filter(|v| kept.contains(v.id.as_str()))
+            .ok_or("no such version")?
+            .clone();
+        if version.files.is_empty() {
+            return Err("this version has no files".into());
+        }
+        if is_all_junk(&version) {
+            return Err("this version has programs in it and no save".into());
+        }
+        let inside = self.aimed(&key, here.as_ref(), &version, aim)?;
+        if let Some(error) = inside.spots.iter().find_map(|s| s.error.clone()) {
+            return Err(error);
+        }
+        // what is here now goes to the cloud first, so that it can come back
+        if let Some(here) = &here
+            && !here.files.is_empty()
+            && !history.versions.values().any(|v| {
+                kept.contains(v.id.as_str()) && same_files(&fit(&v.files, &here.files), &here.files)
+            })
+        {
+            let base = self.state.base.get(&key).cloned().into_iter().collect();
+            self.upload(&key, here, base)?;
+        }
+        let staging = self.folder.join("inbox");
+        let _ = std::fs::remove_dir_all(&staging);
+        self.fetch(&version, &staging)?;
+        let owner = aim
+            .ids
+            .values()
+            .find(|id| id.len() == 17)
+            .and_then(|id| id.parse::<u64>().ok());
+        let mut files = Vec::new();
+        for (n, file) in inside
+            .spots
+            .iter()
+            .flat_map(|s| &s.files)
+            .filter(|f| !f.skipped)
+            .enumerate()
+        {
+            let target = file.target.clone().ok_or("choose-folder")?;
+            let mut source = staging.join(&file.hash);
+            let mut hash = file.hash.clone();
+            if !aim.ids.is_empty() && crate::inside::may(&file.relative) {
+                let mut bytes = std::fs::read(&source).map_err(|e| e.to_string())?;
+                if crate::inside::owner(&bytes).is_some() {
+                    let owner = owner.ok_or("id-inside: the folder has no account's number")?;
+                    crate::inside::give(&mut bytes, owner)?;
+                    source = staging.join(format!("given-{n}"));
+                    std::fs::write(&source, &bytes).map_err(|e| e.to_string())?;
+                    hash = hash_file(&source).map_err(|e| e.to_string())?;
+                }
+            }
+            files.push(NewFile {
+                target,
+                source,
+                hash,
+                modified_ms: now_ms(),
+            });
+        }
+        if files.is_empty() {
+            return Err("nothing-chosen".into());
+        }
+        let had = files.iter().any(|f| f.target.is_file()) || !inside.remove.is_empty();
+        let backup = self
+            .folder
+            .join("backups")
+            .join(game)
+            .join(format!("{}-into", now_ms()));
+        place::replace(&files, &inside.remove, &backup)?;
+        let _ = std::fs::remove_dir_all(&staging);
+        trace::note(
+            &self.folder,
+            trace::Entry {
+                from: crate::play::shown_name(&version.device_name, "linux"),
+                to: files
+                    .first()
+                    .and_then(|f| f.target.parent())
+                    .map_or_else(String::new, |p| p.display().to_string()),
+                backup: backup
+                    .file_name()
+                    .filter(|_| had)
+                    .map(|n| n.to_string_lossy().to_string()),
+                ..trace::entry(game, &version.title, What::Mapped)
+            },
+        );
+        if aim.once {
+            return Ok(());
+        }
+        if let Some(account) = aim.ids.values().find(|id| is_account(id)) {
+            self.use_account(game, account)?;
+        }
+        if !aim.folders.is_empty() {
+            // no rule names it: from now on the save is looked for there
+            let folders: BTreeSet<PathBuf> = inside
+                .spots
+                .iter()
+                .filter_map(|s| s.folder.clone())
+                .collect();
+            self.state
+                .folders
+                .insert(game.into(), folders.into_iter().collect());
+            self.state.confirmed.insert(game.into());
+            self.state.ignored.remove(game);
+            self.state.suggested.remove(game);
+            self.state.learned.remove(game);
+        }
+        self.state.asked.remove(game);
+        self.state.moved.remove(game);
+        self.state.moved_now.remove(game);
+        self.save_state()?;
+        // the user's choice; without a network it is asked about later
+        if let Err(error) = self.choose(game, system, None) {
+            eprintln!("{game}: {error}");
+        }
+        Ok(())
     }
 
     /// The user's choice: this device's save (`None`) or a version. Every
@@ -2109,7 +2962,7 @@ impl<'a> Engine<'a> {
                 .ok_or("there is no save on this device")?;
             return self.upload(&key, &here, heads).map(|_| ());
         };
-        let kept = history.kept();
+        let kept = history.kept(&self.pins);
         let wanted = history
             .versions
             .get(id)

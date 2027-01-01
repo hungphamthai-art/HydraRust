@@ -27,7 +27,7 @@ jobs:
           components: clippy, rustfmt
       - run: cargo fmt -p hub-discovery -p hub-sync --check
       - run: cargo clippy --no-deps -p hub-discovery -p hub-sync --all-targets -- -D warnings
-      - run: cargo test -p hub-discovery -p hub-sync
+      - run: cargo test -p hub-discovery -p hub-sync -p hub-remote
       - run: cargo build --release -p hub-discovery -p hub-sync
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

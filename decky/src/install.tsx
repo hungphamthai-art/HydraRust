@@ -1,8 +1,12 @@
+import { callable } from "./calls";
+import { writeOptions } from "./launchOptions";
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { DialogButton, Focusable, ModalRoot, Navigation, showModal, staticClasses } from "@decky/ui";
-import { FileSelectionType, addEventListener, callable, openFilePicker, removeEventListener } from "@decky/api";
+import { FileSelectionType, addEventListener, openFilePicker, removeEventListener } from "@decky/api";
 
-import { RUNNER_NAME, notify } from "./data";
+import { RUNNER_NAME, loadDownloads, loadTrophies, notify } from "./data";
+import { catchLive } from "./live";
+import { learnTrophies } from "./trophies";
 import { shortcutOf } from "./kit";
 import { explain, say, size } from "./shared";
 
@@ -21,7 +25,6 @@ interface Plan {
   installer?: string;
   program?: string;
   programs?: string[];
-  cleaned?: boolean;
   error?: string;
 }
 interface Job extends StoreGame {
@@ -95,7 +98,7 @@ async function useProton(id: number): Promise<void> {
 const QUIET = "/SUPPRESSMSGBOXES";
 
 /** The game's place in Steam, made when there is none; it runs `program`. */
-async function shortcut(name: string, program: string, known?: number, options?: string): Promise<number> {
+export async function shortcut(name: string, program: string, known?: number, options?: string): Promise<number> {
   const { Apps } = steam();
   let id = known ?? shortcutOf(name);
   if (!id) {
@@ -110,10 +113,7 @@ async function shortcut(name: string, program: string, known?: number, options?:
   // a game never starts with what its installer was told
   const before: string = (window as any).appDetailsStore?.GetAppDetails?.(id)?.strLaunchOptions ?? "";
   const stale = before.includes(QUIET) || jobs().some((one) => one.app === id && one.to);
-  if (options !== undefined || stale) {
-    Apps.SetAppLaunchOptions(id, options ?? "");
-    Apps.SetShortcutLaunchOptions?.(id, options ?? "");
-  }
+  if (options !== undefined || stale) await writeOptions(id, options ?? "");
   await wait(500);
   return id;
 }
@@ -126,7 +126,6 @@ async function addPictures(id: number, number: number): Promise<void> {
   }
 }
 
-const playing = () => !!(window as any).SteamUIStore?.MainRunningApp;
 
 // ---- the steps
 
@@ -143,36 +142,64 @@ export interface Extra {
   /** "": without Proton. */
   proton?: string;
   options?: string;
+  /** Its pictures stay as they are. */
+  keep?: boolean;
 }
 
 const inSteam = (id: number) => !!(window as any).appStore?.GetAppOverviewByAppID?.(id);
 /** The shortcut that runs this very file. */
-async function sameProgram(program: string): Promise<number | undefined> {
+export async function sameProgram(program: string): Promise<number | undefined> {
   const answer = await ask("shortcuts", { path: program }).catch(() => undefined);
   const runner = shortcutOf(RUNNER_NAME);
   return (answer?.shortcuts ?? []).map((one: { id: number }) => one.id).find((id: number) => id !== runner && inSteam(id));
 }
 
-/** The game is there: Steam starts it from now on, and what it came in goes. */
-export async function addGame(game: StoreGame, program: string, more?: Extra): Promise<void> {
+/** Keep the downloaded files until the user chooses to remove them. */
+export async function addGame(game: StoreGame, program: string, more?: Extra): Promise<number> {
   // one game, one place in Steam: also when it has another name there
   const known = more?.id ?? placeOf(game) ?? shortcutOf(game.title) ?? (await sameProgram(program));
   const id = await shortcut(game.title, program, known, more?.options);
   if (known && more) steam().Apps.SetShortcutName(id, game.title);
   if (more?.proton !== undefined) steam().Apps.SpecifyCompatTool(id, more.proton);
-  if (game.shop === "steam") await addPictures(id, Number(game.objectId));
-  if (game.shop === OWN) {
-    notify("done", game.title, "Đã lưu vào Steam, chơi được rồi.", game.title);
-    return;
+  if (game.shop === "steam") {
+    // pictures the user gave it stay
+    if (!known || !more?.keep) await addPictures(id, Number(game.objectId));
+    // its achievements are there before it is played
+    learnTrophies(game.title, Number(game.objectId)).then(loadTrophies).catch(() => undefined);
   }
-  setJobs(jobs().filter((one) => one.objectId !== game.objectId));
-  const cleaned: Plan = await ask("clean", game).catch((error) => ({ error: String(error) }));
-  notify(
-    "done",
-    game.title,
-    cleaned?.cleaned ? "Đã cài và thêm vào Steam. File cài đã xóa." : "Đã thêm vào Steam, chơi được rồi.",
-    game.title,
-  );
+  setTimeout(catchLive, 3000);
+  loadDownloads();
+  if (game.shop === OWN) {
+    notify("done", game.title, "Đã thêm vào Steam, sẵn sàng chơi.", game.title, { sort: "added", text: "Đã thêm vào Steam" });
+    return id;
+  }
+  setJobs(jobs().filter((one) => one.objectId !== game.objectId || one.shop !== game.shop));
+  notify("done", game.title, "Đã thêm vào Steam, sẵn sàng chơi.", game.title, { sort: "added", text: "Đã thêm vào Steam", steam: Number(game.objectId) });
+  return id;
+}
+
+/** Another program for a shortcut; all else of it stays. */
+export async function changeExe(id: number, program: string): Promise<boolean> {
+  const { Apps } = steam();
+  Apps.SetShortcutExe(id, quoted(program));
+  Apps.SetShortcutStartDir(id, quoted(folder(program)));
+  for (let n = 0; n < 12; n++) {
+    await wait(250);
+    const now = (window as any).appDetailsStore?.GetAppDetails?.(id)?.strShortcutExe ?? "";
+    if (String(now).replace(/"/g, "") === program) return true;
+  }
+  return false;
+}
+
+/** One press from a finished download to a game in Steam. */
+export async function useProgram(game: StoreGame, program: string): Promise<void> {
+  const answer = await ask("choose", { shop: game.shop, objectId: game.objectId, title: game.title, program });
+  if (answer?.error) throw new Error(answer.error);
+  const id = await addGame(game, program, { keep: true });
+  // what Steam says counts, not that it was asked
+  for (let n = 0; n < 20 && !inSteam(id); n++) await wait(250);
+  if (!inSteam(id)) throw new Error("steam-slow");
+  await ask("offer-again", game).catch(() => undefined);
 }
 
 /** A long list goes along with what the stick or the D-pad is on. */
@@ -202,7 +229,7 @@ async function runInstaller(game: StoreGame, installer: string, alone?: { to: st
   say(
     game.title,
     alone
-      ? "Đang tự cài. Bạn không cần bấm gì, xong app sẽ báo."
+      ? "Đang cài đặt tự động. Sẽ có thông báo khi hoàn tất."
       : "Giữ nút Steam (hoặc PS, Xbox): cần phải là chuột, R2 là bấm, thêm X hoặc ô vuông là bàn phím.",
   );
 }
@@ -286,6 +313,12 @@ export function playShortcut(id: number): void {
   steam().Apps.RunGame(gameId(id), "", -1, 100);
 }
 
+/** One that Steam has itself. */
+export function playSteams(app: number): void {
+  Navigation.CloseSideMenus();
+  steam().Apps.RunGame(String(app), "", -1, 100);
+}
+
 export const openInstaller = (game: StoreGame, installer: string) =>
   showModal(<Setup game={game} installer={installer} />);
 
@@ -305,7 +338,7 @@ export async function install(game: StoreGame): Promise<void> {
       return;
     }
     if (plan.program) {
-      await addGame(game, plan.program);
+      pick(game, [plan.program]);
       return;
     }
     if (!plan.installer) {
@@ -325,7 +358,7 @@ export async function finish(job: Job): Promise<void> {
   if (answer.error) {
     notify("warn", job.title, explain(answer.error));
   } else if (answer.program) {
-    await addGame(job, answer.program);
+    pick(job, [answer.program]);
   } else if (answer.programs?.length) {
     pick(job, answer.programs);
   } else {
@@ -333,8 +366,8 @@ export async function finish(job: Job): Promise<void> {
       "warn",
       job.title,
       job.to
-        ? "Trình cài không tự cài được. Mở Tải game, bấm Cài rồi chọn Mở trình cài."
-        : "Chưa thấy game được cài. Nếu lỡ thoát trình cài, mở Tải game rồi bấm Cài.",
+        ? "Trình cài không tự cài được. Trong Tải xuống, chọn Cài đặt rồi Mở trình cài."
+        : "Chưa thấy game được cài. Mở Tải xuống và chọn Cài đặt để thử lại.",
     );
   }
 }
@@ -362,21 +395,30 @@ export function startInstalls(): () => void {
       setTimeout(() => finish(job).finally(() => busy.delete(id)), 2500);
     },
   );
+  // each finished download is told of once, also after the plugin was loaded
+  // again; nothing opens by itself: two may end together
+  const TOLD = "gamehub-downloads-told";
+  const told = (): string[] => {
+    try {
+      return JSON.parse(localStorage.getItem(TOLD) ?? "[]");
+    } catch {
+      return [];
+    }
+  };
   const ready = async (key: string) => {
-    const list: (StoreGame & { step: string })[] = await ask("downloads", {}).catch(() => []);
+    const list: (StoreGame & { step: string; task: string; error?: string | null })[] = await ask("downloads", {}).catch(() => []);
     const game = Array.isArray(list) && list.find((one) => `${one.shop}:${one.objectId}` === key);
-    if (!game || game.step !== "done" || jobOf(game)) return;
-    // nothing jumps in front of a game
-    if (playing()) notify("done", game.title, "Tải xong. Mở Tải game để cài.", game.title);
-    else await install(game);
+    if (!game || game.step !== "done" || game.error || jobOf(game) || told().includes(game.task)) return;
+    localStorage.setItem(TOLD, JSON.stringify([game.task, ...told()].slice(0, 60)));
+    notify("done", game.title, "Đã tải xong. Mở Tải xuống, mục Xong để chọn file chạy.", game.title, { sort: "download", text: "Đã tải xong", more: "Mở Tải xuống để chọn EXE" });
   };
   const said = addEventListener<[Said]>("store", (one) => {
     if (one.event === "unpacked" && one.game) ready(one.game);
     // without an archive nothing is unpacked
     if (one.event === "downloaded" && one.game) setTimeout(() => ready(one.game!), 6000);
-    if (one.event === "failed") notify("warn", "Tải game", explain(one.error ?? ""));
+    if (one.event === "failed") notify("warn", "Tải xuống", explain(one.error ?? ""), undefined, { sort: "download" });
     if (one.event === "setup") {
-      notify("done", "Tải game", `Đã nhận từ ${one.device}: ${one.sources} nguồn tải, ${one.games} game.`);
+      notify("done", "Nguồn tải", `Đã nhận từ ${one.device}: ${one.sources} nguồn tải, ${one.games} game.`);
     }
   });
   return () => {

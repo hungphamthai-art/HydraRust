@@ -1,16 +1,18 @@
-import { addEventListener, callable, removeEventListener } from "@decky/api";
+import { addEventListener, removeEventListener } from "@decky/api";
 import { useEffect, useReducer } from "react";
-import { LuCheck, LuScanLine } from "react-icons/lu";
+import { LuRefreshCw } from "react-icons/lu";
 
-import { loadPlay, loadSaves, loadSupport, loadTrophies, notify, state } from "./data";
-import { AMBER, Button, Card, GREEN, Head, Meter, SUB, Text, grow, line } from "./kit";
+import { callable } from "./calls";
+import { loadPlay, loadSaves, loadSupport, loadTrophies, notify } from "./data";
+import { AMBER, Button, Card, Meter, SUB, Text, line } from "./kit";
 import { ago, explain } from "./shared";
 import { steamTrophies } from "./steamtrophies";
 
-/** One button that looks at everything again, on every device, and makes the
- * report Claude writes achievements from. */
+/** Looks at everything again, on every device, and makes the report Claude
+ * writes achievements from. What it does is said all the while: some steps
+ * take a minute. */
 
-type Step = "games" | "packs" | "lists" | "reading" | "saves" | "sending" | "done";
+type Step = "steam" | "games" | "packs" | "lists" | "reading" | "saves" | "sending" | "done";
 export interface Scan {
   step: Step;
   title: string;
@@ -26,12 +28,13 @@ export interface Scan {
   error: string | null;
 }
 const STEPS: [Step, string][] = [
-  ["games", "Tìm game và save"],
-  ["packs", "Lấy bộ thành tựu mới"],
-  ["lists", "Lấy danh sách của Steam"],
-  ["reading", "Đọc thành tựu đã đạt"],
-  ["saves", "Xem save từng game"],
-  ["sending", "Gửi báo cáo lên Drive"],
+  ["steam", "Hỏi Steam"],
+  ["games", "Đồng bộ save"],
+  ["packs", "Tải bộ thành tựu"],
+  ["lists", "Lấy danh sách và ảnh"],
+  ["reading", "Đọc thành tựu"],
+  ["saves", "Đọc save"],
+  ["sending", "Lưu lên Drive"],
 ];
 
 const start = callable<[], { error?: string }>("scan_all");
@@ -61,7 +64,7 @@ export function startScans(): () => void {
     tell();
     if (running) return;
     await Promise.all([loadSaves(), loadPlay(), loadTrophies(), loadSupport()]);
-    notify("done", "Đã quét xong", `${one.games} game, ${one.reached} thành tựu.`, undefined, false);
+    notify("done", "Đã cập nhật thành tựu", `${one.games} game, ${one.reached} thành tựu.`, undefined, false);
   });
   return () => removeEventListener("scan", heard);
 }
@@ -69,10 +72,17 @@ export function startScans(): () => void {
 export async function scanAll(): Promise<void> {
   if (running) return;
   running = true;
-  now = { step: "games", title: "", done: 0, total: 0, atMs: 0, games: 0, saves: 0, reached: 0, fresh: 0, unread: 0, sent: false, error: null };
+  now = { step: "steam", title: "", done: 0, total: 0, atMs: 0, games: 0, saves: 0, reached: 0, fresh: 0, unread: 0, sent: false, error: null };
   tell();
   // what Steam itself knows, first: only this page can ask it
-  await Promise.race([steamTrophies(undefined, true), new Promise((done) => setTimeout(done, 20000))]);
+  const told = (title: string, done: number, total: number) => {
+    if (now?.step !== "steam") return;
+    now = { ...now, title, done, total };
+    tell();
+  };
+  await Promise.race([steamTrophies(undefined, true, told).catch(()=>undefined), new Promise((done) => setTimeout(done, 20000))]);
+  now = { ...now, step: "games", title: "", done: 0, total: 0 };
+  tell();
   const answer = await start().catch((error) => ({ error: String(error) }));
   if (answer?.error) {
     running = false;
@@ -81,7 +91,7 @@ export async function scanAll(): Promise<void> {
   }
 }
 
-export function ScanCard() {
+function useScan(): void {
   const [, again] = useReducer((count: number) => count + 1, 0);
   useEffect(() => {
     pages.add(again);
@@ -89,34 +99,60 @@ export function ScanCard() {
       pages.delete(again);
     };
   }, []);
-  const at = STEPS.findIndex(([step]) => step === now?.step);
+}
+
+/** How far the whole of it is: every step counts the same. */
+const partOf = (scan: Scan) => {
+  const at = Math.max(0, STEPS.findIndex(([step]) => step === scan.step));
+  return (at + (scan.total > 0 ? scan.done / scan.total : 0.15)) / STEPS.length;
+};
+const wordsOf = (scan: Scan) =>
+  [
+    STEPS.find(([step]) => step === scan.step)?.[1] ?? "Đang chuẩn bị",
+    scan.total > 0 ? `${Math.min(scan.done + 1, scan.total)}/${scan.total}` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+/** One quiet line, only while it goes on. */
+export function ScanLine() {
+  useScan();
+  if (!running || !now) return null;
+  return (
+    <div style={{ margin: "0 2px" }}>
+      <div style={{ ...line, justifyContent: "space-between", marginBottom: "5px" }}>
+        <Text size={12} color="#c3c9d6">
+          {wordsOf(now)}
+        </Text>
+        <Text size={11} color={SUB}>
+          {now.title}
+        </Text>
+      </div>
+      <Meter part={partOf(now)} />
+    </div>
+  );
+}
+
+/** The button for it, wherever it is wanted. */
+export function ScanButton() {
+  useScan();
+  return (
+    <Button main disabled={running} icon={<LuRefreshCw className={running ? "gamehub-spin" : undefined} />} open={scanAll}>
+      {running ? "Đang quét" : "Quét toàn bộ"}
+    </Button>
+  );
+}
+
+export function ScanCard() {
+  useScan();
   return (
     <>
-      <Button main disabled={running} icon={<LuScanLine />} open={scanAll}>
+      <Button main disabled={running} icon={<LuRefreshCw className={running ? "gamehub-spin" : undefined} />} open={scanAll}>
         {running ? "Đang quét" : "Quét toàn bộ"}
       </Button>
       {running && now && (
-        <Card style={{ display: "flex", flexDirection: "column", gap: "7px" }}>
-          {STEPS.map(([step, name], i) => (
-            <div key={step} style={{ ...line, gap: "8px", opacity: i > at ? 0.45 : 1 }}>
-              <div style={{ width: "14px", flex: "none", color: GREEN }}>{i < at && <LuCheck size={14} />}</div>
-              <div style={grow}>
-                <Text size={12} bold={i === at}>
-                  {name}
-                </Text>
-                {i === at && now?.step === "saves" && now.total > 0 && (
-                  <>
-                    <Text size={11} color={SUB}>
-                      {now.done + 1} trên {now.total}, {now.title}
-                    </Text>
-                    <div style={{ marginTop: "4px" }}>
-                      <Meter part={now.done / now.total} />
-                    </div>
-                  </>
-                )}
-              </div>
-            </div>
-          ))}
+        <Card>
+          <ScanLine />
         </Card>
       )}
       {!running && now?.error && (
@@ -124,28 +160,11 @@ export function ScanCard() {
           {explain(now.error)}
         </Text>
       )}
-      {!running && !!now?.atMs && (
-        <>
-          <Head right={ago(now.atMs)}>Lần quét gần nhất</Head>
-          <Card>
-            <Text size={13} bold wrap>
-              {now.games} game, {now.reached} thành tựu đã đạt{now.fresh ? `, ${now.fresh} mới` : ""}
-            </Text>
-            <Text size={12} color={SUB} wrap>
-              {now.sent
-                ? "Báo cáo đã lên Drive. Mở Game Hub trên PC rồi nhắn Claude “quét xong” để soạn thành tựu cho game còn thiếu."
-                : state.about?.connected
-                  ? "Báo cáo chưa gửi được lên Drive, app gửi lại khi có mạng."
-                  : "Chưa kết nối Google Drive nên báo cáo còn trên máy này."}
-            </Text>
-          </Card>
-        </>
-      )}
-      {!running && !now?.atMs && (
-        <Text size={11} color={SUB} wrap>
-          Tìm lại game, save, giờ chơi và thành tựu của Steam, Hydra và mọi nguồn khác trên cả hai máy.
-        </Text>
-      )}
+      <Text size={11} color={SUB} wrap>
+        {!running && now?.atMs
+          ? `Lần gần nhất: ${ago(now.atMs)}, ${now.games} game, ${now.reached} thành tựu.${now.sent ? " Đã lưu lên Drive." : ""}`
+          : "Xem lại mọi game, save và giờ chơi trên cả hai máy."}
+      </Text>
     </>
   );
 }

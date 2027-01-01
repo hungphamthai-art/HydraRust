@@ -2,6 +2,7 @@
 //! games. The plugin has no window of ours to open: [`service`] answers it.
 
 pub mod files;
+pub mod identity;
 pub mod programs;
 pub mod service;
 pub mod setup;

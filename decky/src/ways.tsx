@@ -15,12 +15,12 @@ const PC: Way = {
   text: "Trên PC app nhận được thành tựu của game này, rồi đưa sang đây.",
 };
 const OWN: Way = {
-  title: "Nhờ Claude soạn từ save",
-  text: "Bấm Quét toàn bộ ở mục Thành tựu, rồi nhắn Claude “quét xong”. Save nào đọc được thì thành tựu tự mở khóa từ đó.",
+  title: "Kiểm tra tiến trình cũ",
+  text: "Quét lại trên máy sau khi lưu game. Chỉ những mã đã mở hoặc điều kiện đọc được từ save mới được tính.",
 };
 const OTHER: Way = {
-  title: "Dùng bản game khác",
-  text: "Bản có file steam_emu.ini hoặc thư mục steam_settings thường ghi thành tựu ra file. Mua trên Steam thì Steam ghi hết.",
+  title: "Kiểm tra sau một lần chơi",
+  text: "So sánh lần ghi ở bảng Proton trước và sau khi chơi. Nếu game chỉ báo trên máy chủ, dữ liệu cũ có thể không khôi phục được.",
 };
 
 export function waysOf(game: Whole, support?: Support): Way[] {

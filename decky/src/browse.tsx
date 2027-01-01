@@ -1,3 +1,4 @@
+import { backPath } from "./detect";
 import { DialogButton, Focusable, ModalRoot, TextField, showModal, staticClasses } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 import { LuCornerLeftUp, LuFile, LuFolder, LuFolderPlus, LuHardDrive } from "react-icons/lu";
@@ -5,7 +6,7 @@ import { LuCornerLeftUp, LuFile, LuFolder, LuFolderPlus, LuHardDrive } from "rea
 import { Rows, ask } from "./install";
 import { GREEN, GREY, explain, size } from "./shared";
 
-/** Choosing a folder or a file with the pad: A opens, B closes, and the
+/** Choosing a folder or a file with the pad: A opens, B goes up, and the
  * button on top takes the folder that is open. */
 
 export interface Entry {
@@ -25,6 +26,7 @@ export interface Root {
   name: string;
   path: string;
   free: number | null;
+  total?: number | null;
 }
 
 export async function get<T>(what: string, details: object = {}): Promise<T> {
@@ -53,7 +55,8 @@ function Browser(props: {
   const [problem, setProblem] = useState("");
   const [naming, setNaming] = useState<string>();
   const asked = useRef(0);
-  const look = (next?: string) => {
+  /** `climb`: when that folder is gone, the next one above it that is there. */
+  const look = (next?: string, climb = false) => {
     const now = ++asked.current;
     setPath(next);
     setFolder(undefined);
@@ -61,12 +64,19 @@ function Browser(props: {
     if (!next) return;
     get<Folder>("list", { path: next }).then(
       (answer) => now === asked.current && setFolder(answer),
-      (error) => now === asked.current && setProblem(why(error)),
+      (error) => {
+        if (now !== asked.current) return;
+        const above = next.slice(0, next.lastIndexOf("/"));
+        if (climb && /file-gone/.test(String(error?.message ?? error)) && above.length > 1) return look(above, true);
+        // nowhere to stand: back to the drives
+        if (climb) look();
+        setProblem(why(error));
+      },
     );
   };
   useEffect(() => {
     get<{ roots: Root[] }>("places").then((answer) => setRoots(answer.roots), (error) => setProblem(why(error)));
-    look(props.start);
+    look(props.start, true);
   }, []);
   const take = (one: string) => {
     props.closeModal?.();
@@ -83,14 +93,51 @@ function Browser(props: {
       setProblem(why(error));
     }
   };
+  const [scan, setScan] = useState<string[]>();
+  const [searching, setSearching] = useState(false);
+  const back = () => {
+    if (naming !== undefined) return setNaming(undefined);
+    if (searching || scan) {
+      ++asked.current;
+      setSearching(false);
+      setScan(undefined);
+      setProblem("");
+      return;
+    }
+    if (!path) return props.closeModal?.();
+    look(backPath(path, roots.map(r => r.path), folder?.up));
+  };
+  const search = async () => {
+    if (!path || searching) return;
+    const now = ++asked.current;
+    setSearching(true);
+    setProblem("");
+    try {
+      const result = await get<{programs: {path:string; role:string}[]}>("programs", {path, title:nameOf(path)});
+      if (now !== asked.current) return;
+      setScan(result.programs.filter(p => /[.]exe$/i.test(p.path) && ["game","launcher"].includes(p.role)).map(p => p.path));
+    } catch (error) {
+      if (now === asked.current) setProblem(why(error));
+    } finally {
+      if (now === asked.current) setSearching(false);
+    }
+  };
   const entries = (folder?.entries ?? []).filter((one) => one.dir || props.files);
   return (
-    <ModalRoot closeModal={props.closeModal}>
+    <ModalRoot closeModal={back} onEscKeypress={back}>
+      <Focusable onCancelButton={e => { e.stopPropagation(); e.preventDefault(); if (!e.detail.is_repeat) back(); }}>
       <div className={staticClasses.Title}>{props.title}</div>
-      <div style={{ fontSize: "12px", opacity: 0.75, margin: "4px 0 8px", overflowWrap: "anywhere" }}>
-        {problem || path || "Chọn ổ đĩa"}
+      <div style={{ fontSize: "12px", opacity: 0.85, margin: "4px 0 8px", overflowWrap: "anywhere" }}>
+        {path || "Chọn ổ đĩa"}
+        {problem && <div style={{ color: "#ffb84d" }}>{problem}</div>}
       </div>
-      {naming !== undefined ? (
+      {searching || scan ? (
+        <Rows>
+          <DialogButton onClick={back}>Quay lại thư mục</DialogButton>
+          {searching ? "Đang quét file .exe…" : !scan?.length ? "Không thấy file game. Bạn có thể chọn thủ công." :
+            scan.map(file => <DialogButton style={{whiteSpace:"normal",overflowWrap:"anywhere"}} key={file} onClick={() => take(file)}>{file.slice((path?.length ?? 0)+1)}</DialogButton>)}
+        </Rows>
+      ) : naming !== undefined ? (
         <>
           <TextField label="Tên thư mục mới" value={naming} focusOnMount onChange={(event) => setNaming(event.target.value)} />
           <Focusable style={{ display: "flex", gap: "8px", marginTop: "10px" }}>
@@ -101,10 +148,14 @@ function Browser(props: {
       ) : (
         <>
           {path && (
-            <Focusable style={{ display: "flex", gap: "8px", marginBottom: "8px" }}>
+            <Focusable flow-children="grid" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))", gap: "8px", marginBottom: "8px" }}>
+              {props.files && <DialogButton disabled={!folder} style={{minWidth:0}} onClick={search}>Quét .exe</DialogButton>}
               {!props.files && <DialogButton onClick={() => take(path)}>{props.button}</DialogButton>}
-              <DialogButton style={{ minWidth: 0 }} onClick={() => look(folder?.up ?? undefined)}>
+              <DialogButton style={{ minWidth: 0 }} onClick={back}>
                 <LuCornerLeftUp /> Lên trên
+              </DialogButton>
+              <DialogButton style={{ minWidth: 0 }} onClick={() => look()}>
+                <LuHardDrive /> Ổ đĩa
               </DialogButton>
               {!props.files && (
                 <DialogButton style={{ minWidth: 0 }} onClick={() => setNaming("")}>
@@ -134,7 +185,7 @@ function Browser(props: {
           </Rows>
         </>
       )}
-    </ModalRoot>
+    </Focusable></ModalRoot>
   );
 }
 

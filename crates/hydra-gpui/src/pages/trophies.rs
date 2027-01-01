@@ -18,7 +18,6 @@ use gpui::{
 
 use crate::app::{tr, tr_with};
 use crate::assets::icon;
-use crate::components::modal::{self, Confirm};
 use crate::components::segmented::segmented;
 use crate::components::{ButtonTheme, ScrollArea, button, toast};
 use crate::nav::NavEvent;
@@ -151,39 +150,19 @@ fn is_rare(trophy: &Trophy) -> bool {
     }
 }
 
-fn mark(game: &GameTrophies, trophy: &Trophy, cx: &mut App) {
-    let done = trophy.unlock.is_none();
-    let (title, steam, name) = (
-        game.title.clone(),
-        game.steam,
-        trophy.definition.name.clone(),
-    );
-    modal::confirm(
-        Confirm::new(
-            trophy.definition.title.clone().into(),
-            t("mark_description"),
-            t(if done { "mark" } else { "unmark" }),
-            t("cancel"),
-            false,
-            move |_, _| {
-                let (title, name) = (title.clone(), name.clone());
-                std::thread::spawn(move || {
-                    let Some(folder) = hub_sync::folder() else {
-                        return;
-                    };
-                    let answer = trophies::mark(&folder, &title, steam, &name, done);
-                    ui_thread::invoke(move |cx| {
-                        if let Err(error) = answer {
-                            toast::error(error, cx);
-                        }
-                        changed(cx);
-                    });
-                    hub_sync::sync_history();
-                });
-            },
-        ),
-        cx,
-    );
+/// Whether this copy of the game writes its achievements down. Sure is only
+/// one that came; the rest is what its files let expect.
+fn copy_says(game: &GameTrophies, checks: &[Check]) -> (&'static str, u32) {
+    let came = game.trophies.iter().any(|one| {
+        one.way == Way::Keeper && matches!(&one.unlock, Some(u) if u.how == How::Detected)
+    });
+    if came {
+        ("copy_yes", theme::SUCCESS)
+    } else if checks.iter().any(|one| one.sign == Sign::Bad) {
+        ("copy_no", theme::WARNING)
+    } else {
+        ("copy_likely", theme::BODY)
+    }
 }
 
 impl TrophiesPage {
@@ -326,6 +305,16 @@ impl TrophiesPage {
                     })),
             ),
         );
+        if let Some((_, checks)) = shown {
+            let (key, color) = copy_says(game, checks);
+            out = out.child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(hex(color))
+                    .child(t(key)),
+            );
+        }
         for check in shown.map(|(_, c)| c.as_slice()).unwrap_or_default() {
             let color = match check.sign {
                 Sign::Good => theme::SUCCESS,
@@ -672,8 +661,8 @@ impl TrophiesPage {
             out = out.child(div().text_color(hex(theme::BODY)).child(t("none_here")));
         }
         let count = list.len();
-        for (i, trophy) in list.into_iter().take(self.shown).enumerate() {
-            out = out.child(self.trophy(i, game, trophy, cx));
+        for trophy in list.into_iter().take(self.shown) {
+            out = out.child(self.trophy(game, trophy, cx));
         }
         if !game.ways.is_empty() {
             out = out.child(heading(t("ways")));
@@ -715,7 +704,6 @@ impl TrophiesPage {
 
     fn trophy(
         &mut self,
-        index: usize,
         game: &GameTrophies,
         trophy: &Trophy,
         cx: &mut Context<Self>,
@@ -741,28 +729,19 @@ impl TrophiesPage {
             about.description.clone().into()
         };
         let when = trophy.unlock.as_ref().map(|unlock| {
-            let day = Local
+            Local
                 .timestamp_millis_opt(unlock.at_ms as i64)
                 .single()
                 .filter(|_| unlock.at_ms > 0)
                 .map_or_else(
                     || t("no_date").to_string(),
-                    |d| d.format("%d/%m/%Y").to_string(),
-                );
-            let how = match unlock.how {
-                How::Manual => t("by_hand").to_string(),
-                How::Detected => {
-                    with("from_file", &[("file", unlock.proof.clone().into())]).to_string()
-                }
-            };
-            format!("{day}, {how}, {}", trophy.device)
+                    |d| d.format("%d/%m").to_string(),
+                )
         });
-        let own = !matches!(&trophy.unlock, Some(u) if u.how == How::Detected);
         let far = trophy
             .have
             .zip(trophy.need)
             .filter(|(_, need)| !reached && !secret && *need > 1.);
-        let (marked_game, marked) = (game.clone(), trophy.clone());
         row()
             .child(art)
             .child(
@@ -785,9 +764,6 @@ impl TrophiesPage {
                             .child(div().w(px(180.)).child(meter((have / need) as f32)))
                             .child(small(format!("{} / {need}", have.floor())))
                     }))
-                    .when(!reached && trophy.way == Way::Hand, |d| {
-                        d.child(small(t("by_hand_only")))
-                    })
                     .children(when.map(|w| small(w).text_color(hex(theme::SUCCESS)).truncate())),
             )
             .children(about.percent.map(|percent| {
@@ -800,13 +776,6 @@ impl TrophiesPage {
                     .child(small(t(key)).text_color(hex(color)))
                     .child(small(format!("{percent:.1}%")))
             }))
-            .when(own, |d| {
-                d.child(
-                    button(("trophies-mark", index), ButtonTheme::Outline)
-                        .label(t(if reached { "unmark" } else { "mark" }))
-                        .on_click(move |_, _, cx| mark(&marked_game, &marked, cx)),
-                )
-            })
             .into_any_element()
     }
 }

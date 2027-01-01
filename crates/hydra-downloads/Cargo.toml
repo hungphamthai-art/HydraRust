@@ -36,6 +36,7 @@ rquickjs = "0.14"
 ua_generator = { version = "0.5.91", default-features = false }
 
 [dev-dependencies]
+tempfile = "3"
 rustls.workspace = true
 
 [target.'cfg(windows)'.dependencies]

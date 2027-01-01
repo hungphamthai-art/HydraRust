@@ -67,7 +67,7 @@ pub struct Machine {
 }
 
 /// Every `"…"` token, with `\\` and `\"` undone.
-fn vdf_tokens(text: &str) -> Vec<String> {
+pub fn vdf_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
@@ -258,6 +258,16 @@ pub fn install_root(executable: &Path, names: &[String]) -> Option<PathBuf> {
     if let Some(root) = named {
         return Some(root.to_path_buf());
     }
+    // Unreal: its `Engine` folder lies beside the game's own, at the top
+    if let Some(top) = executable
+        .ancestors()
+        .skip(1)
+        .take(6)
+        .take_while(|a| a.components().count() > 3 && !is_shared(a))
+        .find(|a| a.join("Engine/Binaries").is_dir())
+    {
+        return Some(top.to_path_buf());
+    }
     let mut root = executable.parent()?;
     while folder(root).is_some_and(|f| INNER.contains(&f.as_str())) {
         // a drive or the home folder is never a game's
@@ -267,6 +277,31 @@ pub fn install_root(executable: &Path, names: &[String]) -> Option<PathBuf> {
         }
     }
     Some(root.to_path_buf())
+}
+
+/// The install folder of a game's executable, by what is known of the game:
+/// where a folder lies that its saves are said to be in, else as above. An
+/// executable may lie anywhere below: `PBZ/platform/steam/PBZ.exe` belongs to
+/// `PBZ`, where `ProjectPBZ/Saved` is.
+pub fn root_of(executable: &Path, game: Option<&Game>) -> Option<PathBuf> {
+    let Some(game) = game else {
+        return install_root(executable, &[]);
+    };
+    let firsts: Vec<&str> = game
+        .rules
+        .iter()
+        .filter_map(|r| r.template.strip_prefix("<base>/")?.split('/').next())
+        .filter(|f| !f.contains(['<', '*', '?', '[']))
+        .collect();
+    executable
+        .ancestors()
+        .skip(1)
+        .take(7)
+        // a drive or the home folder is never a game's
+        .take_while(|a| a.components().count() > 3)
+        .find(|a| firsts.iter().any(|f| a.join(f).is_dir()))
+        .map(Path::to_path_buf)
+        .or_else(|| install_root(executable, &game.install_dirs))
 }
 
 /// Folders that hold more than one game's files.
@@ -348,7 +383,7 @@ impl Machine {
             let root = game
                 .executable
                 .as_deref()
-                .and_then(|e| install_root(e, &manifest.games[at].install_dirs))
+                .and_then(|e| root_of(e, Some(&manifest.games[at])))
                 .filter(|r| r.is_dir());
             if let Some(dir) = root
                 && !self
@@ -410,7 +445,7 @@ impl Machine {
                 .lines()
                 .next()
                 .map(|exe| PathBuf::from(exe.trim_matches('"')))
-                .and_then(|exe| install_root(&exe, &[]))
+                .and_then(|exe| root_of(&exe, known.map(|at| &manifest.games[at])))
                 .filter(|d| d.is_dir() && d.components().count() > 3)
                 // no folder of its own: still a game the user has
                 .unwrap_or_else(|| prefix.join("drive_c").join(NO_FOLDER));

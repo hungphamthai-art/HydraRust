@@ -15,6 +15,9 @@ pub enum FileKind {
     Log,
     CrashDump,
     Temp,
+    /// A program or a library: part of a game, of Proton or of Steam, and
+    /// never a save. Not disposable either: nothing here may delete it.
+    Program,
     Unknown,
 }
 
@@ -32,6 +35,32 @@ impl FileKind {
             Self::Cache | Self::ShaderCache | Self::Log | Self::CrashDump | Self::Temp
         )
     }
+}
+
+/// `steam.dll`, `libfoo.so.6`; `file` in lowercase.
+fn is_program(file: &str) -> bool {
+    const PROGRAMS: &[&str] = &["exe", "dll", "so", "sys", "drv", "ocx", "asi"];
+    let Some((stem, extension)) = file.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    if PROGRAMS.contains(&extension) {
+        return true;
+    }
+    // `libfoo.so.6`, `libfoo.so.1.2.3`
+    let mut rest = file;
+    while let Some((before, last)) = rest.rsplit_once('.') {
+        if last == "so" {
+            return !before.is_empty();
+        }
+        if last.is_empty() || !last.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        rest = before;
+    }
+    false
 }
 
 /// What the manifest says about the path a file is under.
@@ -62,7 +91,9 @@ fn by_folder(folder: &str) -> Option<FileKind> {
         "cache" | "caches" | "webcache" | "code cache" | "httpcache" => FileKind::Cache,
         "logs" | "log" => FileKind::Log,
         "crashes" | "crashdumps" | "crashreports" | "crashreportclient" | "minidumps"
-        | "crashpad" => FileKind::CrashDump,
+        | "crashpad" | "krash" | "crashreport" | "crash reports" => FileKind::CrashDump,
+        // `PBZCrashes`, `MyGameCrashes`
+        _ if folder.ends_with("crashes") || folder.ends_with("crashdump") => FileKind::CrashDump,
         "temp" | "tmp" => FileKind::Temp,
         "mods" | "workshop" => FileKind::Mod,
         _ => return None,
@@ -134,18 +165,31 @@ pub fn is_settings(relative: &str) -> bool {
     written_as && (plain.ends_with("settings") || SETTINGS_STEMS.contains(&plain.as_str()))
 }
 
-/// `relative` is the path below the location, with `/`.
+/// `relative` is the path below the location, with `/` or `\\`.
 pub fn classify(relative: &str, tags: Tags) -> FileKind {
-    let lower = relative.to_lowercase();
+    let lower = relative.to_lowercase().replace('\\', "/");
     let mut folders: Vec<&str> = lower.split('/').collect();
     let file = folders.pop().unwrap_or("");
     let (stem, extension) = file.rsplit_once('.').unwrap_or((file, ""));
 
+    // whatever a rule says of the folder it is in
+    // Steam's own notes of what it keeps: only it reads them, and alone they are
+    // no save
+    if matches!(file, "remotecache.vdf" | "steam_autocloud.vdf") {
+        return FileKind::Cache;
+    }
+    if is_program(file) {
+        return FileKind::Program;
+    }
     match extension {
         "tmp" | "temp" | "partial" | "crdownload" | "lock" => return FileKind::Temp,
         "log" => return FileKind::Log,
         "dmp" | "mdmp" => return FileKind::CrashDump,
         "upipelinecache" | "ushaderprecache" | "dxvk-cache" => return FileKind::ShaderCache,
+        // Unreal's record of which shaders it built and sent
+        _ if file.starts_with("psoupload") || file.contains("pipelinecache") => {
+            return FileKind::ShaderCache;
+        }
         _ if file.ends_with('~') => return FileKind::Temp,
         _ => {}
     }
@@ -242,5 +286,64 @@ mod tests {
         ] {
             assert!(classify(path, save).is_progress(), "{path}");
         }
+    }
+
+    #[test]
+    fn steams_notes_are_no_save() {
+        let save = Tags {
+            save: true,
+            config: false,
+        };
+        assert!(!classify("remotecache.vdf", save).is_progress());
+        assert!(!classify("Saves/steam_autocloud.vdf", save).is_progress());
+        assert!(classify("remote/slot/data.save", save).is_progress());
+    }
+
+    #[test]
+    fn a_program_is_never_a_save() {
+        let save = Tags {
+            save: true,
+            config: false,
+        };
+        for path in [
+            "Saved/SaveGames/steam.dll",
+            "Saved\\SaveGames\\Steam.DLL",
+            "save.exe",
+            "libsteam_api.so",
+            "libfoo.so.6",
+            "libfoo.so.1.2.3",
+            "win32k.sys",
+            "winepulse.drv",
+            "a.ocx",
+            "plugins/x.asi",
+        ] {
+            for tags in [save, Tags::default()] {
+                let kind = classify(path, tags);
+                assert_eq!(kind, FileKind::Program, "{path}");
+                assert!(!kind.is_progress() && !kind.is_disposable(), "{path}");
+            }
+        }
+        // Need for Speed calls its slots `1`, `2`
+        for path in ["1", "SaveGame/1", "slot.so.sav", "also.dat", "save.1"] {
+            assert!(classify(path, save).is_progress(), "{path}");
+        }
+    }
+
+    #[test]
+    fn what_unreal_leaves_behind_is_no_save() {
+        let save = Tags {
+            save: true,
+            config: false,
+        };
+        for path in [
+            "Saved/PBZCrashes/a.dat",
+            "Saved/Krash/x.bin",
+            "Saved/PSOUploadEnv.txt",
+            "Saved/PBZ_PCD3D_SM6.upipelinecache",
+            "Saved/Config/CrashReportClient/x.ini",
+        ] {
+            assert_ne!(classify(path, save), FileKind::Save, "{path}");
+        }
+        assert_eq!(classify("Saved/SaveGames/slot1.sav", save), FileKind::Save);
     }
 }

@@ -1,0 +1,331 @@
+{
+  "format": 1,
+  "title": "ELDEN RING",
+  "steam": 1245620,
+  "names": [
+    "Elden Ring"
+  ],
+  "version": 2,
+  "files": [
+    "er0000.sl2",
+    "er0000.co2"
+  ],
+  "goals": [
+    {
+      "name": "ACH04",
+      "title": "Shardbearer Godrick",
+      "description": "Defeated Shardbearer Godrick",
+      "rule": {
+        "fact": "boss/godrick"
+      }
+    },
+    {
+      "name": "ACH05",
+      "title": "Shardbearer Radahn",
+      "description": "Defeated Shardbearer Radahn",
+      "rule": {
+        "fact": "boss/radahn"
+      }
+    },
+    {
+      "name": "ACH06",
+      "title": "Shardbearer Morgott",
+      "description": "Defeated Shardbearer Morgott",
+      "rule": {
+        "fact": "boss/morgott"
+      }
+    },
+    {
+      "name": "ACH07",
+      "title": "Shardbearer Rykard",
+      "description": "Defeated Shardbearer Rykard",
+      "rule": {
+        "fact": "boss/rykard"
+      }
+    },
+    {
+      "name": "ACH08",
+      "title": "Shardbearer Malenia",
+      "description": "Defeated Shardbearer Malenia",
+      "rule": {
+        "fact": "boss/malenia"
+      }
+    },
+    {
+      "name": "ACH09",
+      "title": "Shardbearer Mohg",
+      "description": "Defeated Shardbearer Mohg",
+      "rule": {
+        "fact": "boss/mohg"
+      }
+    },
+    {
+      "name": "ACH10",
+      "title": "Maliketh the Black Blade",
+      "description": "Defeated Maliketh the Black Blade",
+      "rule": {
+        "fact": "boss/maliketh"
+      }
+    },
+    {
+      "name": "ACH11",
+      "title": "Hoarah Loux, Warrior",
+      "description": "Defeated Hoarah Loux, Warrior",
+      "rule": {
+        "fact": "boss/hoarah-loux"
+      }
+    },
+    {
+      "name": "ACH12",
+      "title": "Dragonlord Placidusax",
+      "description": "Defeated Dragonlord Placidusax",
+      "rule": {
+        "fact": "boss/placidusax"
+      }
+    },
+    {
+      "name": "ACH18",
+      "title": "Rennala, Queen of the Full Moon",
+      "description": "Defeated Rennala, Queen of the Full Moon",
+      "rule": {
+        "fact": "boss/rennala"
+      }
+    },
+    {
+      "name": "ACH19",
+      "title": "Lichdragon Fortissax",
+      "description": "Defeated Lichdragon Fortissax",
+      "rule": {
+        "fact": "boss/fortissax"
+      }
+    },
+    {
+      "name": "ACH20",
+      "title": "Godskin Duo",
+      "description": "Defeated Godskin Duo",
+      "rule": {
+        "fact": "boss/godskin-duo"
+      }
+    },
+    {
+      "name": "ACH21",
+      "title": "Fire Giant",
+      "description": "Defeated Fire Giant",
+      "rule": {
+        "fact": "boss/fire-giant"
+      }
+    },
+    {
+      "name": "ACH22",
+      "title": "Dragonkin Soldier of Nokstella",
+      "description": "Defeated Dragonkin Soldier of Nokstella",
+      "rule": {
+        "fact": "boss/dragonkin-nokstella"
+      }
+    },
+    {
+      "name": "ACH23",
+      "title": "Regal Ancestor Spirit",
+      "description": "Defeated Regal Ancestor Spirit",
+      "rule": {
+        "fact": "boss/regal-ancestor"
+      }
+    },
+    {
+      "name": "ACH24",
+      "title": "Valiant Gargoyles",
+      "description": "Defeated Valiant Gargoyles",
+      "rule": {
+        "fact": "boss/gargoyles"
+      }
+    },
+    {
+      "name": "ACH25",
+      "title": "Margit, the Fell Omen",
+      "description": "Defeated Margit, the Fell Omen",
+      "rule": {
+        "fact": "boss/margit"
+      }
+    },
+    {
+      "name": "ACH26",
+      "title": "Red Wolf of Radagon",
+      "description": "Defeated the Red Wolf of Radagon",
+      "rule": {
+        "fact": "boss/red-wolf"
+      }
+    },
+    {
+      "name": "ACH27",
+      "title": "Godskin Noble",
+      "description": "Defeated Godskin Noble",
+      "rule": {
+        "fact": "boss/godskin-noble"
+      }
+    },
+    {
+      "name": "ACH28",
+      "title": "Magma Wyrm Makar",
+      "description": "Defeated Magma Wyrm Makar",
+      "rule": {
+        "fact": "boss/makar"
+      }
+    },
+    {
+      "name": "ACH29",
+      "title": "Godfrey, First Elden Lord",
+      "description": "Defeated Godfrey, First Elden Lord",
+      "rule": {
+        "fact": "boss/godfrey"
+      }
+    },
+    {
+      "name": "ACH30",
+      "title": "Mohg, the Omen",
+      "description": "Defeated Mohg, the Omen",
+      "rule": {
+        "fact": "boss/mohg-omen"
+      }
+    },
+    {
+      "name": "ACH31",
+      "title": "Mimic Tear",
+      "description": "Defeated Mimic Tear",
+      "rule": {
+        "fact": "boss/mimic-tear"
+      }
+    },
+    {
+      "name": "ACH32",
+      "title": "Loretta, Knight of the Haligtree",
+      "description": "Defeated Loretta, Knight of the Haligtree",
+      "rule": {
+        "fact": "boss/loretta-haligtree"
+      }
+    },
+    {
+      "name": "ACH33",
+      "title": "Astel, Naturalborn of the Void",
+      "description": "Defeated Astel, Naturalborn of the Void",
+      "rule": {
+        "fact": "boss/astel"
+      }
+    },
+    {
+      "name": "ACH34",
+      "title": "Leonine Misbegotten",
+      "description": "Defeated the Leonine Misbegotten",
+      "rule": {
+        "fact": "boss/leonine"
+      }
+    },
+    {
+      "name": "ACH35",
+      "title": "Royal Knight Loretta",
+      "description": "Defeated Royal Knight Loretta",
+      "rule": {
+        "fact": "boss/loretta"
+      }
+    },
+    {
+      "name": "ACH36",
+      "title": "Elemer of the Briar",
+      "description": "Defeated Elemer of the Briar",
+      "rule": {
+        "fact": "boss/elemer"
+      }
+    },
+    {
+      "name": "ACH37",
+      "title": "Ancestor Spirit",
+      "description": "Defeated Ancestor Spirit",
+      "rule": {
+        "fact": "boss/ancestor"
+      }
+    },
+    {
+      "name": "ACH38",
+      "title": "Commander Niall",
+      "description": "Defeated Commander Niall",
+      "rule": {
+        "fact": "boss/niall"
+      }
+    },
+    {
+      "name": "ACH39",
+      "title": "Roundtable Hold",
+      "description": "Arrived at Roundtable Hold",
+      "rule": {
+        "fact": "boss/roundtable"
+      }
+    },
+    {
+      "name": "ACH13",
+      "title": "God-Slaying Armament",
+      "description": "Upgraded any armament to its highest stage",
+      "rule": {
+        "fact": "armament",
+        "op": "least",
+        "value": 25
+      }
+    },
+    {
+      "name": "ACH14",
+      "title": "Legendary Armaments",
+      "description": "Acquired all legendary armaments",
+      "rule": {
+        "fact": "legendary/armaments",
+        "op": "least",
+        "value": 9
+      }
+    },
+    {
+      "name": "ACH15",
+      "title": "Legendary Ashen Remains",
+      "description": "Acquired all legendary ashen remains",
+      "rule": {
+        "fact": "legendary/ashes",
+        "op": "least",
+        "value": 6
+      }
+    },
+    {
+      "name": "ACH16",
+      "title": "Legendary Sorceries and Incantations",
+      "description": "Acquired all legendary sorceries and incantations",
+      "rule": {
+        "fact": "legendary/spells",
+        "op": "least",
+        "value": 7
+      }
+    },
+    {
+      "name": "ACH17",
+      "title": "Legendary Talismans",
+      "description": "Acquired all legendary talismans",
+      "rule": {
+        "fact": "legendary/talismans",
+        "op": "least",
+        "value": 8
+      }
+    },
+    {
+      "name": "ACH40",
+      "title": "Great Rune",
+      "description": "Restored the power of a Great Rune",
+      "rule": {
+        "fact": "legendary/runes",
+        "op": "least",
+        "value": 1
+      }
+    },
+    {
+      "name": "ACH41",
+      "title": "Erdtree Aflame",
+      "description": "Used kindling to set the Erdtree aflame",
+      "rule": {
+        "fact": "erdtree-aflame"
+      }
+    }
+  ]
+}

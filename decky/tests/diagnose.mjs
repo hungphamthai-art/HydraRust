@@ -1,0 +1,26 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+// only the pure part: the page itself needs Steam
+const source = readFileSync(new URL("../src/diagnose.tsx", import.meta.url), "utf8");
+const body = source.slice(source.indexOf("export function linesOf"), source.indexOf("const MARKS"));
+const code = `const ago=()=>"vừa xong";const state={support:{7:{step:"works"},8:{step:"on-windows"}}};type Whole=any;type Seen=any;type Told=any;type Check=any;type Line=any;type Mark=any;type Record=any;\n${body}`;
+const { stripTypeScriptTypes } = await import("node:module");
+const { linesOf } = await import("data:text/javascript," + encodeURIComponent(stripTypeScriptTypes(code)));
+const of = (game, found) => Object.fromEntries(linesOf({ title: "Dispatch", steam: 7, ...game }, { connected: true, ...found }).map((x) => [x.name, x.mark + " " + x.text]));
+const files = [];
+let l = of({ shortcut: 5 }, { exe: "/g/Play God of War III.exe", told: { role: "game", product: "God of War III", belongs: false }, seen: { program: true, prefix: false, files } });
+assert.match(l["File chạy"], /^bad .*God of War III/);
+assert.match(l["Proton"], /^bad/);
+l = of({ shortcut: 5, save: { localFiles: 4, versions: [], status: "synced" } }, { exe: "/g/Dispatch.exe", told: { role: "game", belongs: true }, seen: { program: true, prefix: true, proton: "GE", files: [{ kind: "locked" }] }, check: { list: 42, saves: 4, read: 0 }, records: [{ state: "empty" }] });
+assert.equal(l["File chạy"], "good Dispatch.exe");
+assert.equal(l["Bằng chứng mở khóa"], "none Có file ghi, chưa đạt mục nào");
+assert.match(l["Đọc từ save"], /bị khóa/);
+assert.equal(l["Nhận lúc đang chơi"], "good Theo dõi file ghi của game");
+l = of({ steams: { appid: 7 } }, { seen: { prefix: false, files }, connected: false, check: { record: "without" } });
+assert.equal(l["File chạy"], "good Steam tự quản lý");
+assert.match(l["Đồng bộ"], /Chưa kết nối/);
+assert.equal(l["Danh sách thành tựu"], "none Game này không có thành tựu trên Steam");
+assert.ok(!("Bằng chứng mở khóa" in l));
+l = of({ shortcut: 5 }, { exe: "/g/a.exe", seen: { program: false, prefix: true, files } });
+assert.match(l["File chạy"], /^bad a.exe không còn/);
+console.log("Diagnose tests passed");

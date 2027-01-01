@@ -278,6 +278,70 @@ pub fn scan(machine: &Machine, manifest: &Manifest) -> Report {
     scan_for(machine, manifest, None)
 }
 
+/// Where a rule starts, and the folders its path names before the first
+/// pattern, in lowercase.
+struct Beginning<'a> {
+    placeholder: &'a str,
+    named: Vec<String>,
+}
+
+impl Beginning<'_> {
+    fn of(template: &str) -> Option<Beginning<'_>> {
+        let (placeholder, relative) = split_template(template)?;
+        let named = relative
+            .split(['/', '\\'])
+            .filter(|p| !p.is_empty() && *p != ".")
+            .take_while(|p| !p.contains(['<', '*', '?', '[', '{']) && *p != "..")
+            .map(str::to_lowercase)
+            .collect();
+        Some(Beginning { placeholder, named })
+    }
+}
+
+/// What is in a folder by its lowercase name, each folder read when a rule
+/// first asks for something in it. Tens of thousands of rules are held
+/// against every prefix, and nearly all of them name what isn't there: that
+/// has to be told without going through the whole of a rule.
+struct Tree {
+    path: PathBuf,
+    /// Another one differs only in its case: both have to be looked at.
+    twins: bool,
+    below: Option<HashMap<String, Tree>>,
+}
+
+impl Tree {
+    fn new(path: PathBuf) -> Tree {
+        Tree {
+            path,
+            twins: false,
+            below: None,
+        }
+    }
+
+    /// Whether something with these names may be there, whatever its case.
+    fn has(&mut self, folders: &Folders, named: &[String]) -> bool {
+        let Some((first, rest)) = named.split_first() else {
+            return true;
+        };
+        if self.twins {
+            return true;
+        }
+        let path = &self.path;
+        let below = self.below.get_or_insert_with(|| {
+            let mut out: HashMap<String, Tree> = HashMap::new();
+            for name in folders.names(path) {
+                out.entry(name.to_lowercase())
+                    .and_modify(|t| t.twins = true)
+                    .or_insert_with(|| Tree::new(path.join(&name)));
+            }
+            out
+        });
+        below
+            .get_mut(first)
+            .is_some_and(|next| next.has(folders, rest))
+    }
+}
+
 /// As [`scan`], for one game (its index in the manifest): its own prefixes,
 /// its folder and its rules. The other installed games are only looked at to
 /// see that they don't claim the same files.
@@ -301,6 +365,9 @@ pub fn scan_for(machine: &Machine, manifest: &Manifest, only: Option<usize>) -> 
     }
 
     let mut hits: Vec<Hit> = Vec::new();
+    // the same for every environment
+    let mut beginnings: Vec<Option<Vec<Option<Beginning>>>> = Vec::new();
+    beginnings.resize_with(manifest.games.len(), || None);
     for (index, environment) in machine.environments.iter().enumerate() {
         // A prefix made for one game holds that game's saves only.
         let owner = environment.owner.as_ref().map(|(store, id, title)| {
@@ -331,6 +398,8 @@ pub fn scan_for(machine: &Machine, manifest: &Manifest, only: Option<usize>) -> 
                 Some(only) => vec![only],
             },
         };
+        // this environment's folders, by placeholder
+        let mut there: HashMap<&str, Tree> = HashMap::new();
         for at in games {
             let game = &manifest.games[at];
             let installed = ties.get(&at).copied();
@@ -343,10 +412,24 @@ pub fn scan_for(machine: &Machine, manifest: &Manifest, only: Option<usize>) -> 
                 }
                 None => (Tie::None, Evidence::NotInstalled),
             };
-            for rule in &game.rules {
-                let Some((placeholder, _)) = split_template(&rule.template) else {
+            let beginnings = beginnings[at].get_or_insert_with(|| {
+                let of = game.rules.iter().map(|r| Beginning::of(&r.template));
+                of.collect()
+            });
+            for (rule, beginning) in game.rules.iter().zip(beginnings) {
+                let Some(Beginning { placeholder, named }) = beginning else {
                     continue;
                 };
+                let placeholder = *placeholder;
+                if !matches!(placeholder, "base" | "root")
+                    && let Some(folder) = environment.places.get(placeholder)
+                    && !there
+                        .entry(placeholder)
+                        .or_insert_with(|| Tree::new(folder.clone()))
+                        .has(&folders, named)
+                {
+                    continue;
+                }
                 // Install and Steam folders are the machine's: look once.
                 let starts: Vec<(PathBuf, Option<&Install>)> = match placeholder {
                     "base" | "root" if index != 0 => continue,

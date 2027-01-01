@@ -1,15 +1,10 @@
 import {
   ConfirmModal,
   Focusable,
-  afterPatch,
-  appDetailsClasses,
-  createReactTreePatcher,
-  findInReactTree,
   showModal,
-  useParams,
 } from "@decky/ui";
-import { addEventListener, callable, removeEventListener, routerHook } from "@decky/api";
-import { Component, useCallback, useEffect, useRef, useState } from "react";
+import { addEventListener, removeEventListener } from "@decky/api";
+import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import {
   FaCloudDownloadAlt,
@@ -18,19 +13,17 @@ import {
   FaGamepad,
   FaHandPointer,
   FaLinux,
+  FaTrophy,
   FaWindows,
 } from "react-icons/fa";
 
-import { pageOf, readPage, steamTimeOf } from "./steamtime";
+import { callable } from "./calls";
 import {
   AMBER,
   BLUE,
   GREEN,
-  GREY,
   RED,
-  WORDS,
   explain,
-  getLive,
   minor,
   oneLine,
   row,
@@ -65,6 +58,14 @@ export interface Summary {
   monthMs: number;
   sessions: number;
   averageMs: number;
+  yearMs?: number;
+  /** An older helper doesn't count these. */
+  months?: Part[];
+  calendar?: Part[];
+  streak?: number;
+  longest?: number;
+  best?: Part | null;
+  systems?: Part[];
   days: Part[];
   devices: Part[];
   games: GamePlay[];
@@ -94,7 +95,27 @@ export interface Timeline {
 /** What is counted, and how a game's page in Steam shows it. */
 /** How Game Hub looks: see theme.tsx. */
 export interface Look {
-  color?: "steam" | "violet" | "red" | "green";
+  color?:
+    | "hub" | "steam" | "violet" | "red" | "green" | "pilot" | "steel" | "ember" | "neon" | "noir" | "console"
+    | "oled" | "ocean" | "aurora" | "ice" | "emerald" | "amber" | "crimson" | "titan" | "sunset" | "art";
+  /** The accent of the user's own, as a place on the color wheel. */
+  hue?: number;
+  /** 90 to 120, of the usual size. */
+  text?: number;
+  /** How round the corners are; without it as the look has them. */
+  round?: number;
+  /** The letters: Game Hub's own, or those of Steam and its theme. */
+  font?: "steam";
+  /** Less room between things. */
+  dense?: boolean;
+  /** How dark the page is over its picture, in percent. */
+  dark?: number;
+  /** Nothing moves and nothing is blurred, for the battery. */
+  plain?: boolean;
+  /** How pages are laid out: lists, tiles, or large pictures. */
+  layout?: "list" | "tiles" | "poster";
+  /** The user's own picture behind everything: a file on this device. */
+  wall?: string;
   /** The game's picture behind the page. */
   picture?: boolean;
   blur?: number;
@@ -103,11 +124,23 @@ export interface Look {
 }
 
 export interface Settings {
+  /** The pages as they were before 1.4.1. */
+  classic?: boolean;
+  /** Frame generation, while it is tried out. */
+  graphics?: boolean;
+  /** The look of 1.4.2 was put on, once. */
+  look142?: boolean;
+  /** Hidden achievements show what they are. */
+  spoilers?: boolean;
   look?: Look;
+  /** What it was before Game Hub's own look came, to go back to. */
+  lookBefore?: Look;
   play: boolean;
   saves: boolean;
   show?: boolean;
   right?: boolean;
+  /** The hours on a game's page stand at the left; else at the right. */
+  left?: boolean;
   compact?: boolean;
   today?: boolean;
   last?: boolean;
@@ -126,12 +159,37 @@ export interface Settings {
   volume?: number;
   /** How long a popup stays, in seconds. */
   popupSeconds?: number;
+  /** Listens in the games that tell their achievements to nobody. */
+  live?: boolean;
   /** Steam's own games are in the library too. */
   steams?: boolean;
   hidden?: string[];
+  /** The user's favourites, by their keys. */
+  pinned?: string[];
+  /** The first page: its parts in the user's order, and those left out. */
+  home?: string[];
+  homeOff?: string[];
+  /** Which games stand in the row of the first page. */
+  shelf?: "recent" | "pinned" | "new" | "almost" | "installed";
+  /** The library may be laid out unlike the other pages. */
+  libraryLayout?: "list" | "tiles" | "poster";
   /** Deleted here: back in the list once they are installed again. */
   deleted?: string[];
+  /** After the screen was turned off: to sleep when nothing is left to load. */
+  sleepAfter?: boolean;
   muted?: string[];
+  /** Steam's numbers of the games recording isn't turned on for. */
+  cupsOff?: number[];
+  /** The user's words on a game, by its key. */
+  notes?: Record<string, string>;
+  /** Games to look at later. */
+  wished?: { shop: string; objectId: string; title: string }[];
+  /** Own collections: a name, and the keys of its games. */
+  sets?: Record<string, string[]>;
+  /** Folders the user goes to often. */
+  folders?: string[];
+  /** The last things looked for in the store. */
+  searched?: string[];
 }
 
 const getTimeline = callable<[], Timeline>("timeline");
@@ -146,7 +204,13 @@ export function long(ms: number): string {
   return `${Math.floor(minutes / 60)} giờ${rest ? ` ${rest} phút` : ""}`;
 }
 
-const clock = (ms: number) => new Date(ms).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
+/** The same in a small place: hours alone, with a half where there are few. */
+export const brief = (ms: number): string =>
+  ms < 3600000
+    ? `${Math.round(ms / 60000)} phút`
+    : `${(ms / 3600000).toLocaleString("vi-VN", { maximumFractionDigits: ms < 36000000 ? 1 : 0 })} giờ`;
+
+export const clock = (ms: number) => new Date(ms).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
 const midnight = (ms: number) => new Date(ms).setHours(0, 0, 0, 0);
 
 export function day(ms: number): string {
@@ -169,53 +233,36 @@ export function useTimeline() {
   return { timeline, load };
 }
 
-/** The last two weeks, a bar a day. */
-export function Days({ days }: { days: Part[] }) {
-  const most = Math.max(...days.map((one) => one.playedMs), 1);
-  return (
-    <div>
-      <div style={{ display: "flex", alignItems: "flex-end", gap: "3px", height: "54px" }}>
-        {days.map((one, at) => (
-          <div
-            key={one.name}
-            style={{
-              flex: 1,
-              height: `${one.playedMs ? Math.max(6, (one.playedMs / most) * 100) : 3}%`,
-              borderRadius: "3px 3px 0 0",
-              background: !one.playedMs ? "#ffffff24" : at === days.length - 1 ? GREEN : BLUE,
-            }}
-          />
-        ))}
-      </div>
-      <div style={{ ...minor, fontSize: "10px", display: "flex", justifyContent: "space-between", marginTop: "4px" }}>
-        <span>2 tuần trước</span>
-        <span>Nhiều nhất {long(most === 1 ? 0 : most)}</span>
-        <span>Hôm nay</span>
-      </div>
-    </div>
-  );
-}
-
-const LOOKS: Record<Entry["kind"], { icon: ReactNode; color: string; text: string }> = {
+const LOOKS: Record<string, { icon: ReactNode; color: string; text: string }> = {
   played: { icon: <FaGamepad />, color: GREEN, text: "" },
   uploaded: { icon: <FaCloudUploadAlt />, color: BLUE, text: "Đã đưa save lên Drive" },
   restored: { icon: <FaCloudDownloadAlt />, color: BLUE, text: "Đã lấy save mới về" },
   conflict: { icon: <FaExclamation />, color: RED, text: "Hai máy có save khác nhau" },
   chosen: { icon: <FaHandPointer />, color: AMBER, text: "Bạn đã chọn bản save" },
+  unlocked: { icon: <FaTrophy />, color: "#f0c25a", text: "Mở cúp" },
+  earlier: { icon: <FaGamepad />, color: GREEN, text: "Đã chơi từ trước" },
 };
+/** A newer version on another device may write what isn't known here. */
+const lookOf = (entry: Entry) => LOOKS[entry.kind] ?? { icon: <FaExclamation />, color: "#a9b0bc", text: "Mục của phiên bản mới hơn" };
 
 function describe(entry: Entry): string {
   if (entry.kind !== "played") {
-    return `${LOOKS[entry.kind].text}${entry.size ? `, ${size(entry.size)}` : ""}`;
+    return `${lookOf(entry).text}${entry.size ? `, ${size(entry.size)}` : ""}`;
   }
   if (entry.end === "running") return `Đang chơi, được ${long(entry.playedMs)}`;
   const stopped = entry.end === "interrupted" ? ", máy hoặc app tắt giữa chừng" : "";
   return `Chơi ${long(entry.playedMs)}, đến ${clock(entry.endedMs)}${stopped}`;
 }
 
+/** What was noted of one time: see session.tsx. */
+let openPlayed: (entry: Entry, remove: () => void) => void = (_, remove) => remove();
+export function setPlayedPage(own: typeof openPlayed): void {
+  openPlayed = own;
+}
+
 export function EntryRow({ entry, done }: { entry: Entry; done: () => void }) {
   const [focused, setFocused] = useState(false);
-  const { icon, color } = LOOKS[entry.kind];
+  const { icon, color } = lookOf(entry);
   const ask = () =>
     showModal(
       <ConfirmModal
@@ -230,10 +277,11 @@ export function EntryRow({ entry, done }: { entry: Entry; done: () => void }) {
         }}
       />,
     );
+  const open = entry.kind === "played" ? () => openPlayed(entry, ask) : ask;
   return (
     <Focusable
-      onActivate={entry.end === "running" ? undefined : ask}
-      onClick={entry.end === "running" ? undefined : ask}
+      onActivate={entry.end === "running" ? undefined : open}
+      onClick={entry.end === "running" ? undefined : open}
       onGamepadFocus={() => setFocused(true)}
       onGamepadBlur={() => setFocused(false)}
       style={{ ...row, padding: "6px 8px", borderRadius: "10px", background: focused ? "#ffffff2e" : "transparent" }}
@@ -276,155 +324,5 @@ export const FILTERS: [string, string, (entry: Entry) => boolean][] = [
   ["linux", "Bazzite", (entry) => entry.system === "linux"],
 ];
 
-// ---- on a game's page in Steam
-
-const shows = (settings: Settings | undefined, name: "show" | "today" | "last" | "save") =>
-  settings?.[name] ?? true;
-
 /** Changes reach the badge without a restart. */
 export const watchers = new Set<(settings: Settings) => void>();
-
-const plain = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
-
-function Badge() {
-  const { appid } = useParams<{ appid: string }>();
-  const [settings, setSettings] = useState<Settings>();
-  const { timeline, load } = useTimeline();
-  const [save, setSave] = useState("");
-  const place = useRef<HTMLSpanElement & HTMLDivElement>(null);
-  const id = toNumber(appid);
-  const title = (window as any).appStore?.GetAppOverviewByAppID?.(id)?.display_name ?? "";
-  useEffect(() => {
-    getSettings().then(setSettings, () => undefined);
-    watchers.add(setSettings);
-    return () => {
-      watchers.delete(setSettings);
-    };
-  }, []);
-  useEffect(() => {
-    if (id) steamTimeOf(id).then(load, () => undefined);
-  }, [id, load]);
-  useEffect(() => {
-    // the last sync's answer: nothing is looked up for a badge
-    getLive().then(
-      ({ live }) => {
-        const game = live?.outcome.games?.find(
-          (one) => one.steamId === id || (title && plain(one.title) === plain(title)),
-        );
-        setSave(game ? WORDS[game.status] : "");
-      },
-      () => undefined,
-    );
-  }, [id, title, timeline]);
-  const game = timeline?.summary?.games.find(
-    (one) => one.shortcuts.includes(id) || one.steam === id || (title && plain(one.title) === plain(title)),
-  );
-  useEffect(() => {
-    // Steam fills its page a while after it opens
-    const timer = setTimeout(() => id && place.current && readPage(place.current.ownerDocument, id), 2500);
-    return () => clearTimeout(timer);
-  }, [id]);
-  if (!settings || !shows(settings, "show") || !game) return <span ref={place} />;
-  const devices = game.devices.map((one) => one.name).join(", ");
-  return (
-    <div
-      ref={place}
-      style={{
-        position: "absolute",
-        top: "48px",
-        [settings.right ? "right" : "left"]: "20px",
-        zIndex: 5,
-        maxWidth: "320px",
-        padding: settings.compact ? "6px 12px" : "10px 14px",
-        borderRadius: "12px",
-        background: "#0e141be0",
-        borderLeft: `3px solid ${game.running ? GREEN : BLUE}`,
-        color: "#fff",
-        pointerEvents: "none",
-      }}
-    >
-      <div style={{ fontWeight: 700, fontSize: "15px", lineHeight: "20px" }}>{long(game.totalMs)}</div>
-      {!settings.compact && (
-        <div style={{ ...minor, fontSize: "12px", lineHeight: "17px" }}>
-          {shows(settings, "today") && (
-            <div>
-              Hôm nay {long(game.todayMs)}, tuần này {long(game.weekMs)}
-            </div>
-          )}
-          {shows(settings, "last") && (
-            <div>{game.running ? "Đang chơi" : `Chơi gần nhất: ${day(game.lastMs).toLowerCase()}`}</div>
-          )}
-          {devices && <div style={oneLine}>{devices}</div>}
-          {shows(settings, "save") && save && <div>Save: {save.toLowerCase()}</div>}
-          <div style={{ fontSize: "10px", color: GREY }}>Giờ chơi Game Hub, mọi máy</div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-const toNumber = (text: string) => parseInt(text, 10) || 0;
-
-/** Whatever goes wrong in the badge, Steam's page stays. */
-class Safe extends Component<{ children: ReactNode }, { failed: boolean }> {
-  state = { failed: false };
-  static getDerivedStateFromError() {
-    return { failed: true };
-  }
-  render() {
-    return this.state.failed ? null : this.props.children;
-  }
-}
-
-const GAME_PAGE = "/library/app/:appid";
-
-/** Adds the badge to a game's page; undone by what it returns. Steam's page
- * has no official place for it: when an update changes the page, the badge is
- * gone and nothing else. */
-export function patchGamePage(): () => void {
-  const patch = (tree: any) => {
-    try {
-      const route = findInReactTree(tree, (node: any) => node?.renderFunc);
-      if (!route) return tree;
-      const handler = createReactTreePatcher(
-        [
-          (node: any) => {
-            const found = findInReactTree(node, (one: any) => one?.props?.children?.props?.overview)?.props
-              ?.children;
-            pageOf(found?.props?.overview, found?.props?.details);
-            return found;
-          },
-        ],
-        (_: unknown, page: any) => {
-          try {
-            const container = findInReactTree(
-              page,
-              (one: any) =>
-                Array.isArray(one?.props?.children) &&
-                one?.props?.className?.includes(appDetailsClasses.InnerContainer),
-            );
-            const children = container?.props?.children;
-            if (Array.isArray(children) && !children.some((one: any) => one?.key === "gamehub-play")) {
-              children.splice(
-                1,
-                0,
-                <Safe key="gamehub-play">
-                  <Badge />
-                </Safe>,
-              );
-            }
-          } catch (error) {
-            console.warn("[Game Hub] badge", error);
-          }
-          return page;
-        },
-      );
-      afterPatch(route, "renderFunc", handler);
-    } catch (error) {
-      console.warn("[Game Hub] game page", error);
-    }
-    return tree;
-  };
-  routerHook.addPatch(GAME_PAGE, patch);
-  return () => routerHook.removePatch(GAME_PAGE, patch);
-}

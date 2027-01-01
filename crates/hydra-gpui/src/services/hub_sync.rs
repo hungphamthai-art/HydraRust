@@ -23,7 +23,7 @@ use hub_sync::session::{Session, cached, default_folder};
 use hub_sync::store::Store;
 use hub_sync::trace;
 pub use hub_sync::trace::What;
-use hub_sync::{outside, packs, support, trophies};
+use hub_sync::{epic, outside, packs, support, trophies};
 use hydra_db::{Db, keys};
 use serde_json::{Value, json};
 
@@ -263,15 +263,17 @@ fn count_play_time() {
 
 /// Trophies of emulators, when their files change.
 fn follow_consoles(folder: &std::path::Path, home: &std::path::Path) {
-    let mut seen = outside::changed(home);
+    let changed = || outside::changed(home).max(epic::changed(home));
+    let mut seen = changed();
     loop {
         std::thread::sleep(CONSOLES_EVERY * if seen.is_some() { 1 } else { 20 });
-        let now = outside::changed(home);
+        let now = changed();
         if now == seen {
             continue;
         }
         seen = now;
-        let list = outside::all(&[], Some(home));
+        let mut list = outside::all(&[], Some(home));
+        list.extend(epic::read(folder, &[], Some(home)));
         for news in trophies::take_in(folder, &list).unwrap_or_default() {
             if news.earlier {
                 continue;
@@ -1210,6 +1212,8 @@ pub fn explain(error: &str) -> gpui::SharedString {
         "error_not_connected"
     } else if error == "broken-save" {
         "error_broken"
+    } else if error == "steam-cloud" {
+        "steam_cloud"
     } else if error.starts_with("no-backup") {
         "error_no_backup"
     } else if error.contains("choose-folder") {

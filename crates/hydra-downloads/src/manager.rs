@@ -26,8 +26,8 @@ pub use torrent::status::SEEDING as TORRENT_SEEDING;
 pub use torrent::{SeedStatus, TorrentBridge};
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use hydra_core::api::{HydraApi, Options as ApiOptions};
@@ -217,6 +217,27 @@ pub struct Manager {
     network: Mutex<network::NetworkState>,
     /// The active download's recent progress.
     eta: Mutex<crate::eta::Meter>,
+    /// The other managers of the same downloads: each has one transfer, so
+    /// that several run at once. See [`Manager::join`].
+    peers: OnceLock<Vec<Weak<Manager>>>,
+    /// What is being started, before it has the slot.
+    starting: Mutex<Option<String>>,
+    /// Takes the next one of the queue when it is free.
+    open: AtomicBool,
+    /// The one of several that has the torrents.
+    first: AtomicBool,
+}
+
+/// One manager at a time picks from the queue they share.
+static PICKING: Mutex<()> = Mutex::new(());
+
+/// Frees [`Manager::starting`] when a start is over, however it ended.
+struct Starting<'a>(&'a Manager);
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        *self.0.starting() = None;
+    }
 }
 
 fn now_ms() -> f64 {
@@ -224,6 +245,10 @@ fn now_ms() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as f64)
         .unwrap_or(0.0)
+}
+
+fn flag(d: &Download, key: &str) -> bool {
+    d.get(key).and_then(Value::as_bool) == Some(true)
 }
 
 fn downloader_of(d: &Download) -> Option<Downloader> {
@@ -274,6 +299,10 @@ impl Manager {
             network_binding: Mutex::new(String::new()),
             network: Mutex::new(network::NetworkState::default()),
             eta: Mutex::default(),
+            peers: OnceLock::new(),
+            starting: Mutex::new(None),
+            open: AtomicBool::new(true),
+            first: AtomicBool::new(true),
         })
     }
 
@@ -292,6 +321,72 @@ impl Manager {
 
     fn core(&self) -> std::sync::MutexGuard<'_, Core> {
         self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn starting(&self) -> MutexGuard<'_, Option<String>> {
+        self.starting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes managers of one database work side by side: each keeps one
+    /// transfer, and none touches another's. Only the first takes torrents
+    /// and Epic's downloads, whose engines have one transfer.
+    pub fn join(lanes: &[Arc<Manager>]) {
+        for (n, lane) in lanes.iter().enumerate() {
+            lane.first.store(n == 0, Ordering::Relaxed);
+            let peers = lanes
+                .iter()
+                .filter(|other| !Arc::ptr_eq(other, lane))
+                .map(Arc::downgrade)
+                .collect();
+            let _ = lane.peers.set(peers);
+        }
+    }
+
+    fn peers(&self) -> impl Iterator<Item = Arc<Manager>> + '_ {
+        self.peers
+            .get()
+            .into_iter()
+            .flatten()
+            .filter_map(Weak::upgrade)
+    }
+
+    /// Whether this manager has the transfer, or is starting it.
+    pub fn has(&self, id: &str) -> bool {
+        self.core().downloading_id.as_deref() == Some(id) || self.starting().as_deref() == Some(id)
+    }
+
+    pub fn is_free(&self) -> bool {
+        self.open.load(Ordering::Relaxed)
+            && self.core().downloading_id.is_none()
+            && self.starting().is_none()
+    }
+
+    /// A closed one finishes what it has and takes nothing new.
+    pub fn set_open(&self, open: bool) {
+        self.open.store(open, Ordering::Relaxed);
+    }
+
+    /// Takes the next one of the queue, when it has nothing to do.
+    pub fn take_next(self: &Arc<Self>) {
+        let _activation = self.activation.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_free() {
+            self.start_next_queued();
+        }
+    }
+
+    fn is_elsewhere(&self, id: &str) -> bool {
+        self.peers().any(|other| other.has(id))
+    }
+
+    /// Whether this manager may run it: see [`Manager::join`].
+    pub fn may_run(&self, download: &Download) -> bool {
+        let first =
+            self.peers.get().is_none_or(Vec::is_empty) || self.first.load(Ordering::Relaxed);
+        first
+            || !matches!(
+                downloader_of(download),
+                Some(Downloader::Torrent | Downloader::Epic)
+            )
     }
 
     pub fn has_active_download(&self) -> bool {
@@ -449,6 +544,8 @@ impl Manager {
             "folderName": null,
             "shouldSeed": false,
             "timestamp": now_ms(),
+            // this one and no other, also when the game is loaded again
+            "taskId": uuid::Uuid::new_v4().simple().to_string(),
             "queued": false,
             "pinnedToHero": false,
             "extracting": false,
@@ -535,7 +632,10 @@ impl Manager {
     }
 
     fn has_active_transfer(&self, downloads: &[Download]) -> bool {
-        self.has_active_download() || downloads.iter().any(|d| layout::status(d) == "active")
+        self.has_active_download()
+            || downloads
+                .iter()
+                .any(|d| layout::status(d) == "active" && !self.is_elsewhere(&layout::id(d)))
     }
 
     /// After a completion, a failure or a full disk: the queue waits while the
@@ -561,6 +661,12 @@ impl Manager {
 
     fn activate_next(self: &Arc<Self>, stop_on_error: bool, hold: bool) -> Result<(), DlError> {
         loop {
+            if !self.open.load(Ordering::Relaxed) {
+                self.core().advance_pending = false;
+                self.emit(Event::Updated);
+                return Ok(());
+            }
+            let picking = PICKING.lock().unwrap_or_else(PoisonError::into_inner);
             let downloads = layout::all(&self.db);
             if self.has_active_transfer(&downloads) {
                 if self.has_active_download() {
@@ -569,7 +675,10 @@ impl Manager {
                 return Ok(());
             }
             let state = layout::normalized(&self.db, &downloads);
-            let Some(next) = layout::next_queued(&downloads, &state) else {
+            let next = layout::queued_in_order(&downloads, &state)
+                .into_iter()
+                .find(|d| self.may_run(d) && !self.is_elsewhere(&layout::id(d)));
+            let Some(next) = next else {
                 self.core().advance_pending = false;
                 self.release_disk_hold();
                 self.emit(Event::Updated);
@@ -580,6 +689,8 @@ impl Manager {
             }
             self.release_disk_hold();
             let id = layout::id(&next);
+            *self.starting() = Some(id.clone());
+            drop(picking);
             let downloader = downloader_of(&next);
             match self.activate_download_checked(next) {
                 Ok(Some(_)) => {
@@ -614,6 +725,14 @@ impl Manager {
         // a start releases the disk hold
         self.release_disk_hold();
         let id = layout::id(&download);
+        {
+            let _picking = PICKING.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.is_elsewhere(&id) {
+                return Ok(Some(download));
+            }
+            *self.starting() = Some(id.clone());
+        }
+        let _starting = Starting(self);
         {
             let core = self.core();
             // A repeated manual action keeps the downloader that owns the slot.
@@ -949,6 +1068,10 @@ impl Manager {
         let Some(download) = layout::get(&self.db, &id) else {
             return false;
         };
+        // what came down whole has nothing left to pause
+        if layout::is_completed_like(&download) || flag(&download, "extracting") {
+            return false;
+        }
         self.pause_download(download, "paused", true);
         if !self.has_active_download() {
             self.core().advance_pending = false;
@@ -1033,7 +1156,14 @@ impl Manager {
         let downloads = layout::all(&self.db);
         let active = downloads
             .iter()
-            .find(|d| layout::is_active_like(d) && layout::id(d) != id)
+            // one that is unpacked isn't loading: pausing it would lose that
+            .find(|d| {
+                let other = layout::id(d);
+                layout::status(d) == "active"
+                    && !flag(d, "extracting")
+                    && other != id
+                    && !self.is_elsewhere(&other)
+            })
             .cloned();
         if strategy == "queue" || (active.is_some() && strategy == "queueIfActive") {
             let queue_only = ready.get("debridQueueOnly").and_then(Value::as_bool) == Some(true);
@@ -1050,7 +1180,11 @@ impl Manager {
             return result.map(|()| true);
         }
         if let Some(active) = active.clone() {
-            self.pause_download(active, "paused", false);
+            let paused = self.pause_download(active, "paused", false);
+            if self.peers().next().is_some() {
+                // of several it only waits for its turn again
+                self.queue_download(paused, Some(0));
+            }
         }
         if self.activate_download_checked(ready)?.is_none() {
             if !self.is_current(preparation) {
@@ -1158,6 +1292,8 @@ impl Manager {
         }
         let downloads = layout::all(&self.db);
         let mut interrupted: Option<String> = None;
+        let mut others: Vec<String> = Vec::new();
+        let several = self.peers().next().is_some();
         for download in &downloads {
             let mut next = download.clone();
             if next.get("extracting").and_then(Value::as_bool) == Some(true) {
@@ -1170,8 +1306,11 @@ impl Manager {
             normalize_awaiting_startup(&mut next);
             if layout::status(&next) == "active" {
                 next.insert("status".into(), json!("paused"));
-                next.insert("queued".into(), json!(interrupted.is_none()));
-                if !awaiting && interrupted.is_none() {
+                next.insert("queued".into(), json!(several || interrupted.is_none()));
+                if several && !awaiting && (interrupted.is_some() || !self.may_run(&next)) {
+                    others.push(layout::id(&next));
+                }
+                if !awaiting && interrupted.is_none() && self.may_run(&next) {
                     interrupted = Some(layout::id(&next));
                 }
             }
@@ -1189,7 +1328,13 @@ impl Manager {
             self.resume_startup_seeds();
         }
         let downloads = layout::all(&self.db);
-        let state = layout::sync(&self.db, &downloads);
+        let mut state = layout::sync(&self.db, &downloads);
+        for id in others.iter().rev() {
+            state.queue_order = layout::with_inserted_id(&state.queue_order, id, Some(0));
+        }
+        if !others.is_empty() {
+            layout::save(&self.db, &state);
+        }
         let restore = match interrupted {
             Some(id) => downloads.into_iter().find(|d| layout::id(d) == id),
             None => layout::next_queued(&downloads, &state),
@@ -1341,6 +1486,7 @@ impl Manager {
             .find(|d| {
                 layout::status(d) == "active"
                     && d.get("awaitingDebrid").and_then(Value::as_bool) != Some(true)
+                    && !self.is_elsewhere(&layout::id(d))
             })
             .map(layout::id);
         if let Some(stale) = stale {
@@ -1582,7 +1728,10 @@ impl Manager {
     /// The watch loop thread (every 2 seconds), and the debrid readiness
     /// watcher next to it.
     pub fn spawn_watch_loop(self: &Arc<Self>) {
-        self.spawn_debrid_watch_loop();
+        // of several managers one asks for all of them
+        if self.first.load(Ordering::Relaxed) {
+            self.spawn_debrid_watch_loop();
+        }
         let this = self.clone();
         std::thread::Builder::new()
             .name("download-watcher".into())
@@ -1591,7 +1740,9 @@ impl Manager {
                     std::thread::sleep(Duration::from_millis(2000));
                     this.watch();
                     // the seed status
-                    this.watch_seeds();
+                    if this.first.load(Ordering::Relaxed) {
+                        this.watch_seeds();
+                    }
                 }
             })
             .expect("download watcher");

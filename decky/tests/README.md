@@ -1,0 +1,12 @@
+# Tests
+- `*.mjs`: `node tests/<name>.mjs`
+- `*.py`: `python3 tests/<name>.py`; `backend130.py` wants the unpacked plugin's folder as its argument.
+- `graphics141.py [packages] [7zzs]`: with the folder of the real packages it unpacks and installs them; `backend141.py [GameHub-Runtime.zip]`.
+- `e2e141.py <unpacked plugin>`: the packed `gamehub-sync` with a made-up home, about two minutes. `flow.cjs`: `node tests/flow.cjs`.
+- `graphics142.py <packages> <7zzs>`: packages from their authors' pages with a made-up network, and other numbers for a game that has it.
+- `backend142.py`: needs nothing.
+- `record144.py <chrome>`: the fault report, with a browser in place of Steam. `graphics143.py <OptiScaler.ini>`.
+- `dlss180.py <packages> <7zzs>`: DLSS's frames to XeFG, OptiPatcher, and every choice of the advanced page on the real OptiScaler.ini.
+- `verdict180.mjs`: whether a copy writes its achievements.
+- `pc180.py <gamehub-sync> <door>`: this device against a PC. The door: `cargo build -p hub-remote --example remote`; with `wine` before it for the one of Windows (wants a display with a window on it).
+- `preview/`: the pages in Chrome; `run180.py` is the newest.

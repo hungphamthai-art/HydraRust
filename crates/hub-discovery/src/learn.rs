@@ -102,14 +102,59 @@ pub fn is_everyday(path: &Path) -> bool {
         .any(|part| part != "steamapps" && part != "microsoft games" && NOISE.contains(&part))
 }
 
-/// A folder nothing is looked for in; `name` in lowercase.
-pub fn is_noise(root: &Root, depth: usize, name: &str) -> bool {
+/// What Proton, Wine and Steam put into a prefix themselves. `below` is the
+/// path below `drive_c` in lowercase, with `/`: a folder or a file.
+///
+/// Only the places they are known to use: a game may well be in a folder
+/// called Steam somewhere else, and some keep saves in Steam's `userdata`.
+pub fn is_runtime(below: &str) -> bool {
+    let parts: Vec<&str> = below.split('/').filter(|p| !p.is_empty()).collect();
+    match parts.as_slice() {
+        ["windows" | "openxr" | "vrclient", ..] => true,
+        ["program files" | "program files (x86)", rest @ ..] => match rest {
+            ["steam"] | ["steam", "userdata", ..] => false,
+            ["steam" | "common files" | "openxr" | "vrclient", ..] => true,
+            _ => false,
+        },
+        [.., "wineopenxr64.json" | "wineopenxr.json"] => true,
+        _ => false,
+    }
+}
+
+/// `path` lies in the part of a prefix that is not the game's.
+pub fn is_in_runtime(path: &Path) -> bool {
+    let text = path.to_string_lossy().to_lowercase().replace('\\', "/");
+    text.rsplit_once("/drive_c/")
+        .is_some_and(|(_, below)| is_runtime(below))
+}
+
+impl Root {
+    /// The path below `drive_c` of what is at `below` in this root.
+    fn on_drive(&self, below: &str) -> Option<String> {
+        let start = self.portable.strip_prefix("<winDrive>")?;
+        Some(format!("{start}/{below}").to_lowercase())
+    }
+
+    /// See [`is_runtime`]; `below` is the path below this root.
+    pub fn is_runtime(&self, below: &str) -> bool {
+        self.own && self.on_drive(below).is_some_and(|p| is_runtime(&p))
+    }
+}
+
+/// A folder nothing is looked for in; `below` is its path below the root, in
+/// lowercase with `/`.
+pub fn is_noise(root: &Root, below: &str) -> bool {
+    let depth = below.split('/').count();
+    let name = below.rsplit('/').next().unwrap_or(below);
     NOISE.contains(&name)
+        || root.is_runtime(below)
         // Steam itself: its settings, recordings and lists. Prefixes are roots
         // of their own
         || root.portable == "<xdgData>" && depth == 1 && name == "steam"
-        // the drive of a prefix: Wine's own part
-        || root.portable == "<winDrive>" && depth == 1 && name == "windows"
+        // the drive of a prefix: Wine's own part, and what is a root of its own
+        || root.portable == "<winDrive>"
+            && depth == 1
+            && matches!(name, "windows" | "program files" | "program files (x86)")
         || root.portable == "<winLocalAppData>"
             && depth == 2
             && STORE_APPS.iter().any(|app| name.starts_with(app))
@@ -198,6 +243,14 @@ pub fn roots(environments: &[(&Environment, bool)], install: Option<&Path>) -> V
     out
 }
 
+/// `path` below `root`, with `/`.
+pub fn below(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 type State = (u64, u128);
 
 /// Size and modified time of every file in the roots.
@@ -218,11 +271,7 @@ impl Snapshot {
                 .filter_entry(|e| {
                     e.depth() == 0
                         || !e.file_type().is_dir()
-                        || !is_noise(
-                            root,
-                            e.depth(),
-                            &e.file_name().to_string_lossy().to_lowercase(),
-                        )
+                        || !is_noise(root, &below(&root.path, e.path()).to_lowercase())
                 });
             for entry in walk.flatten().filter(|e| e.file_type().is_file()) {
                 if out.files.len() >= MAX_WATCHED {
@@ -351,7 +400,29 @@ pub struct Candidate {
     pub suspected: bool,
 }
 
+/// Names a save without a telling one mostly has.
+const PAYLOAD: &[&str] = &["dat", "bin", "json", "profile", "data", "gvas", "xml", "db"];
+
 impl Candidate {
+    /// One of its files is a slot by its name, or data where only this game
+    /// writes. That a file was written says nothing of what it is.
+    pub fn has_payload(&self) -> bool {
+        let own = self.reasons.contains(&Reason::GamesOwnFolder);
+        // beside the game lies everything else it writes too
+        let beside = self.portable.starts_with("<base>");
+        self.files.iter().any(|(name, kind)| match kind {
+            FileKind::Save | FileKind::SaveBackup => true,
+            FileKind::Unknown if own && !beside => {
+                let file = name.rsplit('/').next().unwrap_or(name).to_lowercase();
+                match file.rsplit_once('.') {
+                    Some((_, extension)) => PAYLOAD.contains(&extension),
+                    None => true,
+                }
+            }
+            _ => false,
+        })
+    }
+
     pub fn to_learned(&self, now_ms: u64) -> LearnedLocation {
         LearnedLocation {
             os: self.os.into(),
@@ -449,6 +520,10 @@ pub fn analyze(
             .strip_prefix(&root.path)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
+        if root.is_runtime(&relative) {
+            out.left_out += 1;
+            continue;
+        }
         // "Saved Games" itself is a save folder
         let tags = Tags {
             save: root.portable.to_lowercase().contains("saved"),

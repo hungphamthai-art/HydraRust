@@ -3,7 +3,7 @@
 //! program is Steam's part: only what Steam starts gets the screen in Gaming
 //! Mode, and Steam gives every game its own Proton prefix.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hub_sync::session::{Session, default_folder};
-use hydra_core::api::{HydraApi, Options};
+use hydra_core::api::{ApiError, HydraApi, Options};
 use hydra_core::repacks::{self, Downloader, OptionsContext};
 use hydra_core::{download_sources, executables, library_actions};
 use hydra_db::{Db, keys};
@@ -20,10 +20,13 @@ use hydra_downloads::{installer, layout, removal};
 use serde_json::{Map, Value, json};
 
 use crate::files::{self, Places};
+use crate::identity;
 use crate::programs;
 use crate::sweep::{self, Sweep};
 
 type Answer = Result<Value, String>;
+/// What starts each finished download; none while it is looked for.
+type Offers = Arc<Mutex<HashMap<String, Option<Value>>>>;
 
 /// Nobody asked for anything and nothing is loading: the memory is the
 /// game's.
@@ -31,6 +34,17 @@ const IDLE_MS: u64 = 3 * 60_000;
 const SOURCES_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// As often as the saves.
 const LISTS_EVERY: Duration = Duration::from_secs(10 * 60);
+const FAILURES: &str = "store-failures.json";
+/// How many load at once, as the user wishes.
+const LANES: &str = "hubDownloadsAtOnce";
+const MOST_LANES: usize = 3;
+/// What was unpacked isn't thrown away.
+const KEEP_ARCHIVES: &str = "hubKeepArchives";
+const USUAL_LANES: usize = 2;
+/// A game that is ready stays in the list of downloads for so long.
+const READY_SHOWN_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Steam's list of shortcuts is read again after this.
+const SHORTCUTS_AGE: Duration = Duration::from_secs(8);
 /// There while something loads, so that a restart goes on with it.
 const BUSY_MARK: &str = "store-busy";
 /// The downloads that were started here. The library may come from a Hydra on
@@ -40,33 +54,89 @@ const OURS: &str = "store-downloads.json";
 const FIRST_STORE_MS: f64 = 1_798_628_400_000.0;
 const MOST_PROGRAMS: usize = 40;
 
+/// What goes on now. Each download has its own place in all of it: several
+/// load at once, while others are unpacked.
 #[derive(Default)]
 struct Now {
-    progress: Option<Progress>,
-    extraction: Option<(String, f64)>,
-    failed: Vec<(String, String)>,
-    /// The active download's speeds, a sample every two seconds, and its best.
+    /// By the manager that has the transfer.
+    live: BTreeMap<usize, Live>,
+    unpacking: HashMap<String, f64>,
+    failed: BTreeMap<String, String>,
+    /// Where the failures are kept: this program leaves when it is idle.
+    file: PathBuf,
+}
+
+struct Live {
+    progress: Progress,
+    /// A sample every two seconds, and the best.
     speeds: VecDeque<f64>,
     peak: f64,
+    /// When something last arrived.
+    moved_ms: u64,
 }
 
 const MOST_SPEEDS: usize = 60;
+/// Nothing came for so long: the user is told.
+const STALLED_MS: u64 = 30_000;
 
 impl Now {
-    fn hear(&mut self, progress: Option<Progress>) {
-        let of = |p: &Option<Progress>| p.as_ref().map(|p| p.game_id.clone());
-        if progress.is_some() && of(&progress) != of(&self.progress) {
-            self.speeds.clear();
-            self.peak = 0.0;
+    fn open(file: PathBuf) -> Now {
+        let failed = std::fs::read(&file)
+            .ok()
+            .and_then(|text| serde_json::from_slice(&text).ok())
+            .unwrap_or_default();
+        Now {
+            failed,
+            file,
+            ..Now::default()
         }
-        if let Some(progress) = &progress {
-            self.speeds.push_back(progress.download_speed);
-            self.peak = self.peak.max(progress.download_speed);
-            if self.speeds.len() > MOST_SPEEDS {
-                self.speeds.pop_front();
-            }
+    }
+
+    fn hear(&mut self, lane: usize, progress: Option<Progress>) {
+        let Some(progress) = progress else {
+            self.live.remove(&lane);
+            return;
+        };
+        if self
+            .live
+            .get(&lane)
+            .is_some_and(|l| l.progress.game_id != progress.game_id)
+        {
+            self.live.remove(&lane);
         }
-        self.progress = progress;
+        let live = self.live.entry(lane).or_insert_with(|| Live {
+            progress: progress.clone(),
+            speeds: VecDeque::new(),
+            peak: 0.0,
+            moved_ms: now_ms(),
+        });
+        if progress.download_speed > 0.0 || progress.progress > live.progress.progress {
+            live.moved_ms = now_ms();
+        }
+        live.speeds.push_back(progress.download_speed);
+        live.peak = live.peak.max(progress.download_speed);
+        if live.speeds.len() > MOST_SPEEDS {
+            live.speeds.pop_front();
+        }
+        live.progress = progress;
+    }
+
+    fn of(&self, id: &str) -> Option<&Live> {
+        self.live.values().find(|l| l.progress.game_id == id)
+    }
+
+    fn fail(&mut self, id: &str, error: Option<&str>) {
+        let before = self.failed.get(id).cloned();
+        if before.as_deref() == error {
+            return;
+        }
+        match error {
+            Some(error) => self.failed.insert(id.into(), error.into()),
+            None => self.failed.remove(id),
+        };
+        if let Ok(text) = serde_json::to_vec(&self.failed) {
+            let _ = std::fs::write(&self.file, text);
+        }
     }
 }
 
@@ -104,11 +174,23 @@ impl Moving {
     }
 }
 
+/// The user's own brake, beside Hydra's own wishes.
+const SPEED_LIMIT: &str = "hubSpeedLimit";
+const LEAST_SPEED: u64 = 100 * 1024;
+const MOST_SPEED: u64 = 1 << 30;
+
 pub struct Service {
     db: Arc<Db>,
     api: Arc<HydraApi>,
+    /// The first of `lanes`, for what isn't a transfer.
     manager: Arc<Manager>,
+    lanes: Vec<Arc<Manager>>,
     now: Arc<Mutex<Now>>,
+    /// What starts each finished download, looked for once.
+    offers: Offers,
+    shortcuts: Mutex<Option<(std::time::Instant, Vec<String>)>>,
+    /// Those a crash interrupted while they were unpacked.
+    unpack_again: Mutex<BTreeSet<String>>,
     asked_ms: AtomicU64,
     data: PathBuf,
     refreshing: Mutex<()>,
@@ -193,19 +275,42 @@ pub fn serve() -> Result<(), String> {
         .map_err(|e| format!("app-open: {e}"))?;
     let db = Arc::new(db);
     let api = Arc::new(HydraApi::new(db.clone(), hydra_store::http_client()));
-    let now = Arc::new(Mutex::new(Now::default()));
-    let manager = Manager::new(db.clone(), Some(api.clone()), &data, listener(&now));
+    let now = Arc::new(Mutex::new(Now::open(data.join(FAILURES))));
+    let offers = Offers::default();
+    let lanes: Vec<Arc<Manager>> = (0..MOST_LANES)
+        .map(|n| {
+            Manager::new(
+                db.clone(),
+                Some(api.clone()),
+                &data,
+                listener(&now, &offers, n),
+            )
+        })
+        .collect();
+    Manager::join(&lanes);
+    hydra_downloads::extraction::set_most(1);
+    let manager = lanes[0].clone();
     manager.set_torrent_bridge(Arc::new(crate::torrent::Engine::default()));
     let ours: BTreeSet<String> = std::fs::read(data.join(OURS))
         .ok()
         .and_then(|text| serde_json::from_slice(&text).ok())
         .unwrap_or_else(|| begun_here(&db));
     leave_alone(&db, &ours);
+    let unpack_again = layout::all(&db)
+        .iter()
+        .filter(|d| d.get("extracting").and_then(Value::as_bool) == Some(true))
+        .map(layout::id)
+        .filter(|id| ours.contains(id))
+        .collect();
     let service = Arc::new(Service {
         db,
         api,
         manager,
+        lanes,
         now,
+        offers,
+        shortcuts: Mutex::new(None),
+        unpack_again: Mutex::new(unpack_again),
         asked_ms: AtomicU64::new(now_ms()),
         data,
         refreshing: Mutex::new(()),
@@ -233,7 +338,12 @@ pub fn serve() -> Result<(), String> {
             });
         });
     }
-    service.manager.pause_active_for_quit();
+    for lane in &service.lanes {
+        lane.set_open(false);
+    }
+    for lane in &service.lanes {
+        lane.pause_active_for_quit();
+    }
     Ok(())
 }
 
@@ -272,16 +382,26 @@ fn leave_alone(db: &Db, ours: &BTreeSet<String>) {
     }
 }
 
-fn listener(now: &Arc<Mutex<Now>>) -> Box<dyn Fn(Event) + Send + Sync> {
-    let now = now.clone();
+fn listener(
+    now: &Arc<Mutex<Now>>,
+    offers: &Offers,
+    lane: usize,
+) -> Box<dyn Fn(Event) + Send + Sync> {
+    let (now, offers) = (now.clone(), offers.clone());
     Box::new(move |event| match event {
-        Event::Progress(progress) => lock(&now).hear(progress),
+        Event::Progress(progress) => lock(&now).hear(lane, progress),
         Event::Updated => say(&json!({ "event": "changed" })),
         Event::ExtractionProgress { game_id, progress } => {
-            lock(&now).extraction = Some((game_id, progress));
+            lock(&now).unpacking.insert(game_id, progress);
         }
         Event::ExtractionComplete { game_id, .. } => {
-            lock(&now).extraction = None;
+            {
+                let mut now = lock(&now);
+                now.unpacking.remove(&game_id);
+                now.fail(&game_id, None);
+            }
+            // what was seen before it was whole doesn't count
+            lock(&offers).remove(&game_id);
             say(&json!({ "event": "unpacked", "game": game_id }));
         }
         Event::Completed { game_id, title } => {
@@ -295,18 +415,17 @@ fn listener(now: &Arc<Mutex<Now>>) -> Box<dyn Fn(Event) + Send + Sync> {
                 _ => "unpack-failed".into(),
             };
             let mut now = lock(&now);
-            now.extraction = None;
-            now.failed.retain(|(id, _)| *id != game_id);
-            now.failed.push((game_id.clone(), error.clone()));
+            now.unpacking.remove(&game_id);
+            now.fail(&game_id, Some(&error));
             say(&json!({ "event": "failed", "game": game_id, "error": error }));
         }
         Event::Failed { game_id, error } => {
             let mut now = lock(&now);
-            now.failed.retain(|(id, _)| *id != game_id);
-            now.failed.push((game_id.clone(), error.clone()));
+            now.fail(&game_id, Some(&error));
             say(&json!({ "event": "failed", "game": game_id, "error": error }));
         }
         Event::Halted { game_id, .. } => {
+            lock(&now).fail(&game_id, Some("disk-full"));
             say(&json!({ "event": "failed", "game": game_id, "error": "disk-full" }));
         }
         // what the archives came in is deleted by the download's own setting
@@ -318,10 +437,21 @@ fn listener(now: &Arc<Mutex<Now>>) -> Box<dyn Fn(Event) + Send + Sync> {
 
 impl Service {
     fn start(self: Arc<Self>) {
+        self.open_lanes();
+        self.share_speed();
         let service = self.clone();
         std::thread::spawn(move || {
             service.manager.bootstrap();
-            service.manager.spawn_watch_loop();
+            for lane in &service.lanes {
+                lane.take_next();
+                lane.spawn_watch_loop();
+            }
+            // the archive is still there, or what was begun goes on
+            let again = lock(&service.unpack_again).clone();
+            for id in &again {
+                service.manager.extract(id);
+                lock(&service.unpack_again).remove(id);
+            }
         });
         let service = self.clone();
         std::thread::spawn(move || {
@@ -339,6 +469,10 @@ impl Service {
             loop {
                 std::thread::sleep(Duration::from_secs(5));
                 let busy = self.is_busy();
+                if busy {
+                    self.share_speed();
+                    self.fill_lanes();
+                }
                 let mark = self.data.join(BUSY_MARK);
                 if busy {
                     let _ = std::fs::write(&mark, "");
@@ -353,7 +487,7 @@ impl Service {
     }
 
     fn is_busy(&self) -> bool {
-        self.manager.has_active_download()
+        self.lanes.iter().any(|l| l.has_active_download())
             || lock(&self.moving).is_some()
             || lock(&self.sweep).is_busy()
             || layout::all(&self.db).iter().any(|d| {
@@ -362,6 +496,76 @@ impl Service {
                         || layout::is_queued(d)
                         || d.get("extracting").and_then(Value::as_bool) == Some(true))
             })
+    }
+
+    /// How many load at once.
+    fn at_once(&self) -> usize {
+        self.prefs()[LANES]
+            .as_u64()
+            .map_or(USUAL_LANES, |n| (n as usize).clamp(1, MOST_LANES))
+    }
+
+    fn open_lanes(&self) {
+        let most = self.at_once();
+        for (n, lane) in self.lanes.iter().enumerate() {
+            lane.set_open(n < most);
+        }
+    }
+
+    /// The user's brake is for all of them together.
+    fn share_speed(&self) {
+        let busy = self.lanes.iter().filter(|l| l.has_active_download());
+        let busy = busy.count().max(1) as u64;
+        let each = self.speed_limit().map(|l| (l / busy).max(1024));
+        for lane in &self.lanes {
+            lane.set_speed_limit(each);
+        }
+    }
+
+    /// While one loads the free ones take what waits: a queue that stands
+    /// still is left to the user.
+    fn fill_lanes(&self) {
+        if self.lanes.iter().any(|l| l.has_active_download()) {
+            for lane in self.lanes.iter().filter(|l| l.is_free()) {
+                lane.take_next();
+            }
+        }
+    }
+
+    /// The manager that has this download, else the first.
+    fn lane_of(&self, key: &str) -> &Arc<Manager> {
+        self.lanes
+            .iter()
+            .find(|l| l.has(key))
+            .unwrap_or(&self.manager)
+    }
+
+    /// One that can take it now; else the one whose download began last.
+    fn lane_for(&self, key: &str) -> (&Arc<Manager>, bool) {
+        let may =
+            |lane: &&Arc<Manager>| layout::get(&self.db, key).is_none_or(|d| lane.may_run(&d));
+        if let Some(free) = self.lanes.iter().filter(may).find(|l| l.is_free()) {
+            return (free, true);
+        }
+        let open = self.at_once();
+        let last = self.lanes[..open].iter().filter(may).max_by_key(|l| {
+            l.active_download_id()
+                .and_then(|id| layout::get(&self.db, &id))
+                .and_then(|d| d.get("timestamp").and_then(Value::as_f64))
+                .map_or(0, |t| t as u64)
+        });
+        (last.unwrap_or(&self.manager), false)
+    }
+
+    fn set_at_once(&self, with: &Value) -> Answer {
+        let count = with["count"].as_u64().unwrap_or(0) as usize;
+        if !(1..=MOST_LANES).contains(&count) {
+            return Err("how many?".into());
+        }
+        self.set_pref(LANES, json!(count))?;
+        self.open_lanes();
+        self.fill_lanes();
+        Ok(self.state())
     }
 
     fn is_ours(&self, key: &str) -> bool {
@@ -466,14 +670,43 @@ impl Service {
     fn answer(&self, what: &str, with: &Value) -> Answer {
         match what {
             "state" => Ok(self.state()),
-            "home" => self.home(text(with, "list")),
-            "search" => self.search(text(with, "text")),
+            "home" => self.home(text(with, "list"), with["skip"].as_u64().unwrap_or(0)),
+            "search" => self.search(text(with, "text"), with["skip"].as_u64().unwrap_or(0)),
+            "known" => self.known(with),
             "options" => self.options(with),
             "start" => self.start_download(with),
             "downloads" => Ok(self.downloads()),
+            // the tests' own server; a release build has no such way in
+            "start-from" if cfg!(debug_assertions) => self.begin(
+                text(with, "shop").into(),
+                text(with, "objectId").into(),
+                text(with, "title"),
+                (Downloader::Mediafire, text(with, "url").into(), None),
+                None,
+            ),
             "pause" | "resume" | "cancel" | "unpack" => self.control(what, with),
+            "sooner" | "later" => self.reorder(with, what == "sooner"),
+            "speed-limit" => self.set_speed_limit(with),
+            "at-once" => self.set_at_once(with),
+            "offer-again" => {
+                let (shop, id) = game_of(with)?;
+                lock(&self.offers).remove(&keys::game(&shop, &id));
+                *lock(&self.shortcuts) = None;
+                Ok(self.downloads())
+            }
+            "hide" => self.hide(with),
+            "keep-archives" => {
+                self.set_pref(KEEP_ARCHIVES, json!(with["on"] == true))?;
+                Ok(self.state())
+            }
             "library" => self.library(),
             "forget" => self.forget(with),
+            // into the library, before it is here
+            "keep" => {
+                let (shop, id) = game_of(with)?;
+                self.keep_game(with, &keys::game(&shop, &id));
+                Ok(json!({}))
+            }
             "plan" => self.plan(with),
             "files" => self.files(with),
             "unattended" => unattended(with),
@@ -509,6 +742,17 @@ impl Service {
             "programs" => {
                 let path = Places::here().visible(&path_of(with, "path")?)?;
                 Ok(json!({ "programs": programs::list(&path, text(with, "title")) }))
+            }
+            "program" => {
+                let path = path_of(with, "path")?;
+                let title = text(with, "title");
+                let told = identity::told(&path);
+                Ok(json!({
+                    "found": path.is_file(),
+                    "product": told.as_ref().and_then(|t| t.name()),
+                    "belongs": programs::belongs(&path, title),
+                    "role": programs::role(&path.to_string_lossy()),
+                }))
             }
             "shortcuts" => {
                 let path = path_of(with, "path")?;
@@ -562,7 +806,12 @@ impl Service {
                 Ok(json!({}))
             }
             "speed" => Ok(self.speed()),
-            "record" => self.record(),
+            "record" => self.record(
+                &with["skip"]
+                    .as_array()
+                    .map(|l| l.iter().filter_map(Value::as_u64).collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            ),
             "add-source" => self.add_source(text(with, "url")),
             "remove-source" => {
                 download_sources::remove(
@@ -625,6 +874,9 @@ impl Service {
             "sources": sources,
             // never the token itself
             "realDebrid": !text(&prefs, "realDebridApiToken").is_empty(),
+            "speedLimit": self.speed_limit(),
+            "atOnce": self.at_once(),
+            "keepArchives": prefs[KEEP_ARCHIVES] == true,
             "folder": folder,
             "free": free(&folder),
             "places": places(&folder),
@@ -649,12 +901,12 @@ impl Service {
             .collect()
     }
 
-    fn home(&self, list: &str) -> Answer {
+    fn home(&self, list: &str, skip: u64) -> Answer {
         let list = match list {
             "hot" | "weekly" | "achievements" => list,
             _ => "hot",
         };
-        let query = [("take", "24".to_string()), ("skip", "0".into())];
+        let query = [("take", "24".to_string()), ("skip", skip.to_string())];
         let games = self
             .api
             .get(&format!("/catalogue/{list}"), &query, Options::public())
@@ -662,17 +914,47 @@ impl Service {
         Ok(self.cards(games))
     }
 
-    fn search(&self, wanted: &str) -> Answer {
+    /// The catalogue's own search, and the one for the few words of a box.
+    fn search(&self, wanted: &str, skip: u64) -> Answer {
+        let wanted = wanted.trim();
+        let whole = self.api.post(
+            "/catalogue/search",
+            &json!({
+                "title": wanted, "sortBy": "popularity", "sortOrder": "desc", "tags": [],
+                "publishers": [], "genres": [], "developers": [],
+                "protondbSupportBadges": [], "deckCompatibility": [], "take": 24, "skip": skip,
+            }),
+            Options::public(),
+        );
+        if let Ok(found) = &whole {
+            let cards = self.cards(found["edges"].clone());
+            if cards.as_array().is_some_and(|c| !c.is_empty()) {
+                return Ok(cards);
+            }
+            if skip > 0 {
+                return Ok(json!([]));
+            }
+        }
         let query = [
-            ("query", wanted.trim().to_string()),
-            ("limit", "20".into()),
+            ("query", wanted.to_string()),
+            // as many as the app itself asks for
+            ("limit", "3".into()),
             ("shop", "steam".into()),
         ];
-        let games = self
+        match self
             .api
             .get("/catalogue/search/suggestions", &query, Options::public())
-            .map_err(|e| format!("offline: {e:?}"))?;
-        Ok(self.cards(games))
+        {
+            Ok(found) => Ok(self.cards(found)),
+            Err(_) if whole.is_ok() => Ok(json!([])),
+            Err(ApiError::Status { status, .. }) => Err(format!("catalogue: {status}")),
+            Err(error) => Err(format!("offline: {error}")),
+        }
+    }
+
+    /// Which of the user's sources have games somebody else found.
+    fn known(&self, with: &Value) -> Answer {
+        Ok(self.cards(with["games"].clone()))
     }
 
     /// Every download the user's sources have of the game.
@@ -752,6 +1034,24 @@ impl Service {
                     .filter_map(|p| p.as_str().map(str::to_string))
                     .collect()
             });
+        let size = map.get("fileSize").and_then(Value::as_str);
+        self.begin(
+            shop,
+            object_id,
+            text(with, "title"),
+            (downloader, uri, parts),
+            size,
+        )
+    }
+
+    fn begin(
+        &self,
+        shop: String,
+        object_id: String,
+        title: &str,
+        (downloader, uri, parts): (Downloader, String, Option<Vec<String>>),
+        size: Option<&str>,
+    ) -> Answer {
         let key = keys::game(&shop, &object_id);
         if self.is_ours(&key)
             && self.program(&key).is_none()
@@ -761,18 +1061,16 @@ impl Service {
         }
         let folder = self.folder();
         std::fs::create_dir_all(&folder).map_err(|e| format!("folder: {e}"))?;
-        let size = map.get("fileSize").and_then(Value::as_str);
         // the archive and what comes out of it
         if let (Some(size), Some(free)) = (size.and_then(repacks::parse_bytes), free(&folder))
-            && size > free
+            && size.saturating_add(self.still_to_come()) > free
         {
             return Err("disk-full".into());
         }
-        lock(&self.now)
-            .failed
-            .retain(|(id, _)| *id != keys::game(&shop, &object_id));
+        lock(&self.now).fail(&key, None);
+        lock(&self.offers).remove(&key);
         let payload = StartPayload {
-            title: text(with, "title").into(),
+            title: title.into(),
             object_id: object_id.clone(),
             shop: shop.clone(),
             download_path: folder.to_string_lossy().into_owned(),
@@ -780,7 +1078,7 @@ impl Service {
             uri,
             parts,
             automatically_extract: true,
-            automatically_delete_archive_files: true,
+            automatically_delete_archive_files: self.prefs()[KEEP_ARCHIVES] != true,
             file_size: size.map(str::to_string),
             file_indices: None,
             selected_files_size: None,
@@ -795,16 +1093,109 @@ impl Service {
             None,
         );
         self.set_ours(&key, true)?;
-        let started = if self.manager.has_active_download() {
-            self.manager.add_game_to_queue(payload)
-        } else {
-            self.manager.start_game_download(payload)
+        let torrent = payload.downloader == Downloader::Torrent;
+        let mut free = self.lanes.iter().take(if torrent { 1 } else { MOST_LANES });
+        let started = match free.find(|l| l.is_free()) {
+            Some(lane) => lane.start_game_download(payload),
+            None => self.manager.add_game_to_queue(payload),
         };
+        self.share_speed();
         if let Err(error) = started {
             let _ = self.set_ours(&key, false);
             return Err(error);
         }
         Ok(self.downloads())
+    }
+
+    /// What those that load will still write.
+    fn still_to_come(&self) -> u64 {
+        let number =
+            |d: &layout::Download, name: &str| d.get(name).and_then(Value::as_f64).unwrap_or(0.0);
+        layout::all(&self.db)
+            .iter()
+            .filter(|d| layout::status(d) == "active")
+            .map(|d| (number(d, "fileSize") - number(d, "bytesDownloaded")).max(0.0) as u64)
+            .sum()
+    }
+
+    /// Whether a shortcut of Steam's runs this program.
+    fn is_in_steam(&self, program: &str) -> bool {
+        let mut kept = lock(&self.shortcuts);
+        if kept
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() > SHORTCUTS_AGE)
+        {
+            let list = hub_discovery::machine::Machine::current()
+                .and_then(|m| hub_discovery::shortcuts::all(&m.steam_roots))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.command.to_lowercase())
+                .collect();
+            *kept = Some((std::time::Instant::now(), list));
+        }
+        let program = program.to_lowercase();
+        !program.is_empty()
+            && kept
+                .as_ref()
+                .is_some_and(|(_, list)| list.iter().any(|s| s.contains(&program)))
+    }
+
+    /// What to start a finished download with. It is looked for aside, once;
+    /// none while that goes on.
+    fn offer(&self, key: &str, d: &layout::Download, title: &str, known: &str) -> Option<Value> {
+        let mut offers = lock(&self.offers);
+        if let Some(offer) = offers.get(key) {
+            return offer.clone();
+        }
+        let Some(folder) = installer::download_folder_path(d).filter(|f| f.exists()) else {
+            return Some(json!({ "gone": true }));
+        };
+        offers.insert(key.into(), None);
+        drop(offers);
+        let (all, key, d, title) = (
+            self.offers.clone(),
+            key.to_string(),
+            d.clone(),
+            title.to_string(),
+        );
+        let known = Some(PathBuf::from(known)).filter(|p| p.is_file());
+        std::thread::spawn(move || {
+            // what it is installed from comes before the game itself
+            let found = match installer::find_download_installer(Some(&d)) {
+                Some(installer) => json!({ "installer": installer }),
+                None if folder.is_dir() => {
+                    json!(programs::offer(&folder, &title, known.as_deref()))
+                }
+                None => json!({ "programs": [], "sure": false, "total": 0 }),
+            };
+            lock(&all).insert(key, Some(found));
+            say(&json!({ "event": "changed" }));
+        });
+        None
+    }
+
+    /// Out of the list of downloads; every file stays.
+    fn hide(&self, with: &Value) -> Answer {
+        let (shop, id) = game_of(with)?;
+        let key = keys::game(&shop, &id);
+        self.check_ours(&key)?;
+        let mut one = layout::get(&self.db, &key).ok_or("no download")?;
+        if !layout::is_completed_like(&one) || one.get("extracting") == Some(&json!(true)) {
+            return Err("still-working".into());
+        }
+        one.insert("hubHidden".into(), json!(true));
+        layout::put(&self.db, &one);
+        Ok(self.downloads())
+    }
+
+    /// Unpacked, with a program that Steam has: a game.
+    fn is_ready(&self, d: &layout::Download) -> bool {
+        layout::is_completed_like(d)
+            && d.get("extracting").and_then(Value::as_bool) != Some(true)
+            && !lock(&self.unpack_again).contains(&layout::id(d))
+            && self
+                .program(&layout::id(d))
+                .is_some_and(|p| self.is_in_steam(&p.to_string_lossy()))
     }
 
     fn downloads(&self) -> Value {
@@ -814,64 +1205,93 @@ impl Service {
         all.sort_by_key(|d| std::cmp::Reverse(begun(d)));
         let mut list: Vec<Value> = all
             .iter()
-            // a game that runs from its download is a game now
+            // one that only has a program is no game in Steam yet: it stays
+            // until the user said which file to use
             .filter(|d| {
-                let id = layout::id(d);
-                self.is_ours(&id) && !(layout::is_completed_like(d) && self.program(&id).is_some())
+                let old = begun(d).is_none_or(|at| at + (READY_SHOWN_MS as i64) < now_ms() as i64);
+                self.is_ours(&layout::id(d))
+                    && d.get("hubHidden").and_then(Value::as_bool) != Some(true)
+                    && !(self.is_ready(d) && old)
             })
             .map(|d| {
                 let id = layout::id(d);
                 let game: Value = self.db.get_in(keys::GAMES, &id).unwrap_or_default();
-                let live = now.progress.as_ref().filter(|p| p.game_id == id);
+                let own = now.of(&id);
+                let live = own.map(|l| &l.progress);
                 let field = |name: &str| d.get(name).cloned().unwrap_or_default();
-                let on = |name: &str| field(name).as_bool() == Some(true);
-                let unpacking = now.extraction.as_ref().filter(|(of, _)| *of == id);
-                let error = now.failed.iter().find(|(of, _)| *of == id);
+                let again = lock(&self.unpack_again).contains(&id);
+                let on = |name: &str| {
+                    field(name).as_bool() == Some(true) || again && name == "extracting"
+                };
+                let unpacking = now.unpacking.get(&id);
+                let error = now.failed.get(&id);
+                let finished = layout::is_completed_like(d) && !on("extracting");
+                let ready = self.is_ready(d);
+                // whole is only what came down whole
+                let moves = !finished && !on("extracting");
+                let title = text(&game, "title");
                 json!({
+                    "task": d.get("taskId").and_then(Value::as_str).map_or_else(|| id.clone(), str::to_string),
                     "shop": d.get("shop"), "objectId": d.get("objectId"),
                     "title": game["title"],
-                    "step": if on("extracting") { "unpacking" }
-                        else if layout::is_completed_like(d) { "done" }
+                    "step": if on("extracting") {
+                            if unpacking.is_some() { "unpacking" } else { "unpack-queued" }
+                        }
+                        else if ready { "ready" }
+                        else if finished { "done" }
                         else if on("awaitingDebrid") { "waiting" }
                         else if layout::is_queued(d) { "queued" }
                         else if layout::is_active_like(d) { "loading" }
                         else { "paused" },
-                    "part": unpacking.map(|(_, part)| *part)
-                        .or(live.map(|p| p.progress))
-                        .or(field("progress").as_f64()),
-                    "speed": live.map(|p| p.download_speed),
-                    "speeds": live.map(|_| &now.speeds),
-                    "peak": live.map(|_| now.peak),
-                    "server": live.and_then(|_| hydra_downloads::connections::now()).map(|n| n.0),
-                    "links": live.and_then(|_| hydra_downloads::connections::now()).map(|n| n.1),
+                    "offer": (finished && !ready && error.is_none())
+                        .then(|| self.offer(&id, d, title, text(&game, "executablePath"))),
+                    "part": if on("extracting") { unpacking.copied() }
+                        else { live.map(|p| p.progress).or(field("progress").as_f64()) },
+                    "bytes": field("bytesDownloaded"),
+                    "speed": live.filter(|_| moves).map(|p| p.download_speed),
+                    "speeds": own.filter(|_| moves).map(|l| &l.speeds),
+                    "peak": own.filter(|_| moves).map(|l| l.peak),
+                    // the newest connection: whose it is isn't known of several
+                    "server": live.filter(|_| now.live.len() == 1).and_then(|_| hydra_downloads::connections::now()).map(|n| n.0),
+                    "links": live.filter(|_| now.live.len() == 1).and_then(|_| hydra_downloads::connections::now()).map(|n| n.1),
                     "seeds": live.map(|p| p.num_seeds),
                     "peers": live.map(|p| p.num_peers),
                     "note": live.and_then(|p| {
                         if p.is_reconnecting { Some("reconnecting") }
                         else if p.is_checking_files || p.is_recovering { Some("checking") }
                         else if p.is_downloading_metadata { Some("metadata") }
+                        else if own.is_some_and(|l| now_ms().saturating_sub(l.moved_ms) > STALLED_MS) { Some("stalled") }
                         else { None }
                     }),
                     // one file that came unpacked lies in the shared folder
                     "folder": installer::download_folder_path(d)
                         .and_then(|p| if p.is_dir() { Some(p) } else { Some(p.parent()?.to_path_buf()) })
                         .filter(|p| p.is_dir()),
-                    "leftMs": live.map(|p| p.time_remaining).filter(|t| t.is_finite() && *t > 0.0),
+                    "leftMs": live.filter(|p| moves && p.download_speed > 0.0).map(|p| p.time_remaining).filter(|t| t.is_finite() && *t > 0.0),
                     "size": field("fileSize"),
                     "way": field("downloader").as_i64().and_then(Downloader::from_i64)
                         .map(Downloader::name),
-                    "error": error.map(|(_, e)| e.clone()),
+                    "error": error,
                     "program": game["executablePath"],
                 })
             })
             .collect();
-        const ORDER: [&str; 6] = [
+        // those that wait stand as they will start
+        let state = layout::normalized(&self.db, &all);
+        let turn = |d: &Value| {
+            let id = keys::game(text(d, "shop"), text(d, "objectId"));
+            state.queue_order.iter().position(|q| *q == id)
+        };
+        list.sort_by_key(|d| turn(d).unwrap_or(usize::MAX));
+        const ORDER: [&str; 8] = [
             "loading",
             "unpacking",
+            "unpack-queued",
             "waiting",
             "queued",
             "paused",
             "done",
+            "ready",
         ];
         list.sort_by_key(|d| ORDER.iter().position(|step| *step == text(d, "step")));
         json!(list)
@@ -883,16 +1303,19 @@ impl Service {
         self.check_ours(&key)?;
         match what {
             "pause" => {
-                self.manager.pause_by_id_confirmed(&shop, &id, true);
+                self.lane_of(&key).pause_by_id_confirmed(&shop, &id, true);
             }
             "resume" => {
-                lock(&self.now).failed.retain(|(of, _)| *of != key);
-                self.manager
+                lock(&self.now).fail(&key, None);
+                // of several open ones a free one takes it
+                self.lane_for(&key)
+                    .0
                     .resume_checked(&shop, &id, "interruptActive", None)
                     .map_err(|e| e.message())?;
             }
             "unpack" => {
-                lock(&self.now).failed.retain(|(of, _)| *of != key);
+                lock(&self.now).fail(&key, None);
+                lock(&self.offers).remove(&key);
                 self.manager.extract_game_download(&key);
             }
             _ => {
@@ -903,12 +1326,46 @@ impl Service {
                 if runs_from_it {
                     return Err("not-ours: the game runs from this folder".into());
                 }
-                self.manager.cancel_by_id(&shop, &id);
+                // 7-Zip writes into it: what is under it can't go yet
+                if layout::get(&self.db, &key)
+                    .is_some_and(|d| d.get("extracting") == Some(&json!(true)))
+                {
+                    return Err("still-unpacking".into());
+                }
+                self.lane_of(&key).cancel_by_id(&shop, &id);
+                lock(&self.now).fail(&key, None);
+                lock(&self.offers).remove(&key);
                 removal::delete_game_folder(&self.db, &key, true)?;
                 self.set_ours(&key, false)?;
             }
         }
         Ok(self.downloads())
+    }
+
+    /// One place further up or down among those that wait.
+    fn reorder(&self, with: &Value, up: bool) -> Answer {
+        let (shop, id) = game_of(with)?;
+        self.check_ours(&keys::game(&shop, &id))?;
+        self.manager.move_in_queue(&shop, &id, up);
+        Ok(self.downloads())
+    }
+
+    /// In bytes a second; none: as fast as it goes.
+    fn speed_limit(&self) -> Option<u64> {
+        self.prefs()[SPEED_LIMIT].as_u64().filter(|l| *l > 0)
+    }
+
+    fn set_speed_limit(&self, with: &Value) -> Answer {
+        let limit = with["bytes"].as_u64().unwrap_or(0).min(MOST_SPEED);
+        // slower than this nothing ever arrives
+        let limit = if limit == 0 {
+            0
+        } else {
+            limit.max(LEAST_SPEED)
+        };
+        self.set_pref(SPEED_LIMIT, json!(limit))?;
+        self.share_speed();
+        Ok(self.state())
     }
 
     // ---- the library
@@ -1041,9 +1498,9 @@ impl Service {
         self.keep_game(with, &key);
         // the user said where
         if let Ok(to) = path_of(with, "to") {
-            let programs = programs(&[to]);
-            if let [only] = programs.as_slice() {
-                return self.bind(&key, only);
+            let programs = self.free(&key, programs(&[to]));
+            if let Some(only) = self.sure(with, &programs) {
+                return self.bind(&key, &only);
             }
             if !programs.is_empty() {
                 return Ok(json!({ "programs": programs }));
@@ -1060,7 +1517,15 @@ impl Service {
             Some(&prefix),
         ) {
             let game: Value = self.db.get_in(keys::GAMES, &key).unwrap_or_default();
-            return Ok(json!({ "program": game["executablePath"] }));
+            let program = text(&game, "executablePath");
+            if !self.free(&key, vec![PathBuf::from(program)]).is_empty() {
+                return Ok(json!({ "program": program }));
+            }
+            // it is another game's: nothing was found
+            library_actions::update_game_record(&self.db, &key, |game| {
+                game.remove("executablePath");
+            })
+            .map_err(|e| e.to_string())?;
         }
         let own = self.download_folder(&key);
         let folders = installer::folders_changed_since(
@@ -1068,12 +1533,39 @@ impl Service {
             since,
             &own.into_iter().collect::<Vec<_>>(),
         );
-        let programs = programs(&folders);
-        // one program big enough to be a game needs no question
-        if let [only] = programs.as_slice() {
-            return self.bind(&key, only);
+        let programs = self.free(&key, programs(&folders));
+        // one that is the game's by its name needs no question
+        if let Some(only) = self.sure(with, &programs) {
+            return self.bind(&key, &only);
         }
         Ok(json!({ "programs": programs }))
+    }
+
+    /// Without those that another game of the library is started by.
+    fn free(&self, key: &str, mut programs: Vec<PathBuf>) -> Vec<PathBuf> {
+        let taken: BTreeSet<PathBuf> = self
+            .db
+            .entries::<Value>(keys::GAMES)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(other, _)| other != key)
+            .filter_map(|(_, game)| {
+                let program = text(&game, "executablePath");
+                (!program.is_empty()).then(|| PathBuf::from(program))
+            })
+            .collect();
+        programs.retain(|p| !taken.contains(p));
+        programs
+    }
+
+    /// The only one that is this game's by what it is called. What was found
+    /// alone but is called something else was once taken for the game: any
+    /// folder that changed meanwhile could be meant.
+    fn sure(&self, with: &Value, programs: &[PathBuf]) -> Option<PathBuf> {
+        let title = text(with, "title");
+        let mut own = programs.iter().filter(|p| programs::belongs(p, title));
+        let first = own.next()?;
+        own.next().is_none().then(|| first.clone())
     }
 
     fn bind(&self, key: &str, program: &Path) -> Answer {
@@ -1122,33 +1614,46 @@ impl Service {
 
     /// Why it is slow: see [`crate::speed`]. The download rests meanwhile.
     fn speed(&self) -> Value {
-        let (active, size, now) = {
+        // nothing else may load meanwhile, and nothing takes their places
+        for lane in &self.lanes {
+            lane.set_open(false);
+        }
+        let held: Vec<(&Arc<Manager>, String)> = self
+            .lanes
+            .iter()
+            .filter_map(|l| Some((l, l.active_download_id()?)))
+            .collect();
+        let (size, now) = {
             let state = lock(&self.now);
-            let recent: Vec<f64> = state.speeds.iter().rev().take(10).copied().collect();
-            let speed = recent.iter().sum::<f64>() / recent.len().max(1) as f64;
+            let recent = |l: &Live| {
+                let last: Vec<f64> = l.speeds.iter().rev().take(10).copied().collect();
+                last.iter().sum::<f64>() / last.len().max(1) as f64
+            };
             let size = state
-                .progress
-                .as_ref()
-                .and_then(|p| p.download.get("fileSize")?.as_u64());
-            (self.manager.active_download_id(), size, speed)
+                .live
+                .values()
+                .find_map(|l| l.progress.download.get("fileSize")?.as_u64());
+            (size, state.live.values().map(recent).sum::<f64>())
         };
-        let address = active
-            .as_ref()
+        let address = held
+            .first()
             .and_then(|_| hydra_downloads::connections::address());
-        let game = active.as_deref().and_then(|id| id.split_once(':'));
-        if let Some((shop, id)) = game {
-            self.manager.pause_by_id_confirmed(shop, id, true);
+        for (lane, id) in &held {
+            if let Some((shop, id)) = id.split_once(':') {
+                lane.pause_by_id_confirmed(shop, id, true);
+            }
         }
         let folder = self.folder();
         let _ = std::fs::create_dir_all(&folder);
         let address = address.as_ref().map(|(url, _)| url.as_str());
         let answer = crate::speed::test(address, size, &folder, now);
-        if let Some((shop, id)) = game
-            && let Err(error) = self
-                .manager
-                .resume_checked(shop, id, "interruptActive", None)
-        {
-            eprintln!("after the speed test: {}", error.message());
+        self.open_lanes();
+        for (lane, id) in &held {
+            if let Some((shop, id)) = id.split_once(':')
+                && let Err(error) = lane.resume_checked(shop, id, "interruptActive", None)
+            {
+                eprintln!("after the speed test: {}", error.message());
+            }
         }
         answer
     }
@@ -1179,6 +1684,7 @@ impl Service {
         json!({
             "roots": roots.iter().filter(|(_, p)| p.is_dir()).map(|(name, path)| json!({
                 "name": name, "path": path, "free": free(path),
+                "total": fs2::total_space(path).ok(),
             })).collect::<Vec<_>>(),
             "games": games,
             "moving": lock(&self.moving).as_ref().map(|m| json!({
@@ -1432,18 +1938,20 @@ impl Service {
     /// it knows which there are: gives it the list where that is missing.
     /// Says for every game how it stands: `on` now, `was` already, or `none`
     /// when nothing in the game would write them.
-    fn record(&self) -> Answer {
+    fn record(&self, skip: &[u64]) -> Answer {
         use hydra_core::achievement_game_files::find_steam_settings_directories as settings;
+        use hydra_core::achievement_game_files::uplay_stand_ins as stand_ins;
         let folder = default_folder()?;
         let machine = hub_discovery::machine::Machine::current();
         let lists = hub_sync::trophies::all(&folder);
         let mut seen = std::collections::HashSet::new();
         let mut games = Vec::new();
         for place in hub_sync::trophies::places(&folder, machine.as_ref()) {
-            let Some(program) = place.executable.filter(|p| p.is_file()) else {
+            let Some(program) = place.executable.clone().filter(|p| p.is_file()) else {
                 continue;
             };
-            if !seen.insert(program.clone()) {
+            // the user wants none of it for this game
+            if skip.contains(&place.steam) || !seen.insert(program.clone()) {
                 continue;
             }
             let there = settings(&program);
@@ -1451,7 +1959,7 @@ impl Service {
                 .iter()
                 .filter(|d| !d.join("achievements.json").is_file())
                 .count();
-            let known = || {
+            let known = || -> Result<Vec<Value>, String> {
                 let own = lists
                     .iter()
                     .find(|g| g.steam == Some(place.steam) && g.complete);
@@ -1478,15 +1986,44 @@ impl Service {
                     Ok,
                 )
             };
+            let mut why = String::new();
             if missing > 0 {
                 let id = place.steam.to_string();
-                hydra_core::achievement_metadata::generate("steam", &id, &program, known, &|| {
-                    false
-                })?;
+                // one game's trouble is no other's
+                if let Err(error) = hydra_core::achievement_metadata::generate(
+                    "steam",
+                    &id,
+                    &program,
+                    known,
+                    &|| false,
+                ) {
+                    why = error;
+                }
             }
             let written = there.iter().all(|d| d.join("achievements.json").is_file());
+            // a stand-in for Ubisoft's client is told which there are in its
+            // own settings; both files are kept as they were beside them
+            let ubisofts = stand_ins(&program);
+            let lacking = ubisofts.iter().filter(|(_, on)| !on).count();
+            if there.is_empty() && !ubisofts.is_empty() {
+                let id = place.steam.to_string();
+                let at = hydra_core::uplay_setup::achievement_save_path(
+                    place.app_data(),
+                    Some("steamuser"),
+                    &id,
+                );
+                if lacking > 0 && hydra_core::uplay_setup::configure(&program, &at, known) == 0 {
+                    why = "no numbers".into();
+                }
+                let on = stand_ins(&program).iter().all(|(_, on)| *on);
+                games.push(json!({
+                    "title": place.title, "steam": place.steam, "why": why,
+                    "step": if lacking == 0 { "was" } else if on { "on" } else { "failed" },
+                }));
+                continue;
+            }
             games.push(json!({
-                "title": place.title, "steam": place.steam,
+                "title": place.title, "steam": place.steam, "why": why,
                 "step": if there.is_empty() { "none" }
                     else if missing == 0 { "was" }
                     else if written { "on" }
