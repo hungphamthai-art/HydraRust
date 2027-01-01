@@ -2,7 +2,7 @@ import { callable } from "./calls";
 import { writeOptions } from "./launchOptions";
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { DialogButton, Focusable, ModalRoot, Navigation, showModal, staticClasses } from "@decky/ui";
-import { FileSelectionType, addEventListener, openFilePicker, removeEventListener } from "@decky/api";
+import { addEventListener, removeEventListener } from "@decky/api";
 
 import { RUNNER_NAME, loadDownloads, loadTrophies, notify } from "./data";
 import { catchLive } from "./live";
@@ -32,12 +32,16 @@ interface Job extends StoreGame {
   since: number;
   /** The folder it was told to install into, without questions. */
   to?: string;
+  /** The user presses on in the installer's own window. */
+  hand?: boolean;
 }
 type Pictures = Partial<Record<"tall" | "hero" | "logo" | "wide", [data: string, kind: "jpg" | "png"]>>;
 
 export const ask = callable<[what: string, details: object], any>("store");
 const getArt = callable<[steam: number], Pictures>("art");
 const steam = () => (window as any).SteamClient;
+/** All the power there is while an installer runs: asked for, never forced. */
+const strong = callable<[on: boolean], { on: boolean }>("full_power");
 
 // ---- the installers that run: also known after Steam restarted
 
@@ -219,17 +223,25 @@ let pick: (game: StoreGame, list: string[]) => void = () => undefined;
 export function setPicker(own: typeof pick): void {
   pick = own;
 }
+/** browse.tsx gives this, so install.tsx need not import it (no import cycle). */
+let folderPick: (title: string, button: string, start: string | undefined, done: (path: string) => void) => void = () => undefined;
+export function setFolderPick(own: typeof folderPick): void {
+  folderPick = own;
+}
 
-async function runInstaller(game: StoreGame, installer: string, alone?: { to: string; args: string }): Promise<void> {
+async function runInstaller(game: StoreGame, installer: string, alone?: { to: string; args: string }, hand?: boolean): Promise<void> {
   const app = await shortcut(game.title, installer, undefined, alone?.args ?? "");
-  const job: Job = { ...game, app, since: Date.now(), to: alone?.to };
+  const job: Job = { ...game, app, since: Date.now(), to: alone?.to, hand };
+  void strong(true).catch(() => undefined);
   setJobs([...jobs().filter((one) => one.objectId !== game.objectId), job]);
   Navigation.CloseSideMenus();
   steam().Apps.RunGame(gameId(app), "", -1, 100);
   say(
     game.title,
-    alone
+    alone && !hand
       ? "Đang cài đặt tự động. Sẽ có thông báo khi hoàn tất."
+      : hand
+        ? "Thư mục đã điền sẵn, cứ bấm Next. Giữ nút Steam (hoặc PS, Xbox): cần phải là chuột, R2 là bấm."
       : "Giữ nút Steam (hoặc PS, Xbox): cần phải là chuột, R2 là bấm, thêm X hoặc ô vuông là bàn phím.",
   );
 }
@@ -244,6 +256,7 @@ interface Place {
 function Setup(props: { game: StoreGame; installer: string; closeModal?: () => void }) {
   const [places, setPlaces] = useState<Place[]>([]);
   const [can, setCan] = useState<boolean>();
+  const [hand, setHand] = useState(false);
   useEffect(() => {
     ask("unattended", { installer: props.installer, title: props.game.title })
       .then((answer) => setCan(!!answer?.can))
@@ -255,18 +268,14 @@ function Setup(props: { game: StoreGame; installer: string; closeModal?: () => v
   const alone = async (to: string) => {
     props.closeModal?.();
     try {
-      const answer = await ask("unattended", { installer: props.installer, title: props.game.title, to });
-      if (answer?.args) await runInstaller(props.game, props.installer, answer);
+      const answer = await ask("unattended", { installer: props.installer, title: props.game.title, to, hand });
+      if (answer?.args) await runInstaller(props.game, props.installer, answer, hand);
       else say(props.game.title, explain(answer?.error ?? "Trình cài này không tự chạy được."));
     } catch (error) {
       say(props.game.title, `Không mở được trình cài: ${error}`);
     }
   };
-  const other = async () => {
-    const start = places[0]?.path.split("/").slice(0, -2).join("/") || "/home";
-    const chosen = await openFilePicker(FileSelectionType.FOLDER, start, false, true).catch(() => null);
-    if (chosen) await alone(chosen.realpath || chosen.path);
-  };
+  const other = () => folderPick("Cài vào đâu?", "Cài vào đây", undefined, (path) => void alone(path));
   const small = { fontSize: "11px", opacity: 0.7, overflowWrap: "anywhere" } as const;
   return (
     <ModalRoot closeModal={props.closeModal}>
@@ -274,6 +283,8 @@ function Setup(props: { game: StoreGame; installer: string; closeModal?: () => v
       <div style={{ fontSize: "13px", margin: "4px 0 10px" }}>
         {can === undefined
           ? "Đang xem trình cài…"
+          : hand
+            ? "Chọn chỗ cài ở đây trước. Trình cài sẽ điền sẵn thư mục đó, bạn không phải tìm trong cửa sổ của nó."
           : can
             ? "Chọn chỗ cài. Trình cài sẽ tự chạy hết, không cần chuột."
             : "Trình cài này không tự chạy được. Mở nó rồi giữ nút Steam (hoặc PS, Xbox): cần phải là chuột, R2 là bấm."}
@@ -294,14 +305,15 @@ function Setup(props: { game: StoreGame; installer: string; closeModal?: () => v
         <DialogButton
           style={{ textAlign: "left" }}
           onClick={() => {
+            if (can) return setHand(!hand);
             props.closeModal?.();
             runInstaller(props.game, props.installer).catch((error) =>
               say(props.game.title, `Không mở được trình cài: ${error}`),
             );
           }}
         >
-          <div>Mở trình cài</div>
-          <div style={small}>Tự bấm từng bước trong cửa sổ của nó</div>
+          <div>{hand ? "Quay lại cài tự động" : "Mở trình cài"}</div>
+          <div style={small}>{hand ? "Không phải bấm gì" : "Tự bấm từng bước trong cửa sổ của nó"}</div>
         </DialogButton>
       </Rows>
     </ModalRoot>
@@ -365,7 +377,7 @@ export async function finish(job: Job): Promise<void> {
     notify(
       "warn",
       job.title,
-      job.to
+      job.to && !job.hand
         ? "Trình cài không tự cài được. Trong Tải xuống, chọn Cài đặt rồi Mở trình cài."
         : "Chưa thấy game được cài. Mở Tải xuống và chọn Cài đặt để thử lại.",
     );
@@ -391,6 +403,7 @@ export function startInstalls(): () => void {
       const job = jobs().find((one) => one.app >>> 0 === id);
       if (!job || busy.has(id)) return;
       busy.add(id);
+      void strong(false).catch(() => undefined);
       // Proton writes its last files a moment later
       setTimeout(() => finish(job).finally(() => busy.delete(id)), 2500);
     },

@@ -15,13 +15,14 @@ import { openAt } from "./folders";
 import { change, games, loadDownloads, loadTrophies } from "./data";
 import { state as hub } from "./data";
 import { screenOff } from "./dark";
-import { NumbersLine } from "./numbers";
+import { InstallLine, NumbersLine } from "./numbers";
+import { runs } from "./remote";
 import { chooseProgram } from "./game";
 import { learnTrophies } from "./trophies";
 import { usePageActs, ACCENT, Art, Banner, Button, Card, Empty, Facts, GREEN, Graph, Guard, Head, List, ListRow, Meter, SUB, Tabs, Text, line } from "./kit";
 import { Box, Icon, Item, Line, PadRow, Pill, Row, T, Thumb } from "./panel";
 import { Styles } from "./theme";
-import { AMBER, explain, say, size } from "./shared";
+import { ago, AMBER, explain, say, size } from "./shared";
 
 /**
  * Finding, downloading and installing games without leaving the menu. Where
@@ -301,6 +302,22 @@ const WHYS: Record<string, string> = { known: "Đúng file trong danh sách game
 /** Never more than is known: no size, no percentage. */
 const percent = (one: Loading) => (one.part === null || one.part === undefined || (one.step !== "unpacking" && !one.size) ? (one.bytes ? size(one.bytes) : "—") : `${Math.min(100, Math.max(0, Math.floor(one.part * 100)))}%`);
 
+const GONE: Record<string, string> = { hidden: "Bạn đã bấm Ẩn, file vẫn còn", removed: "Đã xóa hoặc hủy", failed: "Không bắt đầu tải được" };
+/** What is no longer in the list, and why: none goes without a word. */
+function Left() {
+  const [left, setLeft] = useState<{ title: string | null; why: string; error?: string; atMs: number }[]>([]);
+  useEffect(() => {
+    get<typeof left>("left").then((list) => Array.isArray(list) && setLeft(list.filter((one) => one.title && Date.now() - one.atMs < 3 * 86400e3).slice(0, 4)), () => undefined);
+  }, []);
+  if (!left.length) return null;
+  return (
+    <Box style={{ gap: "5px" }}>
+      <T size={12} bold>Không còn trong danh sách</T>
+      {left.map((one) => <T key={one.atMs} size={11} color={SUB} lines={2}>{`${one.title}: ${GONE[one.why] ?? one.why}${one.error ? `. ${explain(one.error).replace(/\.$/, "")}` : ""}, ${ago(one.atMs)}`}</T>)}
+    </Box>
+  );
+}
+
 function words(one: Loading): string {
   if (one.error) return explain(one.error);
   switch (one.step) {
@@ -529,7 +546,7 @@ export function Downloads({ files, look }: { files: () => void; look: () => void
     }
     if (one.error) return <PadRow gap={7}>{pill("Giải nén lại", () => act(one, () => get("unpack", one)), true)}{remove}</PadRow>;
     const job = jobOf(one);
-    if (job) return <PadRow gap={7}>{pill("Đã cài xong", () => act(one, () => finish(job)), true)}{pill("Mở lại", () => act(one, () => install(one)))}</PadRow>;
+    if (job) return <>{runs().some((now) => now.appid >>> 0 === job.app >>> 0) && <InstallLine />}<PadRow gap={7}>{pill("Đã cài xong", () => act(one, () => finish(job)), true)}{pill("Mở lại", () => act(one, () => install(one)))}</PadRow></>;
     if (!offer) return null;
     if (offer.gone) return <PadRow gap={7}>{hide}</PadRow>;
     if (offer.installer) return <><PadRow gap={7}>{pill("Cài đặt", () => openInstaller(one, offer.installer!), true)}{all("Chọn file khác")}</PadRow><PadRow gap={7}>{inFolder(one)}{remove}</PadRow></>;
@@ -716,6 +733,7 @@ export function Downloads({ files, look }: { files: () => void; look: () => void
         {tab === "now" && active.length > 1 && <T size={11} color={SUB}>{[many("loading", "đang tải"), many("unpacking", "đang giải nén"), many("unpack-queued", "chờ giải nén"), rate ? `${size(rate)}/giây` : ""].filter(Boolean).join(" · ")}</T>}
         {tab === "now" && active.length > 0 && <NumbersLine />}
         {shown.map(big)}
+        {tab === "done" && <Left />}
         {tab === "now" &&
           next.map((one, at) => (
             <Item key={one.task} high={39} left={<Thumb title={one.title} steam={steamOf(one)} w={26} h={28} />} title={one.title} text={[one.size ? size(one.size) : "", one.step === "paused" ? "đã dừng" : "đang chờ"].filter(Boolean).join(" · ")} right={<T size={11} color={SUB} style={{ flex: "none" }}>#{at + 1 + active.length}</T>} open={() => setTab("next")} />

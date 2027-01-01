@@ -769,6 +769,7 @@ class Plugin:
             job["gone"] = True
         self.report_task.cancel()
         await asyncio.to_thread(self.rest.light)
+        await asyncio.to_thread(self.rest.strong, False, self._environment())
         if self.__dict__.get("session_task"):
             self.session_task.cancel()
             self.sessions.end()
@@ -2050,6 +2051,10 @@ class Plugin:
     async def device_numbers(self):
         """The sensors, for the line beside a download. Only when asked."""
         return await asyncio.to_thread(self.numbers.look, decky.DECKY_USER_HOME)
+
+    async def full_power(self, on: bool):
+        """While an installer runs."""
+        return await asyncio.to_thread(self.rest.strong, bool(on), self._environment())
 
     async def health_facts(self):
         """What Game Hub's own parts are like now. Only reads."""

@@ -3,7 +3,7 @@ import { DialogButton, Focusable, ModalRoot, TextField, showModal, staticClasses
 import { useEffect, useRef, useState } from "react";
 import { LuCornerLeftUp, LuFile, LuFolder, LuFolderPlus, LuHardDrive } from "react-icons/lu";
 
-import { Rows, ask } from "./install";
+import { Rows, ask, setFolderPick } from "./install";
 import { GREEN, GREY, explain, size } from "./shared";
 
 /** Choosing a folder or a file with the pad: A opens, B goes up, and the
@@ -193,3 +193,5 @@ export const pickFolder = (title: string, button: string, start: string | undefi
   showModal(<Browser title={title} button={button} start={start} files={false} done={done} />);
 export const pickFile = (title: string, start: string | undefined, done: (path: string) => void) =>
   showModal(<Browser title={title} button="" start={start} files done={done} />);
+
+setFolderPick(pickFolder);

@@ -20,12 +20,15 @@ EVENT = struct.Struct("qqHHi")
 LOGIN = "org.freedesktop.login1"
 # longer than any night: nothing holds it for ever
 MOST = "43200"
+# an installer that was forgotten
+STRONG = "14400"
 
 
 class Rest:
     def __init__(self, kept, lights=LIGHTS, screens=SCREENS, inputs=INPUTS):
         self.kept, self.lights, self.screens, self.inputs = kept, lights, screens, inputs
         self.guard, self.listening = None, None
+        self.power = None
 
     # ---- the panel
 
@@ -193,15 +196,35 @@ class Rest:
 
     def let_sleep(self):
         guard, self.guard = self.guard, None
-        if guard and guard.poll() is None:
-            # the group: what it runs goes with it
-            for sign in (15, 9):
-                with contextlib.suppress(OSError):
-                    os.killpg(guard.pid, sign)
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    guard.wait(2)
-                    break
+        _end(guard)
         return {"awake": False}
+
+    # ---- all the power, while an installer unpacks
+
+    def strong(self, on, env):
+        """Asks the system's own power service to hold `performance`; it goes
+        back to what the user set as soon as this ends. No limit of the device
+        is written. {"on"}: whether it is held."""
+        held, self.power = self.power, None
+        _end(held)
+        if on:
+            with contextlib.suppress(OSError):
+                self.power = subprocess.Popen(["powerprofilesctl", "launch", "--profile", "performance", "--reason", "Game Hub", "sleep", STRONG], env={**env, "XDG_RUNTIME_DIR": env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                time.sleep(0.8)
+                if self.power.poll() is not None:
+                    self.power = None
+        return {"on": self.power is not None}
+
+
+def _end(held):
+    """Ends one that holds something, and what it runs."""
+    if held and held.poll() is None:
+        for sign in (15, 9):
+            with contextlib.suppress(OSError):
+                os.killpg(held.pid, sign)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                held.wait(2)
+                break
 
 
 def _own():

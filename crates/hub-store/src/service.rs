@@ -50,6 +50,9 @@ const BUSY_MARK: &str = "store-busy";
 /// The downloads that were started here. The library may come from a Hydra on
 /// this device, and its downloads are not ours: the games may run from them.
 const OURS: &str = "store-downloads.json";
+/// What was in the list, and what left it and why: none goes without a word.
+const LEFT: &str = "store-downloads-left.json";
+const LEFT_KEPT: usize = 20;
 /// Version 1.0.15 wrote no such list. What began after it came out is ours.
 const FIRST_STORE_MS: f64 = 1_798_628_400_000.0;
 const MOST_PROGRAMS: usize = 40;
@@ -568,6 +571,69 @@ impl Service {
         Ok(self.state())
     }
 
+    /// Compares the list with the one before. A download that is still there
+    /// but was lost from ours comes back; one that went is written down.
+    fn note_left(&self, all: &[layout::Download]) {
+        let path = self.data.join(LEFT);
+        let mut kept: Value = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| json!({ "known": {}, "left": [] }));
+        let before = kept.clone();
+        let mut known = kept["known"].as_object().cloned().unwrap_or_default();
+        let mut left = kept["left"].as_array().cloned().unwrap_or_default();
+        let gone: Vec<String> = known.keys().cloned().collect();
+        for key in gone {
+            let here = all.iter().find(|d| layout::id(d) == key);
+            let why = match here {
+                None => "removed",
+                Some(d) if d.get("hubHidden") == Some(&json!(true)) => "hidden",
+                Some(d) if layout::status(d) == "removed" => "removed",
+                Some(_) => {
+                    if !self.is_ours(&key) {
+                        let _ = self.set_ours(&key, true);
+                    }
+                    continue;
+                }
+            };
+            let title = known.remove(&key).unwrap_or_default();
+            left.insert(0, json!({ "title": title, "why": why, "atMs": now_ms() }));
+        }
+        for d in all {
+            let key = layout::id(d);
+            if self.is_ours(&key)
+                && d.get("hubHidden") != Some(&json!(true))
+                && layout::status(d) != "removed"
+                && !known.contains_key(&key)
+            {
+                let game: Value = self.db.get_in(keys::GAMES, &key).unwrap_or_default();
+                known.insert(key, game["title"].clone());
+            }
+        }
+        left.truncate(LEFT_KEPT);
+        kept = json!({ "known": known, "left": left });
+        if kept != before {
+            let _ = std::fs::write(&path, kept.to_string());
+        }
+    }
+
+    /// Ended before it was in the list.
+    fn note_failed(&self, title: &str, error: &str) {
+        let path = self.data.join(LEFT);
+        let mut kept: Value = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| json!({ "known": {}, "left": [] }));
+        if let Some(left) = kept["left"].as_array_mut() {
+            left.insert(
+                0,
+                json!({ "title": title, "why": "failed", "error": error, "atMs": now_ms() }),
+            );
+            left.truncate(LEFT_KEPT);
+        }
+        let _ = std::fs::write(&path, kept.to_string());
+    }
+
     fn is_ours(&self, key: &str) -> bool {
         lock(&self.ours).contains(key)
     }
@@ -695,6 +761,10 @@ impl Service {
                 Ok(self.downloads())
             }
             "hide" => self.hide(with),
+            "left" => Ok(std::fs::read(self.data.join(LEFT))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .map_or_else(|| json!([]), |kept| kept["left"].clone())),
             "keep-archives" => {
                 self.set_pref(KEEP_ARCHIVES, json!(with["on"] == true))?;
                 Ok(self.state())
@@ -1102,6 +1172,7 @@ impl Service {
         self.share_speed();
         if let Err(error) = started {
             let _ = self.set_ours(&key, false);
+            self.note_failed(title, &error);
             return Err(error);
         }
         Ok(self.downloads())
@@ -1199,8 +1270,9 @@ impl Service {
     }
 
     fn downloads(&self) -> Value {
-        let now = lock(&self.now);
         let mut all = layout::all(&self.db);
+        self.note_left(&all);
+        let now = lock(&self.now);
         let begun = |d: &layout::Download| d.get("timestamp").and_then(Value::as_i64);
         all.sort_by_key(|d| std::cmp::Reverse(begun(d)));
         let mut list: Vec<Value> = all
@@ -2112,13 +2184,17 @@ fn unattended(with: &Value) -> Answer {
         return Err("this folder's name can't be used".into());
     }
     std::fs::create_dir_all(&folder).map_err(|e| format!("{shown}: {e}"))?;
+    // `hand`: the user presses on in its own window, where only the folder is
+    // filled in: the list of folders there can't be scrolled with a pad
+    let quiet = if with["hand"] == true {
+        "/SP-"
+    } else {
+        "/SILENT /SP- /SUPPRESSMSGBOXES /NOCANCEL /NORESTART"
+    };
     Ok(json!({
         "can": true,
         "to": folder,
-        "args": format!(
-            "/SILENT /SP- /SUPPRESSMSGBOXES /NOCANCEL /NORESTART /DIR=\"Z:{}\"",
-            shown.replace('/', "\\")
-        ),
+        "args": format!("{quiet} /DIR=\"Z:{}\"", shown.replace('/', "\\")),
     }))
 }
 
@@ -2188,6 +2264,26 @@ fn programs(folders: &[PathBuf]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_installer_gets_the_folder_also_when_the_user_presses_on() {
+        let root = tempfile::tempdir().unwrap();
+        let installer = root.path().join("setup.exe");
+        std::fs::write(&installer, b"MZ .. Inno Setup ..").unwrap();
+        let ask = |hand: bool| {
+            unattended(&json!({
+                "installer": installer, "title": "A: Game", "to": root.path(), "hand": hand,
+            }))
+            .unwrap()["args"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let folder = format!("/DIR=\"Z:{}\"", root.path().join("A Game").to_string_lossy().replace('/', "\\"));
+        assert_eq!(ask(true), format!("/SP- {folder}"));
+        assert!(ask(false).starts_with("/SILENT") && ask(false).ends_with(&folder));
+        assert!(root.path().join("A Game").is_dir());
+    }
 
     #[test]
     fn the_games_program_comes_before_the_small_ones() {

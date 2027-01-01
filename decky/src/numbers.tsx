@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { LuActivity } from "react-icons/lu";
 
 import { callable } from "./calls";
-import { Box, DIM, Icon, Item, T } from "./panel";
+import { Box, DIM, Icon, Item, T, WARN } from "./panel";
 import { size } from "./shared";
 
 /** What the device's sensors say, beside a download. Read only while it is on
@@ -74,3 +74,36 @@ export function NumbersLine() {
     </>
   );
 }
+
+/** What an installer is at, out of what the device does: with its window on top
+ * nobody sees whether it works, waits, or is held back by the power. */
+export function InstallLine() {
+  const [now, setNow] = useState<Numbers>();
+  const [still, setStill] = useState(0);
+  useEffect(() => {
+    let gone = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const look = async () => {
+      const found = await getNumbers().catch(() => undefined);
+      if (gone) return;
+      if (found && typeof found.atMs === "number") {
+        setNow(found);
+        setStill((count) => (idle(found) ? count + 1 : 0));
+      }
+      timer = setTimeout(look, 3000);
+    };
+    void look();
+    return () => {
+      gone = true;
+      clearTimeout(timer);
+    };
+  }, []);
+  if (!now) return null;
+  return (
+    <>
+      <T size={11} color={DIM}>{`CPU ${said(now.cpuBusy, "%")} · ${said(now.apuWatts, " W")} · ghi ${speed(now.diskWrite)}`}</T>
+      <T size={11} color={still > 20 ? WARN : DIM} lines={2}>{still > 20 ? "Một phút nay máy gần như không làm gì: trình cài đang chờ hoặc bị treo. Xem cửa sổ của nó." : idle(now) ? "Trình cài chưa dùng tới CPU và ổ đĩa" : "Trình cài đang chạy"}</T>
+    </>
+  );
+}
+const idle = (now: Numbers) => typeof now.cpuBusy === "number" && now.cpuBusy < 3 && Number(now.diskWrite ?? 0) < 1e6 && Number(now.diskRead ?? 0) < 1e6;

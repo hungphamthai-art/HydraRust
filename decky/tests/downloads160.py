@@ -93,3 +93,11 @@ assert "e" not in {one["objectId"] for one in s.ask("hide", game("e"))}; assert 
 s.ask("cancel", game("a")); s.ask("start-from", {**game("a"), "url": URL + "a"}); s.until("a is unpacked", lambda d: d["a"]["step"] == "unpacking", 120); s.p.kill(); s.p.wait()
 s = Store(); s.until("and again", lambda d: d["a"]["step"] == "done" and d["a"]["offer"] and d["a"]["offer"]["programs"], 120)
 s.p.stdin.close(); s.p.wait(20); print("Downloads 1.6.0 passed")
+# what left the list is written down; one that was only lost comes back (1.8.x)
+ours = next(os.path.join(a, "store-downloads.json") for a, _, f in os.walk(H) if "store-downloads.json" in f)
+left = json.load(open(ours.replace(".json", "-left.json")))["left"]; assert ("Eee", "hidden") in [(x["title"], x["why"]) for x in left], left
+had = json.load(open(ours)); json.dump([x for x in had if not x.endswith(":b")], open(ours, "w"))
+s = Store(); assert "b" in s.until("b is back", lambda d: "b" in d, 15)
+bad = s.ask("start-from", {"shop": "steam", "objectId": "zz", "title": "Zed", "url": "http://127.0.0.1:1/none"}); print("bad start:", bad if "error" in bad else [x["error"] for x in bad if x["objectId"] == "zz"])
+now = s.ask("left"); seen = s.list; assert "zz" in {x["objectId"] for x in s.ask("downloads")} or now[0]["title"] == "Zed", now
+s.p.stdin.close(); s.p.wait(20); print("downloads 1.8 passed")

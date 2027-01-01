@@ -1,0 +1,12 @@
+exec(open('run170.py').read().split("with sync_playwright()")[0])
+L=dict(task='t1',shop='steam',objectId='10',title='Game Thử',step='done',offer=dict(installer='/d/setup.exe'),part=None,bytes=1,size=5.4e10,way='x',folder='/d',error=None)
+with sync_playwright() as pw:
+    b=launch(pw); pg=page(b,h=560,_data=data,look=LOOK); errs=[]; pg.on('pageerror',lambda e: errs.append(str(e)))
+    pg.evaluate("""one=>{window.ASK=[];const old=MOCK.store;MOCK.store=(w,d)=>{ASK.push([w,d]);return w==='downloads'?[one]:w==='left'?[{title:'Game Kia',why:'failed',error:'disk-full: x',atMs:Date.now()-6e5}]:w==='unattended'?(d.to?{can:true,to:d.to+'/Game',args:'/SP- /DIR=x'}:{can:true}):w==='state'?{places:[{path:'/home/deck/Games/Game Hub',free:5e11}],speedLimit:0,free:5e11}:typeof old==='function'?old(w,d):old};
+      window.POW=[];MOCK.full_power=on=>{POW.push(on);return{on}};MOCK.device_numbers=()=>({atMs:Date.now(),cpuBusy:1,apuWatts:8,diskWrite:0,diskRead:0});
+      const A=SteamClient.Apps;A.AddShortcut=async()=>77;for(const n of ['SetShortcutName','SetShortcutExe','SetShortcutStartDir','SetAppLaunchOptions','SetShortcutLaunchOptions','SpecifyCompatTool'])A[n]=()=>{};A.GetAvailableCompatTools=async()=>[];A.RunGame=()=>{window.RAN=true;SteamUIStore.RunningApps=[{appid:77}]};window.SteamUIStore=window.SteamUIStore||{};const o={strLaunchOptions:'',strShortcutExe:'x'};A.SetAppLaunchOptions=A.SetShortcutLaunchOptions=(i,v)=>{o.strLaunchOptions=v};A.RegisterForAppDetails=(i,f)=>{f(o);return{unregister(){}}};(window.appDetailsStore=window.appDetailsStore||{}).GetAppDetails=()=>o}""",L)
+    go(pg,5); press(pg,'Tải xuống'); pg.wait_for_timeout(900); t=pg.locator('.gh-mid').inner_text(); print(t[:500].replace('\n','|')); assert 'Game Kia' in t and 'Không bắt đầu tải được' in t
+    press(pg,'Cài đặt','.gh-mid .gh-pill'); pg.wait_for_timeout(500); pg.screenshot(path='x0.png'); pg.get_by_text('Mở trình cài',exact=True).click(); pg.wait_for_timeout(300); pg.screenshot(path='x1.png'); assert 'điền sẵn' in pg.locator('body').inner_text()
+    pg.get_by_text('Ổ trong máy').click(); pg.wait_for_timeout(9000); a=[x for x in pg.evaluate('ASK') if x[0]=='unattended' and x[1].get('to')]; print(a,pg.evaluate('[window.RAN,POW]')); assert a[0][1]['hand'] is True and pg.evaluate('POW')==[True]
+    pg.wait_for_timeout(1500); t=pg.locator('.gh-mid').inner_text(); print(t[:400].replace('\n','|')); pg.screenshot(path='x2.png'); assert not errs,errs; b.close()
+print('run181 OK')

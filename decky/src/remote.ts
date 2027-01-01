@@ -170,7 +170,7 @@ export async function setWish(uuid: string, wish: Wish, app?: number): Promise<v
 // ---- Steam
 
 /** What Steam runs now. */
-const runs = (): { appid: number; display_name?: string }[] => (window as any).SteamUIStore?.RunningApps ?? (Router as any)?.RunningApps ?? [];
+export const runs = (): { appid: number; display_name?: string }[] => (window as any).SteamUIStore?.RunningApps ?? (Router as any)?.RunningApps ?? [];
 /** Whether Steam still runs our Moonlight. */
 export function streams(): boolean {
   const id = shortcutOf(REMOTE_NAME);

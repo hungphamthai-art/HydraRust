@@ -1,3 +1,10 @@
+# Game Hub 1.8, sửa phần cài game và tải xuống
+
+- Mở trình cài: chọn thư mục ngay trong Game Hub bằng tay cầm, trình cài nhận sẵn thư mục đó. Không phải cuộn trong cửa sổ của nó.
+- Thẻ Trình cài đã mở hiện CPU, công suất, tốc độ ghi ổ, và báo khi trình cài đứng yên quá một phút.
+- Lúc cài, xin hệ thống chế độ hiệu năng cao và trả lại khi xong. Không đổi giới hạn điện của máy.
+- Mục Xong ghi lại game đã rời danh sách và lý do. Game bị lỗi ngay lúc bắt đầu tải không còn mất im lặng.
+
 # Game Hub 1.8
 
 App PC (Windows)
