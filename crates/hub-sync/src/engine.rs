@@ -29,6 +29,7 @@ use crate::repair;
 use crate::store::Store;
 use crate::trace::{self, What};
 
+pub mod learn;
 mod together;
 
 pub(crate) const VERSIONS: &str = "versions";

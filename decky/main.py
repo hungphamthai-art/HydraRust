@@ -696,6 +696,8 @@ class Plugin:
         self.scanner = None
         self.scanned = None
         self.sign_in = None
+        self.learning = None
+        self.learn_lock = asyncio.Lock()
         self.finder = None
         self.addresses = {}
         self.shelves = {}
@@ -843,6 +845,8 @@ class Plugin:
         """The program's answer: its JSON, {} when it says nothing, or
         {"error": ...}."""
         for _ in range(BUSY_RETRIES):
+            if getattr(self, "learning", None) and args[0] in ("sync","choose","choose-into","folders","copy","carry","take-back","share","confirm","ignore","import","repair","clean"):
+                return {"error":"Kết thúc học vị trí save trước khi thay đổi dữ liệu."}
             process = await self._start(*args)
             try:
                 output, _ = await asyncio.wait_for(process.communicate(), seconds)
@@ -942,6 +946,8 @@ class Plugin:
         return answer
 
     async def set_auto(self, on: bool):
+        if on and getattr(self, "learning", None):
+            return {"error": "Đang học vị trí save."}
         os.makedirs(decky.DECKY_PLUGIN_SETTINGS_DIR, exist_ok=True)
         with open(self._settings_file(), "w", encoding="utf-8") as file:
             json.dump({**self._settings(), "auto": bool(on)}, file)
@@ -3012,7 +3018,38 @@ class Plugin:
 
     # ---- the search while playing
 
+    async def learn_start(self, game: str, system: str, version: str):
+        if self.learn_lock.locked() or self.learning:
+            return {"error":"Đang học vị trí save."}
+        async with self.learn_lock:
+            live = await self.live()
+            if self.playing or live.get("running") or live.get("error"):
+                return {"error":"Đóng game và chờ đồng bộ hoàn tất."}
+            check = await self.look_into(game, system, version, {})
+            if check.get("running") is not False:
+                return {"error":check.get("error") or "Chưa xác nhận game đã đóng."}
+            await self.set_auto(False)
+            await self.stop_finding()
+            self.learning = (game, system, version, str(int(time.time()*1000)))
+            try:
+                self.finder = await self._start("find", game)
+            except Exception:
+                self.learning = None
+                raise
+            asyncio.create_task(self._follow_finder(self.finder))
+            return {}
+
+    async def learn_check(self, token: str):
+        if not self.learning or self.learn_lock.locked():
+            return {"error":"Hãy đợi hoặc dò lại."}
+        async with self.learn_lock:
+            if not self.finder or self.finder.returncode != 0:
+                return {"error":"Đợi game đóng hẳn và lượt dò kết thúc."}
+            return await self._run("learn-save", *self.learning, token or "-", seconds=SYNC_SECONDS)
+
     async def find(self, game: str):
+        if getattr(self, "learning", None):
+            return {"error":"Kết thúc học vị trí save trước."}
         """Starts it. It lives on when the page closes; "finding" is sent at
         every step."""
         await self.stop_finding()
@@ -3036,9 +3073,17 @@ class Plugin:
             await asyncio.sleep(1.5)
 
     async def finding(self):
-        return await self._run("finding", seconds=20)
+        result = await self._run("finding", seconds=20)
+        if getattr(self,"learning",None):
+            if result.get("game") != self.learning[0] or result.get("atMs",0) < int(self.learning[3]):
+                result = {"game":self.learning[0],"title":"Học vị trí save","places":[],"step":"preparing" if self.finder and self.finder.returncode is None else "nothing"}
+            result["learning"] = True
+        return result
 
     async def stop_finding(self):
+        if getattr(self,"learning",None) and self.learn_lock.locked():
+            return
+        self.learning = None
         process, self.finder = self.finder, None
         await self._stop(process)
         # also one that ended, or that an earlier start of the plugin left

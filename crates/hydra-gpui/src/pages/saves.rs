@@ -876,6 +876,20 @@ impl SavesPage {
                         crate::data::format_bytes(size as f64)
                     ))),
             )
+            .when_some(version, |d, source| {
+                let origin=source.id.clone();
+                let who=source.device.clone();
+                let game_id=id.clone();
+                let os=system.clone();
+                d.child(button(("saves-learn",index),ButtonTheme::Outline).label("Học vị trí").on_click(cx.listener(move|_,_,_,cx|{
+                    let (game_id,os,origin)=(game_id.clone(),os.clone(),origin.clone());
+                    let weak=cx.entity().downgrade();
+                    modal::confirm(Confirm::new("Học vị trí save".into(),format!("Nguồn: {who}. Đóng game trước. Tự đồng bộ sẽ tắt cho mọi game đến khi bạn bật lại.").into(),"Bắt đầu dò".into(),t("cancel"),false,move|_,cx|{
+                        hub_sync::learn(game_id,os,origin);
+                        let _=weak.update(cx,|p,cx|p.close_details(cx));
+                    }),cx);
+                })))
+            })
             .when(!same, |d| {
                 d.child(
                     button(("saves-use", index), ButtonTheme::Outline)
@@ -1294,8 +1308,7 @@ impl SavesPage {
         if !game.together.is_empty() {
             let count = (game.together.len() + 1).to_string();
             out.push(
-                small(tr_with("hub_saves.together", &[("count", count.into())]))
-                    .into_any_element(),
+                small(tr_with("hub_saves.together", &[("count", count.into())])).into_any_element(),
             );
         }
         if !game.parted.is_empty() {
@@ -1560,7 +1573,66 @@ impl Render for SavesPage {
             if let Some(live) = &view.live {
                 content = content.child(self.progress(live));
             }
-            if let Some(finding) = &view.finding {
+            if let Some(task) = &view.learning {
+                let phase = match view.finding.as_ref() {
+                    Some(f) if f.running => "Đang theo dõi. Lưu ở slot trống rồi thoát game.",
+                    Some(f) if f.step == Step::Waiting => "Đã sẵn sàng. Bây giờ hãy mở game.",
+                    Some(f) if f.step == Step::Nothing => "Chưa thấy tiến độ. Kết thúc để dò lại.",
+                    Some(f) if f.step == Step::Found => "Game đã đóng.",
+                    Some(_) => "Đang chuẩn bị…",
+                    None => "Dò bị gián đoạn. Hãy kết thúc và thử lại.",
+                };
+                let ready = view
+                    .finding
+                    .as_ref()
+                    .is_some_and(|f| !f.running && f.step == Step::Found);
+                let mut panel = card()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(format!(
+                        "Học vị trí • {} • Tự đồng bộ đang tắt",
+                        view.finding.as_ref().map_or("", |f| f.title.as_str())
+                    ))
+                    .child(phase)
+                    .child(task.message.clone());
+                if !task.busy {
+                    if let Some(preview) = task.preview.as_ref().filter(|p| !p.changes.is_empty()) {
+                        let token = preview.token.clone();
+                        let details = task.message.clone();
+                        panel = panel.child(
+                            button("learn-apply", ButtonTheme::Primary)
+                                .label("Sao lưu và chép")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    let token = token.clone();
+                                    modal::confirm(
+                                        Confirm::new(
+                                            "Đúng người chơi và phiên bản tương thích?".into(),
+                                            details.clone().into(),
+                                            "Sao lưu và chép".into(),
+                                            t("cancel"),
+                                            true,
+                                            move |_, _| hub_sync::learn_check(Some(token)),
+                                        ),
+                                        cx,
+                                    );
+                                })),
+                        );
+                    } else if ready && task.preview.is_none() {
+                        panel = panel.child(
+                            button("learn-check", ButtonTheme::Outline)
+                                .label("Kiểm tra file")
+                                .on_click(cx.listener(|_, _, _, _| hub_sync::learn_check(None))),
+                        );
+                    }
+                    panel = panel.child(
+                        button("learn-close", ButtonTheme::Outline)
+                            .label("Kết thúc học")
+                            .on_click(cx.listener(|_, _, _, _| hub_sync::stop_finding())),
+                    );
+                }
+                content = content.child(panel);
+            } else if let Some(finding) = &view.finding {
                 content = content.child(self.finding(finding, cx));
             }
             if let Some(error) = view.error.as_ref().filter(|_| view.live.is_none()) {

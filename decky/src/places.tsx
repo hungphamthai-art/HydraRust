@@ -488,6 +488,44 @@ function Track({
   );
 }
 
+const startLearn = callable<[string,string,string],Answer>("learn_start");
+type LearnPreview = {root:string; device:string; count:number; changes:string[]; token:string; error?:string};
+const checkLearn = callable<[string],LearnPreview>("learn_check");
+
+function LearnPicker({game, act}: {game:Game; act:(work:Promise<Answer>,text:string)=>void}) {
+  const [open,setOpen]=useState(false);
+  if(!game.versions.length)return null;
+  return <Focusable style={column}>
+    <DialogButton onClick={()=>setOpen(!open)}>{open?"Đóng danh sách nguồn":"Học vị trí save"}</DialogButton>
+    {open && <div style={minor}>Chọn bản cần lấy. Đóng game trước. Tự đồng bộ toàn máy sẽ tắt đến khi bạn bật lại.</div>}
+    {open && game.versions.map(v=><DialogButton key={v.id} onClick={()=>showModal(<ConfirmModal strTitle="Học vị trí save?" strDescription={game.title+" · "+v.device+" · "+ago(v.createdMs)+" · Chờ báo sẵn sàng rồi mới mở game."} strOKButtonText="Bắt đầu dò" strCancelButtonText="Hủy" onOK={()=>act(startLearn(game.game,game.system,v.id),"Đang chuẩn bị. Tự đồng bộ đã tắt.")}/>)}>
+      {v.device} · {ago(v.createdMs)} · {v.files} file
+    </DialogButton>)}
+  </Focusable>;
+}
+
+function LearnResult({end}:{end:()=>Promise<void>}){
+  const [preview,setPreview]=useState<LearnPreview>();
+  const [busy,setBusy]=useState(false);
+  const [text,setText]=useState("Kiểm tra trước khi thay save.");
+  const run=async(token:string)=>{
+    setBusy(true);
+    try{
+      const result=await checkLearn(token);
+      setPreview(undefined);
+      if(result.error){setText(result.error);return;}
+      if(token){setText("Đã kiểm tra file. Mở Load Game để thử. Bản cũ ở lịch sử save.");return;}
+      setPreview(result);
+      setText(result.changes.length?result.device+" → "+result.root+" · Thay "+result.changes.length+"/"+result.count+" file · "+result.changes.slice(0,4).join(", "):"Nội dung trùng khớp. Không cần chép.");
+    }catch{setText("Không đọc được kết quả. Kiểm tra lại trước khi tiếp tục.");}finally{setBusy(false);}
+  };
+  return <PanelSectionRow><Focusable style={column}>
+    <div style={{...minor,wordBreak:"break-word"}}>{text}</div>
+    {preview?.changes.length?<DialogButton disabled={busy} onClick={()=>showModal(<ConfirmModal strTitle="Đúng tài khoản và phiên bản?" strDescription={text} strOKButtonText="Sao lưu và chép" strCancelButtonText="Hủy" onOK={()=>run(preview.token)}/>)}>Sao lưu và chép</DialogButton>:<DialogButton disabled={busy} onClick={()=>run("")}>Kiểm tra file</DialogButton>}
+    <DialogButton disabled={busy} onClick={end}>Kết thúc học</DialogButton>
+  </Focusable></PanelSectionRow>
+}
+
 export function GameModal({ game, closeModal, done }: { game: Game; closeModal?: () => void; done: () => void }) {
   const { working, act } = useAction(game.title, done, closeModal);
   const newest = game.versions.find((one) => one.newest) ?? game.versions[0];
@@ -501,6 +539,7 @@ export function GameModal({ game, closeModal, done }: { game: Game; closeModal?:
         {game.message ? `: ${explain(game.message)}` : ""}
       </div>
       {working && <Doing />}
+      <LearnPicker game={game} act={act} />
       {!game.localFiles && <WhyMissing paths={game.places} />}
       {unlinked && (
         <Focusable style={{ marginTop: "12px" }}>
@@ -651,6 +690,7 @@ export function FindCard({ done }: { done: () => void }) {
     await end();
     done();
   };
+  const learning = (now as Finding & {learning?:boolean}).learning;
   const likely = now.places.filter((place) => place.likely).map((place) => place.path);
   const cards = {
     preparing: ["Đang chuẩn bị", "Ghi nhớ hiện trạng, chờ một chút rồi mới mở game."],
@@ -668,17 +708,17 @@ export function FindCard({ done }: { done: () => void }) {
           icon={now.step === "found" ? <FaCheck /> : now.step === "playing" ? <FaGamepad /> : <FaSearch />}
           title={cards[0]}
           text={now.title}
-          detail={cards[1]}
+          detail={learning ? "Tự đồng bộ đang tắt. "+(now.running?"Lưu ở slot trống rồi thoát game.":now.step==="found"?"Game đã đóng.":cards[1]) : cards[1]}
         >
           {color === BLUE && <Bar color={BLUE} />}
         </Hero>
       </PanelSectionRow>
-      {["found", "nothing"].includes(now.step) && <PlaceList paths={now.places.map((place) => place.path)} likely={likely} use={use} />}
-      <PanelSectionRow>
+      {!learning && ["found", "nothing"].includes(now.step) && <PlaceList paths={now.places.map((place) => place.path)} likely={likely} use={use} />}
+      {learning && !now.running && now.step==="found" ? <LearnResult key={now.game} end={end}/> : <PanelSectionRow>
         <ButtonItem layout="below" onClick={end}>
           {now.step === "nothing" || now.step === "found" ? "Đóng" : "Dừng tìm"}
         </ButtonItem>
-      </PanelSectionRow>
+      </PanelSectionRow>}
     </PanelSection>
   );
 }

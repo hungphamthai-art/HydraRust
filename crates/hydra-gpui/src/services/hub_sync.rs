@@ -65,7 +65,19 @@ pub struct View {
     pub outcome: Option<Arc<Outcome>>,
     /// The game being followed to find its save, or the last one.
     pub finding: Option<Finding>,
+    pub learning: Option<Learning>,
     pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Learning {
+    pub game: String,
+    pub system: String,
+    pub version: String,
+    pub since: u64,
+    pub busy: bool,
+    pub message: String,
+    pub preview: Option<hub_sync::engine::learn::Preview>,
 }
 
 struct Shared {
@@ -727,9 +739,87 @@ pub fn take_back(game: String, backup: String) {
 /// Follows a game from before its start, because the user asked. The page
 /// shows how it goes on.
 pub fn find(game: String) {
+    if view().learning.is_none() {
+        start_finding(game);
+    }
+}
+
+pub fn learn(game: String, system: String, version: String) {
+    let Some(shared) = SHARED.get() else { return };
+    let now = view();
+    if now.work.is_some() || now.learning.is_some() || now.finding.is_some() {
+        ui_thread::invoke(|cx| {
+            toast::warning("Chờ đồng bộ xong và đóng lượt dò cũ trước.".into(), cx)
+        });
+        return;
+    }
+    if let Err(e) = write_json(&shared.folder.join("settings.json"), &json!({"auto":false})) {
+        ui_thread::invoke(move |cx| toast::error(explain(&e), cx));
+        return;
+    }
+    change(shared, |v| {
+        v.auto = false;
+        v.learning = Some(Learning {
+            game: game.clone(),
+            system,
+            version,
+            since: hub_sync::engine::now_ms(),
+            busy: false,
+            message: "Chờ báo sẵn sàng. Lưu vào slot trống rồi thoát hẳn game.".into(),
+            preview: None,
+        });
+    });
+    start_finding(game);
+}
+
+pub fn learn_check(token: Option<String>) {
+    let Some(shared) = SHARED.get() else { return };
+    let Some(task) = view().learning.filter(|s| !s.busy) else {
+        return;
+    };
+    if token.is_some() && task.preview.as_ref().map(|p| &p.token) != token.as_ref() {
+        return;
+    }
+    change(shared, |v| {
+        if let Some(s) = &mut v.learning {
+            s.busy = true;
+            s.preview = None;
+            s.message = "Đang kiểm tra. Không mở game trong lúc này.".into();
+        }
+    });
+    std::thread::spawn(move || {
+        let result = in_session(shared, |session| {
+            session.with_engine(|engine| {
+                engine.learn_save(
+                    &task.game,
+                    &task.system,
+                    &task.version,
+                    task.since,
+                    token.as_deref(),
+                )
+            })
+        });
+        change(shared, |v| {
+            if let Some(s) = &mut v.learning {
+                s.busy = false;
+                match result{
+                Err(e)=>s.message=e,
+                Ok(_) if token.is_some()=>s.message="Đã chép và kiểm tra file. Mở Load Game để thử. Bản cũ nằm trong lịch sử save.".into(),
+                Ok(p)=>{
+                    s.message=if p.changes.is_empty(){"File trùng khớp. Không chép lại.".into()}else{format!("{} → {} • Thay {} / {} file • {}",p.device,p.root.display(),p.changes.len(),p.count,p.changes.iter().take(4).cloned().collect::<Vec<_>>().join(", "))};
+                    s.preview=Some(p);
+                }
+            }
+            }
+        });
+    });
+}
+
+fn start_finding(game: String) {
     let Some(shared) = SHARED.get() else {
         return;
     };
+    change(shared, |v| v.finding = Some(Finding::default()));
     std::thread::spawn(move || {
         if finder::is_busy(&shared.folder) {
             finder::stop(&shared.folder);
@@ -743,7 +833,11 @@ pub fn find(game: String) {
                 if before != now.step {
                     tell_step(now);
                 }
-                change(shared, |v| v.finding = Some(now.clone()));
+                change(shared, |v| {
+                    if v.finding.is_some() {
+                        v.finding = Some(now.clone());
+                    }
+                });
             })
         });
         if let Err(error) = result {
@@ -751,7 +845,6 @@ pub fn find(game: String) {
             ui_thread::invoke(move |cx| toast::error(explain(&error), cx));
         }
     });
-    change(shared, |v| v.finding = Some(Finding::default()));
 }
 
 fn tell_step(now: &Finding) {
@@ -786,8 +879,14 @@ fn say(text: gpui::SharedString, warn: bool, cx: &mut gpui::App) {
 /// Ends the search, or closes what it found.
 pub fn stop_finding() {
     if let Some(shared) = SHARED.get() {
+        if view().learning.is_some_and(|s| s.busy) {
+            return;
+        }
         finder::stop(&shared.folder);
-        change(shared, |v| v.finding = None);
+        change(shared, |v| {
+            v.finding = None;
+            v.learning = None;
+        });
     }
 }
 
@@ -815,6 +914,9 @@ fn in_session<T>(
 
 /// Looks at every save, and with `act` syncs what is safe to. Blocking.
 fn run(act: bool, before: Option<Box<dyn Fn(&mut Session) -> Result<(), String>>>) -> bool {
+    if view().learning.is_some() {
+        return false;
+    }
     let Some(shared) = SHARED.get() else {
         return false;
     };
@@ -853,6 +955,9 @@ fn run_some(
     act: bool,
     before: Option<&dyn Fn(&mut Session) -> Result<(), String>>,
 ) -> bool {
+    if view().learning.is_some() {
+        return false;
+    }
     change(shared, |v| {
         v.work = Some(if act { Work::Syncing } else { Work::Scanning });
     });
@@ -1115,6 +1220,10 @@ pub fn share(game: String) {
 }
 
 pub fn set_auto(auto: bool) {
+    if auto && view().learning.is_some() {
+        ui_thread::invoke(|cx| toast::warning("Hãy kết thúc học vị trí save trước.".into(), cx));
+        return;
+    }
     let Some(shared) = SHARED.get() else {
         return;
     };

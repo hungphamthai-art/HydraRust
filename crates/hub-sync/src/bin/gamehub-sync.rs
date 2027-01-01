@@ -711,6 +711,22 @@ fn run(app: &mut App) -> Result<()> {
         ["folders", game, paths @ ..] => app
             .session
             .set_folders(game, paths.iter().map(PathBuf::from).collect()),
+        ["learn-save", game, system, version, since, token] => {
+            let since = since
+                .parse::<u64>()
+                .map_err(|_| "invalid learning session")?;
+            let preview = app.session.with_engine(|e| {
+                e.learn_save(
+                    game,
+                    system,
+                    version,
+                    since,
+                    (*token != "-").then_some(*token),
+                )
+            })?;
+            println!("{}", json!(preview));
+            Ok(())
+        }
         ["find", game] => finder::find(&mut app.session, game, |_| {}).map(|_| ()),
         ["finding"] => {
             println!("{}", json!(finder::finding(&app.session.folder)));
