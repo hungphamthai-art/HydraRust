@@ -303,6 +303,9 @@ if ($LASTEXITCODE -ne 0) { throw "scrub-paths failed" }
 & $python -I (Join-Path $PSScriptRoot "check-package.py") $app $homeDir
 if ($LASTEXITCODE -ne 0) { throw "the package still has build-machine paths (see above)" }
 
+# Build the companion and run its isolated save/restore test before shipping.
+& (Join-Path $repo "tools/savelearn/Build.ps1") -Destination $app
+
 $zip = Join-Path $OutDir "$name.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path $app -DestinationPath $zip
