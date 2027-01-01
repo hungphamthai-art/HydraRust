@@ -2720,7 +2720,11 @@ class Plugin:
             own = await asyncio.to_thread(_runtimes, path) if os.path.exists(path) else []
         except OSError as error:
             return {"error": str(error)}
-        return {"own": own, "microsoft": [{"id": id_, "name": one[0]} for id_, one in MICROSOFT.items()]}
+        bundle = os.path.join(getattr(decky, "DECKY_PLUGIN_DIR", "/nonexistent"), "bundled")
+        return {"own": own, "microsoft": [
+            {"id": key, "name": item[0], "included": os.path.isfile(os.path.join(bundle, item[1].rsplit("/", 1)[-1]))}
+            for key, item in MICROSOFT.items()
+        ]}
 
     async def prepare_runtimes(self, app: int, program: str, wanted: list, more: list):
         """Writes down what the next start of the game installs:

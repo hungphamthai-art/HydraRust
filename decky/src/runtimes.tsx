@@ -21,7 +21,7 @@ interface Runtime {
   name: string;
   path: string;
 }
-const look = callable<[program: string], { own?: Runtime[]; microsoft?: { id: string; name: string }[]; error?: string }>("runtimes");
+const look = callable<[program: string], { own?: Runtime[]; microsoft?: { id: string; name: string; included?: boolean }[]; error?: string }>("runtimes");
 const prepare = callable<[app: number, program: string, wanted: string[], more: string[]], { runner?: string; list?: string; count?: number; error?: string }>("prepare_runtimes");
 const ended = callable<[app: number], { ended: boolean; good: number; bad: string[] }>("runtimes_done");
 
@@ -89,7 +89,7 @@ function Panel({ game, closeModal }: { game: Whole; closeModal?: () => void }) {
   const [tools, setTools] = useState<Tool[]>([]);
   const [tool, setTool] = useState<string>(details(app)?.strCompatToolName ?? "");
   const [own, setOwn] = useState<Runtime[]>();
-  const [more, setMore] = useState<{ id: string; name: string }[]>([]);
+  const [more, setMore] = useState<{ id: string; name: string; included?: boolean }[]>([]);
   const [chosen, choose] = useState<string[]>([]);
   const [program, setProgram] = useState("");
   const [working, setWorking] = useState(false);
@@ -182,8 +182,8 @@ function Panel({ game, closeModal }: { game: Whole; closeModal?: () => void }) {
                 {own ? "Game không kèm bộ cài runtime nào." : "Đang tìm trong thư mục game"}
               </Text>
             )}
-            <Head>Tải từ Microsoft</Head>
-            <List>{more.map((one) => row(one.id, one.name, "Bộ cài chính thức"))}</List>
+            <Head>Bộ cài Microsoft</Head>
+            <List>{more.map((one) => row(one.id, one.name, one.included ? "Có trong gói Full · kiểm tra trước khi cài" : "Có thể cần tải nếu chưa lưu trên máy"))}</List>
             <Text size={12} color={SUB} wrap>
               {busy ? "Đóng game đang chạy trước khi cài." : "Runtime được cài vào Proton prefix riêng của game này. File game không thay đổi."}
             </Text>

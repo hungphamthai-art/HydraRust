@@ -144,6 +144,12 @@ export function RemotePage() {
       : {},
   );
   if (!state) return <Empty>Đang đọc Moonlight</Empty>;
+  if (state.error && !state.client) {
+    return <>
+      <Empty>Chưa đọc được kết nối PC. Thử lại trước khi cài thêm Moonlight.</Empty>
+      <Pill main icon={<LuRefreshCw />} open={() => void loadRemote()}>Kiểm tra lại</Pill>
+    </>;
+  }
   if (!state.client) {
     return (
       <>

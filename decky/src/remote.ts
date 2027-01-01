@@ -146,7 +146,7 @@ export const pcOf = (uuid: string) => remote.state?.hosts.find((one) => one.uuid
 
 export async function loadRemote(): Promise<void> {
   const answer = await getState().catch((error) => ({ error: String(error) }) as RemoteState);
-  if (answer.error && !answer.hosts) remote.state ??= { client: null, tailscale: null, hosts: [], last: {}, error: answer.error };
+  if (!Array.isArray(answer?.hosts)) remote.state = { client: null, tailscale: null, hosts: [], last: {}, error: answer?.error || "missing-hosts" };
   else remote.state = answer;
   tell();
 }
