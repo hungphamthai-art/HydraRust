@@ -1,3 +1,10 @@
+# Game Hub 1.8, một save cho mọi bản của game
+
+- Cùng một game nhưng lưu ở nhiều ID tài khoản (như The Last of Us), hoặc ở chỗ riêng của Goldberg, GSE, RUNE, CODEX: mọi chỗ dùng chung một save. Chơi bản nào thì bản đó thành mới nhất, rồi được chép sang các chỗ kia.
+- Sửa: chơi lại bản cũ sau khi đã đổi bản, tiến độ mới không được sao lưu mà vẫn báo Đã đồng bộ.
+- Chỗ có save riêng chưa từng lên Drive thì không ghi đè. Trang save của game hiện chỗ đó và nút Dùng save này cho mọi chỗ. Bản bị thay luôn được cất lại.
+- Chưa gộp: hai bản nằm ở hai prefix Proton khác nhau (vẫn chọn tay), game dùng Steam Cloud, và game ghi ID trong file save như Elden Ring (vẫn dùng Chép save sang ID khác).
+
 # Game Hub 1.8, sửa phần cài game và tải xuống
 
 - Mở trình cài: chọn thư mục ngay trong Game Hub bằng tay cầm, trình cài nhận sẵn thư mục đó. Không phải cuộn trong cửa sổ của nó.

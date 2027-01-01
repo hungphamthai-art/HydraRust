@@ -1109,6 +1109,11 @@ pub fn use_copy(game: String, prefix: PathBuf) {
     act(vec![game.clone()], move |s| s.use_copy(&game, &prefix));
 }
 
+/// The save that is synced is the one, for every copy of the game here.
+pub fn share(game: String) {
+    act(vec![game.clone()], move |s| s.share(&game).map(|_| ()));
+}
+
 pub fn set_auto(auto: bool) {
     let Some(shared) = SHARED.get() else {
         return;

@@ -7720,6 +7720,9 @@
     "later": "Maybe later"
   },
   "hub_saves": {
+    "together": "One save, shared by {{count}} places. Every copy of the game has the newest.",
+    "parted": "These have a save of their own, which was left alone:",
+    "share": "Use this save everywhere (the others are backed up)",
     "import": "Import old saves",
     "import_text": "Takes the saves of a Ludusavi backup (.zip) for the games that have none. A game with a save keeps it.",
     "import_one": "Add from a Ludusavi backup",

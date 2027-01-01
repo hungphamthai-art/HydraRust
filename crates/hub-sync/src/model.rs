@@ -437,6 +437,9 @@ pub struct State {
     /// `<game>/<system>` -> the version the files here were last equal to.
     pub base: BTreeMap<String, String>,
     pub last_sync_ms: u64,
+    /// `<game>/<system>` -> the places here that have the same save.
+    #[serde(default)]
+    pub together: BTreeMap<String, Together>,
     /// `<game>` -> the time it is being played, see [`Version::playing`].
     #[serde(default)]
     pub playing: BTreeMap<String, String>,
@@ -445,6 +448,19 @@ pub struct State {
     pub thinned: BTreeSet<String>,
     #[serde(default)]
     pub thinned_ms: u64,
+}
+
+/// Where the copies of a game on this device keep its save.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Together {
+    /// The place that is synced.
+    pub root: PathBuf,
+    /// What all of them had last: name -> hash.
+    pub files: BTreeMap<String, String>,
+    pub others: Vec<PathBuf>,
+    /// Those with a save of their own: nothing was put there.
+    pub parted: Vec<PathBuf>,
 }
 
 /// An account, and since when it is known to be the one: when the game writes

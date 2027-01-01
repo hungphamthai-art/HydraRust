@@ -1969,6 +1969,9 @@
     "try_again": "Thử lại"
   },
   "hub_saves": {
+    "together": "Một save dùng chung ở {{count}} chỗ. Chơi bản nào cũng có save mới nhất.",
+    "parted": "Có save khác ở đây, app chưa ghi đè:",
+    "share": "Dùng save này cho mọi chỗ (bản kia được cất lại)",
     "import": "Nhập save cũ",
     "import_text": "Lấy save từ bản backup Ludusavi (.zip) cho game chưa có save. Game đã có save thì giữ nguyên.",
     "import_one": "Thêm từ backup Ludusavi",

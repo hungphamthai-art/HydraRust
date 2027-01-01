@@ -29,6 +29,8 @@ use crate::repair;
 use crate::store::Store;
 use crate::trace::{self, What};
 
+mod together;
+
 pub(crate) const VERSIONS: &str = "versions";
 pub(crate) const BLOBS: &str = "blobs";
 /// Old versions wait this long to be cleared away: it is no part of a save
@@ -234,6 +236,12 @@ pub struct GameStatus {
     /// It was seen saving somewhere else than its rule says.
     #[serde(default)]
     pub moved: bool,
+    /// Other places here that have the same save.
+    #[serde(default)]
+    pub together: Vec<PathBuf>,
+    /// Other places here with a save of their own, that the user may give up.
+    #[serde(default)]
+    pub parted: Vec<PathBuf>,
     pub message: Option<String>,
 }
 
@@ -900,6 +908,10 @@ impl<'a> Engine<'a> {
     /// The game was seen saving in `folder`, and not where its save was: from
     /// now on it is there, and what was saved before is brought there.
     pub fn move_place(&mut self, game: &str, from: &[PathBuf], folder: &Path) -> Result<()> {
+        // it has the same save already, and the next sync takes what is new
+        if self.is_together(game, folder) {
+            return Ok(());
+        }
         trace::note(
             &self.folder,
             trace::Entry {
@@ -1550,6 +1562,16 @@ impl<'a> Engine<'a> {
             copies: local.map_or_else(Vec::new, |l| l.copies.clone()),
             account: local.and_then(|l| l.own.values().next().cloned()),
             moved: self.state.moved.contains(game),
+            together: self
+                .state
+                .together
+                .get(key)
+                .map_or_else(Vec::new, |t| t.others.clone()),
+            parted: self
+                .state
+                .together
+                .get(key)
+                .map_or_else(Vec::new, |t| t.parted.clone()),
             message,
         }
     }
@@ -1866,51 +1888,8 @@ impl<'a> Engine<'a> {
             place.user_id.as_deref(),
             environment,
             base,
-            false,
         ) {
             Target::Exact(path) => Ok(path),
-            Target::EveryAccount(paths) => paths
-                .into_iter()
-                .next()
-                .ok_or_else(|| Miss::Other("no place here".into())),
-            Target::ChooseAccount(here) => Err(Miss::Account(here)),
-            Target::Confirm(_) | Target::Unknown => {
-                Err(Miss::Other(format!("no place here for {}", place.portable)))
-            }
-        }
-    }
-
-    /// Every folder a place maps to here. One, except a save kept per account
-    /// id: then every id folder, so one save serves them all.
-    fn folders_for(
-        &self,
-        (game, index): (&str, usize),
-        known: &HashMap<Place, &Path>,
-        version: &Version,
-        place: &Place,
-        (environment, base): (&Environment, Option<&Path>),
-    ) -> std::result::Result<Vec<PathBuf>, Miss> {
-        if let Some(path) = known.get(place) {
-            return Ok(vec![path.to_path_buf()]);
-        }
-        if let Some(path) = self.picked(game, version, place) {
-            return Ok(vec![path]);
-        }
-        if place.portable.starts_with("<custom>") {
-            return Err(Miss::Other("choose-folder".into()));
-        }
-        match target(
-            &self.manifest.games[index],
-            &place.portable,
-            place.user_id.as_deref(),
-            environment,
-            base,
-            // one save for every account id: the "share across all IDs" the
-            // user asked for
-            true,
-        ) {
-            Target::Exact(path) => Ok(vec![path]),
-            Target::EveryAccount(paths) => Ok(paths),
             Target::ChooseAccount(here) => Err(Miss::Account(here)),
             Target::Confirm(_) | Target::Unknown => {
                 Err(Miss::Other(format!("no place here for {}", place.portable)))
@@ -1951,19 +1930,19 @@ impl<'a> Engine<'a> {
             _ => None,
         };
         let known = known_places(local);
-        let mut places: HashMap<&Place, Vec<PathBuf>> = HashMap::new();
+        let mut places: HashMap<&Place, PathBuf> = HashMap::new();
         for file in &version.files {
             if places.contains_key(&file.place) {
                 continue;
             }
-            let paths = match self.folders_for(
+            let path = match self.place_here(
                 (game, index),
                 &known,
                 version,
                 &file.place,
                 (environment, base),
             ) {
-                Ok(paths) => paths,
+                Ok(path) => path,
                 Err(Miss::Account(here)) => {
                     return Err(format!(
                         "the save belongs to another account (here: {})",
@@ -1972,20 +1951,19 @@ impl<'a> Engine<'a> {
                 }
                 Err(Miss::Other(error)) => return Err(error),
             };
-            places.insert(&file.place, paths);
+            places.insert(&file.place, path);
         }
 
         // no rule names these places: this device has to know them too
         let remember: Vec<PathBuf> = if version.chosen {
             let mut all: BTreeSet<PathBuf> = BTreeSet::new();
             for file in &version.files {
-                for folder in &places[&file.place] {
-                    all.insert(if version.only_files.contains(&file.place.portable) {
-                        folder.join(&file.relative)
-                    } else {
-                        folder.clone()
-                    });
-                }
+                let folder = &places[&file.place];
+                all.insert(if version.only_files.contains(&file.place.portable) {
+                    folder.join(&file.relative)
+                } else {
+                    folder.clone()
+                });
             }
             all.into_iter().collect()
         } else {
@@ -1998,18 +1976,14 @@ impl<'a> Engine<'a> {
         let files: Vec<NewFile> = version
             .files
             .iter()
-            .flat_map(|f| {
-                let (hash, relative, modified_ms) =
-                    (f.hash.clone(), f.relative.clone(), f.modified_ms);
-                let source = staging.join(&hash);
-                places[&f.place].iter().map(move |folder| NewFile {
-                    target: relative
-                        .split('/')
-                        .fold(folder.clone(), |path, part| path.join(part)),
-                    source: source.clone(),
-                    hash: hash.clone(),
-                    modified_ms,
-                })
+            .map(|f| NewFile {
+                target: f
+                    .relative
+                    .split('/')
+                    .fold(places[&f.place].clone(), |path, part| path.join(part)),
+                source: staging.join(&f.hash),
+                hash: f.hash.clone(),
+                modified_ms: f.modified_ms,
             })
             .collect();
         // files the version doesn't have would mix two saves
@@ -2170,6 +2144,12 @@ impl<'a> Engine<'a> {
         if shown {
             live.phase = Phase::Scanning;
             self.tell(&live);
+        }
+        if act
+            && !self.while_playing
+            && let Err(error) = self.gather(only)
+        {
+            eprintln!("one save for all copies: {error}");
         }
         // one game's own places: the others were looked at before
         let index = match only {
@@ -2449,6 +2429,11 @@ impl<'a> Engine<'a> {
             }
         }
         if act && !self.while_playing {
+            let histories = self.histories();
+            if let Err(error) = self.spread(&mut outcome, &local, &histories, &kept_by_steam, false)
+            {
+                eprintln!("one save for all copies: {error}");
+            }
             // it was closed, and what it wrote last is sent
             let done = |game: &str| {
                 let of_game = |g: &&GameStatus| g.game == game;

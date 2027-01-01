@@ -336,6 +336,42 @@ interface Numbered {
 const getIds = callable<[game: string], { ids?: Numbered[][]; error?: string }>("save_ids");
 const carrySave = callable<[game: string, source: string, target: string], Answer>("carry_save");
 
+const shareSave = callable<[game: string], Answer>("share_save");
+
+/** Every copy of a game here gets the same save; one that has its own is only
+ * written over when the user says so. */
+function Together({ game, working, act }: { game: Game; working: boolean; act: (work: Promise<Answer>, text: string) => Promise<void> | void }) {
+  const { together = [], parted = [] } = game;
+  if (!together.length && !parted.length) return null;
+  const short = (path: string) => path.replace(/\\/g, "/").split("/").slice(-4).join("/");
+  const all = () =>
+    showModal(
+      <ConfirmModal
+        strTitle="Dùng save này cho mọi chỗ?"
+        strDescription={`Save đang đồng bộ (${ago(game.localModifiedMs)}) sẽ thay save ở ${parted.length} chỗ kia. Bản ở đó được cất lại, lấy lại được ở mục Theo dõi save.`}
+        strOKButtonText="Dùng chung"
+        strCancelButtonText="Không"
+        onOK={() => act(shareSave(game.game), "Mọi chỗ đã dùng chung một save.")}
+      />,
+    );
+  return (
+    <>
+      <Title>Một save cho mọi bản</Title>
+      {together.length > 0 && <div style={minor}>{`Đang dùng chung ở ${together.length + 1} chỗ. Chơi bản nào cũng có save mới nhất.`}</div>}
+      {together.map((path) => <div key={path} style={{ ...minor, overflowWrap: "anywhere" }}>{short(path)}</div>)}
+      {parted.length > 0 && (
+        <>
+          <div style={{ ...minor, marginTop: "8px" }}>Có save khác ở đây, app chưa ghi đè:</div>
+          {parted.map((path) => <div key={path} style={{ ...minor, overflowWrap: "anywhere" }}>{short(path)}</div>)}
+          <Focusable style={{ marginTop: "8px" }}>
+            <DialogButton disabled={working} onClick={all}>Dùng save này cho mọi chỗ</DialogButton>
+          </Focusable>
+        </>
+      )}
+    </>
+  );
+}
+
 /** The same game, run as another account, looks in another numbered folder:
  * the save of one is brought into the other's. */
 function Numbers({ game, working, act }: { game: Game; working: boolean; act: (work: Promise<Answer>, text: string) => Promise<void> | void }) {
@@ -483,6 +519,7 @@ export function GameModal({ game, closeModal, done }: { game: Game; closeModal?:
       )}
       {game.status === "not-installed" && game.message !== "other-kind" && <div style={{ ...minor, marginTop: "8px" }}>Chưa cài game này. Cài và mở game một lần, app sẽ có chỗ để chép save vào.</div>}
       <Copies game={game} working={working} act={act} />
+      <Together game={game} working={working} act={act} />
       <Numbers game={game} working={working} act={act} />
       <Track game={game} working={working} act={act} />
       {!unlinked && <Versions game={game} working={working} act={act} done={done} />}

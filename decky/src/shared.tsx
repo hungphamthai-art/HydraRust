@@ -99,6 +99,9 @@ export interface Game {
   copies?: Copy[];
   account?: string | null;
   moved?: boolean;
+  /** Other places here with the same save, and those with one of their own. */
+  together?: string[];
+  parted?: string[];
   message: string | null;
 }
 

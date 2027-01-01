@@ -613,6 +613,12 @@ impl Session {
         self.with_engine(|engine| crate::shift::carry(engine, game, &places, from, to))
     }
 
+    /// See [`Engine::share`].
+    pub fn share(&mut self, game: &str) -> Result<usize> {
+        self.machine()?;
+        self.with_engine(|engine| engine.share(game))
+    }
+
     /// The folders and files that are a game's save; none goes back to what is
     /// found.
     pub fn set_folders(&mut self, game: &str, paths: Vec<PathBuf>) -> Result<()> {

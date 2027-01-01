@@ -728,6 +728,12 @@ fn run(app: &mut App) -> Result<()> {
             Ok(())
         }
         ["carry", game, from, to] => app.session.carry(game, Path::new(from), Path::new(to)),
+        // the save that is synced goes to every place of the game here
+        ["share", game] => {
+            let count = app.session.share(game)?;
+            println!("{}", json!({ "places": count }));
+            Ok(())
+        }
         ["clean"] => {
             let more = app.options.in_use.clone();
             let list = app.session.with_engine(|e| clean::list(e, &more))?;

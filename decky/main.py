@@ -3000,6 +3000,10 @@ class Plugin:
         """The numbered folders one save can be brought from and to."""
         return await self._run("ids", game, seconds=60)
 
+    async def share_save(self, game: str):
+        """The save that is synced is the one, for every copy of the game."""
+        return await self._then_look(await self._run("share", game, seconds=SYNC_SECONDS), game)
+
     async def carry_save(self, game: str, source: str, target: str):
         return await self._then_look(await self._run("carry", game, source, target, seconds=SYNC_SECONDS), game)
 

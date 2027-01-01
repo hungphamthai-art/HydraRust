@@ -1287,6 +1287,37 @@ impl SavesPage {
     }
 
     /// Where the save is, and what became of it on this device.
+    /// The other places of the game here: those with the same save, and those
+    /// with one of their own.
+    fn together_rows(&self, game: &GameStatus) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        if !game.together.is_empty() {
+            let count = (game.together.len() + 1).to_string();
+            out.push(
+                small(tr_with("hub_saves.together", &[("count", count.into())]))
+                    .into_any_element(),
+            );
+        }
+        if !game.parted.is_empty() {
+            out.push(small(t("parted")).into_any_element());
+            for path in &game.parted {
+                out.push(small(path.display().to_string()).into_any_element());
+            }
+            let own = game.game.clone();
+            out.push(
+                div()
+                    .flex()
+                    .child(
+                        button("saves-share", ButtonTheme::Outline)
+                            .label(t("share"))
+                            .on_click(move |_, _, _| hub_sync::share(own.clone())),
+                    )
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
     fn trace_rows(&self, game: &GameStatus, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = vec![
             div()
@@ -1503,6 +1534,7 @@ impl SavesPage {
             .children(alternatives)
             .children(rows)
             .children(copies)
+            .children(self.together_rows(game))
             .children(traces)
             .children(places)
             .child(actions)

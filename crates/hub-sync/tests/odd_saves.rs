@@ -506,6 +506,8 @@ const SECRET_NEW: &[u8] = &[
 fn a_copy_that_saves_somewhere_else_gets_the_old_save() {
     let places = [
         "AppData/Roaming/GSE Saves/777/remote/989898",
+        "../Public/Documents/Steam/RUNE/777/remote",
+        "../Public/Documents/Steam/CODEX/777/remote",
         "AppData/Local/KnownStudio/Known/989898",
         "AppData/LocalLow/KnownStudio/Known",
         "Documents/Known/Player/989898",
@@ -1189,4 +1191,131 @@ fn the_other_kind_of_a_game_is_no_lost_save() {
         seen.games.iter().any(|g| g.status == Status::LocalMissing),
         "{seen:#?}"
     );
+}
+
+/// Two copies of a game, each with its own place (here one of its own and one
+/// of an emulator): whichever is played, both have the newest.
+#[test]
+fn copies_in_different_places_share_one_save() {
+    for there in [
+        "../Public/Documents/Steam/RUNE/777/remote",
+        "AppData/Roaming/Steam/CODEX/777/remote",
+        "AppData/Roaming/GSE Saves/777/remote",
+        "AppData/Roaming/Goldberg SteamEmu Saves/777/remote",
+    ] {
+        let first = format!("{SAVES}/slot1.sav");
+        let second = format!("{there}/slot1.sav");
+        let mut one = played(&[("slot1.sav", b"GVAS 80 hours in the first")]);
+        one.play(&[(second.clone(), b"GVAS a new start, 1 minute")]);
+        one.sync();
+        let both = |one: &Played, text: &[u8]| {
+            assert_eq!(one.read(&first).as_deref(), Some(text), "{there}");
+            assert_eq!(one.read(&second).as_deref(), Some(text), "{there}");
+        };
+        both(&one, b"GVAS 80 hours in the first");
+        for (path, text) in [
+            (&first, &b"GVAS 81 hours, in the first"[..]),
+            (&second, b"GVAS 82 hours, in the second"),
+            (&second, b"GVAS 83 hours, in the second"),
+            (&first, b"GVAS 84 hours, in the first"),
+        ] {
+            one.play(&[(path.clone(), text)]);
+            let done = one.sync();
+            assert_eq!(done.uploaded, ["Known Game"], "{there}: {done:#?}");
+            both(&one, text);
+            assert_eq!(done.games[0].together.len(), 1);
+        }
+        assert!(one.sync().uploaded.is_empty());
+
+        // both went on without the other: neither is written over
+        let base = one.deck.user();
+        put(&base.join(&first), "GVAS 90 hours, in the first");
+        put(&base.join(&second), "GVAS 70 hours, in the second");
+        let done = one.sync();
+        assert_eq!(done.games[0].parted.len(), 1, "{done:#?}");
+        let kept = [&first, &second].map(|p| one.read(p).unwrap());
+        assert_ne!(kept[0], kept[1]);
+        // until the user says so, and that can be taken back
+        let game = one.game.clone();
+        assert_eq!(one.session.share(&game).unwrap(), 1);
+        assert_eq!(one.read(&first), one.read(&second));
+        let backup = trace::all(&one.session.folder)
+            .into_iter()
+            .rev()
+            .find_map(|e| e.backup)
+            .unwrap();
+        assert!(
+            one.session
+                .folder
+                .join("backups")
+                .join(&game)
+                .join(backup)
+                .is_dir()
+        );
+    }
+}
+
+/// As The Last of Us has it: a folder for each account below the game's own.
+#[test]
+fn every_account_has_the_save() {
+    let (deck, cloud) = (Device::new(), TempDir::new().unwrap());
+    let state = deck.root.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let rule = "\"Known Game\":\n  files: { \"<home>/Saved Games/Known/users/<storeUserId>/savedata\": { tags: [save], when: [{ os: windows }] } }\n  steam: { id: 777 }\n";
+    fs::write(state.join("manifest.yaml"), rule).unwrap();
+    let exe = deck.root.path().join("Games/Known/known.exe");
+    put(&exe, "");
+    let users = deck.user().join("Saved Games/Known/users");
+    let of = |id: &str| users.join(id).join("savedata/SAVEFILE0A/USR-DATA");
+    put(&of("678813054"), "2 h 38 min");
+    // one without a save, one that only has the folder, one with its own
+    fs::create_dir_all(users.join("1638/savedata")).unwrap();
+    fs::create_dir_all(users.join("4242")).unwrap();
+    let mut session = Session::new(state).unwrap();
+    session.home = Some(deck.root.path().into());
+    session.store = Some(cloud.path().into());
+    session
+        .set_library(&[LibraryGame {
+            shop: "steam".into(),
+            object_id: "777".into(),
+            title: "Known Game".into(),
+            executable: Some(exe),
+            prefix: Some(deck.prefix()),
+        }])
+        .unwrap();
+    let game = session.game_id("steam", "777", "Known Game").unwrap();
+    session.link(&game, true).unwrap();
+    session.sync(None, true).unwrap();
+    let text = |id: &str| fs::read_to_string(of(id)).unwrap_or_default();
+    for id in ["678813054", "1638", "4242"] {
+        assert_eq!(text(id), "2 h 38 min", "{id}");
+    }
+
+    // played on as another account, and then as one that is new here
+    fs::write(of("1638"), "3 h 10 min").unwrap();
+    let done = session.sync(None, true).unwrap();
+    assert_eq!(done.uploaded, ["Known Game"], "{done:#?}");
+    fs::create_dir_all(users.join("76561198999999999/savedata")).unwrap();
+    session.sync(None, true).unwrap();
+    for id in ["678813054", "1638", "4242", "76561198999999999"] {
+        assert_eq!(text(id), "3 h 10 min", "{id}");
+    }
+
+    // somebody's own progress isn't written over
+    put(&of("555666777"), "another one's 9 hours");
+    let file = fs::File::options()
+        .write(true)
+        .open(of("555666777"))
+        .unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(9_000))
+        .unwrap();
+    let done = session.sync(None, true).unwrap();
+    assert_eq!(text("555666777"), "another one's 9 hours");
+    assert_eq!(text("1638"), "3 h 10 min");
+    assert_eq!(done.games[0].parted.len(), 1, "{done:#?}");
+
+    // what goes away in one place goes away in no other
+    fs::remove_dir_all(users.join("1638")).unwrap();
+    session.sync(None, true).unwrap();
+    assert_eq!(text("678813054"), "3 h 10 min");
 }
