@@ -1,3 +1,4 @@
+import {Activity} from "./activity";
 import { Lab } from "./lab";
 import { HealthPage, startHealth } from "./healthpage";
 import { startCups } from "./autocups";
@@ -404,6 +405,7 @@ function Content() {
       <div ref={outer} style={{ position: "relative" }}>
         <Behind game={game} />
         <PopupHost />
+        <Activity go={go}/>
         <div ref={top} />
         <Focusable key={at} ref={content} className="gh" {...acts}>
           {head && <div style={{ ...line, gap: "8px", minHeight: "36px" }}>{head}</div>}
@@ -419,6 +421,7 @@ function Content() {
       <Focusable className={room ? "gh-frame" : "gh-frame gh-loose"} style={room ? { height: `${room}px` } : undefined} {...acts}>
         {/* only where Decky's own line doesn't show what the page is called */}
         {!above && <div className="gh-top-line">{head || <div style={{ ...line, width: "100%" }}><div style={{ ...grow, fontSize: "15px", fontWeight: 700 }}>{title}</div><HeadActs /></div>}</div>}
+        <Activity go={go}/>
         <div ref={mid} className="gh-mid" style={{ overflowY: room ? "auto" : "visible" }}>
           <Focusable key={at + (here?.key ?? "")} ref={content} className={DRAWN.includes(page.name) && !here ? "gh gh-n" : "gh"}>
             <Guard key={at} page={page.name} back>{body()}</Guard>
@@ -432,6 +435,9 @@ function Content() {
 
 export default definePlugin(() => {
   // the panel is closed most of the time: these are said from here
+  const incidentDone=addEventListener<[{phase:string;path?:string;signals?:number}]>("incident_done",r=>{
+    notify(r.phase==="sent"?"done":"warn",r.phase==="sent"?"Đã gửi báo cáo một phiên":"Chưa xác nhận báo cáo trên Drive",r.path||"Đã dừng ghi. Chọn ghi lại nếu cần.");
+  });
   let told = "";
   const foundTold = new Set<string>();
   const only = (titles: string[]) => (titles.length === 1 ? titles[0] : undefined);
@@ -518,12 +524,13 @@ export default definePlugin(() => {
     // how it stood at the start is said by welcome.ts; what changes while it
     // is played is said when it happens
     const news: Partial<Record<Playing["step"], Partial<Popup>>> = {
+      "needs-you": {sort:"conflict",text:"Cần chọn bản save",more:"Mở mục Save"},
       found: { sort: "ready", text: "Đã nhận diện save" },
       missing: { sort: "warn", text: "Chưa nhận diện được save", more: "Vào mục Save để chọn" },
     };
     const said = news[game.step];
     const early = Date.now() - startedMs < 12000;
-    notify(kind, game.title, text, game.title, !!said && !early && (kind === "warn" || state.settings.tellOpen !== false) && { ...said, steam });
+    notify(kind, game.title, text, game.title, !!said && (!early || kind==="warn") && (kind === "warn" || state.settings.tellOpen === true) && { ...said, steam });
   });
   const traced = addEventListener<[Trace]>("trace", (one) => {
     notify(
@@ -553,11 +560,7 @@ export default definePlugin(() => {
     if (!trophies.length) return;
     if (earlier) {
       // what was reached long ago: one message for all of it
-      notify("trophy", game, `Đã khôi phục ${trophies.length} thành tựu từ dữ liệu trước đây.`, game, {
-        title: game,
-        text: `Khôi phục ${trophies.length} thành tựu cũ`,
-        steam,
-      });
+      notify("trophy",game,`Đã nhận ${trophies.length} thành tựu cũ.`,game,false);
     } else if (trophies.length > 2) {
       const names = trophies.map((one) => one.title).join(", ");
       notify("trophy", `Mở khóa ${trophies.length} thành tựu`, names, game, { text: game, more: names, steam });
@@ -624,6 +627,7 @@ export default definePlugin(() => {
     content: <Content />,
     icon: <FaCloudUploadAlt />,
     onDismount: () => {
+      removeEventListener("incident_done",incidentDone);
       removeEventListener("synced", synced);
       removeEventListener("finding", finding);
       removeEventListener("game", playing);

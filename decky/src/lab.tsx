@@ -1,4 +1,6 @@
-import { openAllDiagnosis } from "./diagnose";
+import {showModal} from "@decky/ui";
+import {GameList} from "./gamelist";
+import { openIncident,openAllDiagnosis } from "./diagnose";
 import { useState } from "react";
 import { LuHeartPulse, LuActivity, LuShieldCheck, LuTrophy, LuAlertTriangle, LuHistory, LuMonitorUp } from "react-icons/lu";
 import { explain } from "./shared";
@@ -53,7 +55,8 @@ export function Lab({go}:{go:Go}){
  <Text size={12} wrap>Dựa trên lần quét gần nhất · Save và đồ họa</Text>
  </div>
  <List>
- <Nav icon={<LuActivity/>} title="Phân tích tất cả game" text="Xem chẩn đoán và tùy chọn gửi báo cáo" open={openAllDiagnosis}/>
+ <Nav icon={<LuActivity/>} title="Ghi lỗi một phiên" text="Chọn game · Gửi báo cáo hoặc tìm bản sửa" open={()=>showModal(<GameList title="Chọn game" list={list.filter(g=>g.shortcut||g.steams)} choose={openIncident}/>)}/>
+ <Nav icon={<LuActivity/>} title="Phân tích tất cả game" text="Quét và gửi báo cáo lên Drive" open={openAllDiagnosis}/>
  <Nav icon={<LuHistory/>} title="Lịch sử save" text="Xem theo thời gian và thiết bị" open={()=>go({name:"timeline"})}/>
  </List>
  <Head>Kết nối và bộ cài</Head>

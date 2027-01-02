@@ -69,6 +69,7 @@ export function startFarewell(): () => void {
     const end = endOf(done);
     if (!end || state.about?.auto === false) return;
     said.set(plain(done.title), Date.now());
+    if(done.status==="unchanged"&&done.verifiedRemote)return;
     tellNow({ ...end, title: done.title, game: done.title, steam: done.steam ?? steamOf(done.title) });
   });
   // Steam knows some seconds earlier than the one that looks at programs

@@ -1,3 +1,4 @@
+import {incident} from "./activity";
 import { Focusable, ModalRoot, Navigation, showModal } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 import { LuCheck, LuMinus, LuX } from "react-icons/lu";
@@ -264,6 +265,43 @@ const FIXES: { [fix in Fix]: [string, (game: Whole, again: () => void) => unknow
   list: ["Tải lại", (game, again) => learnTrophies(game.title, game.steam!).then(loadTrophies).then(again)],
 };
 
+const driveFix=callable<[number,string],{error?:string;label?:string;token?:string}>("drive_fix");
+function NextRun({game}:{game:Whole}){
+ const app=(game.shortcut||game.steams?.appid||game.steam||0)>>>0;
+ const [item,set]=useState<Awaited<ReturnType<typeof incident>>>({});
+ const [busy,lock]=useState(false);
+ const [status,tell]=useState("");
+ const [token,approve]=useState("");
+ useEffect(()=>{
+   let gone=false;
+   const read=()=>incident(app,game.title,"status").then(r=>{if(!gone&&r)set(r)},()=>undefined);
+   void read();const timer=setInterval(read,3500);
+   return ()=>{gone=true;clearInterval(timer)};
+ },[app]);
+ if(!app)return <Text size={13} wrap>Cần ID Steam hoặc shortcut để nhận diện phiên.</Text>;
+ const armed=item.phase==="armed"||item.phase==="running";
+ const action=async(fix:boolean)=>{
+   lock(true);tell("");
+   try{
+     if(fix){
+       const r=await driveFix(app,token);approve(r.token||"");tell(r.error||r.label||"Chưa có bản sửa.");
+     }else{
+       const r=await incident(app,game.title,armed?"cancel":"arm");
+       if(r.error)tell(r.error);else set(r);
+     }
+   }catch{tell("Không nhận được phản hồi. Kiểm tra kết nối.");approve("");}
+   finally{lock(false);}
+ };
+ return <Focusable style={{display:"flex",flexDirection:"column",gap:7,padding:12,background:"#152637",borderRadius:12,marginTop:10}}>
+   <Text size={14} bold wrap>Chẩn đoán một phiên · {app}</Text>
+   <Text size={12} wrap>{item.phase==="armed"?"Sẵn sàng. Mở game một lần.":item.phase==="running"?"Đang ghi. Thoát game để gửi.":item.phase==="sending"?"Đang gửi và xác minh…":item.phase==="sent"?"Đã gửi · "+item.path+" · "+item.signals+" dấu hiệu cần xem":item.error||"Thoát hoặc crash sẽ gửi số liệu hệ thống và dấu hiệu lỗi lên Drive rồi dừng. Không quay màn hình."}</Text>
+   <Button disabled={busy||item.phase==="sending"} open={()=>void action(false)}>{armed?"Hủy ghi phiên này":"Ghi lỗi lần mở tiếp theo"}</Button>
+   <Button disabled={busy||armed||item.phase==="sending"} open={()=>void action(true)}>{busy?"Đang kiểm tra…":token?"Áp dụng bản sửa đã xem":"Tìm bản sửa trên Drive"}</Button>
+   {status&&<Text size={13} wrap>{status}</Text>}
+   {token&&<Button open={()=>{approve("");tell("")}}>Hủy bản sửa</Button>}
+ </Focusable>
+}
+
 function Panel({ game, closeModal }: { game: Whole; closeModal?: () => void }) {
   const [step, setStep] = useState(0);
   const [lines, setLines] = useState<Line[]>();
@@ -298,8 +336,9 @@ function Panel({ game, closeModal }: { game: Whole; closeModal?: () => void }) {
         {game.title}
       </Text>
       <Text size={13} color={lines && !bad ? GREEN : SUB} wrap>
-        {!lines ? `${STEPS[step]}… ${step + 1}/${STEPS.length}` : bad ? `${bad} mục cần để ý` : "Mọi thứ đều ổn"}
+        {!lines ? `${STEPS[step]}… ${step + 1}/${STEPS.length}` : bad ? `${bad} mục cần để ý` : "Chưa phát hiện lỗi trong các mục đã đọc"}
       </Text>
+      <NextRun game={game}/>
       {lines && (
         <Focusable style={{ display: "flex", flexDirection: "column", gap: "2px", margin: "10px 0" }}>
           {lines.map((one) => {
@@ -357,6 +396,10 @@ function Panel({ game, closeModal }: { game: Whole; closeModal?: () => void }) {
   );
 }
 
+export const openIncident = (game: Whole) => showModal(<IncidentPanel game={game}/>);
+function IncidentPanel({game,closeModal}:{game:Whole;closeModal?:()=>void}){
+ return <ModalRoot closeModal={closeModal}><Styles/><Text size={17} bold wrap>{game.title}</Text><NextRun game={game}/><Button open={()=>closeModal?.()}>Đóng</Button></ModalRoot>;
+}
 export const openDiagnosis = (game: Whole) => showModal(<Panel game={game} />);
 
 /** The same for every game on the device, into one file. */
@@ -385,6 +428,7 @@ function AllPanel({ closeModal }: { closeModal?: () => void }) {
       }
       if (left.current) return;
       setAt(list.length);
+      if(list.length)save();
 
     })();
     return () => void (left.current = true);

@@ -575,7 +575,7 @@ function LearnPicker({game, act}: {game:Game; act:(work:Promise<Answer>,text:str
               <div>{selected?"Thu gọn":"Xem chi tiết và so sánh"}</div>
             </div>
           </DialogButton>
-          {selected && <SourceDetails game={game} v={v} other={other} begin={()=>showModal(<ConfirmModal strTitle="Học vị trí save?" strDescription={game.title+" · "+title+" · "+bytes(v.size)+" · #"+v.id.slice(-8)+". Đóng game trước. Tự đồng bộ toàn máy sẽ tắt đến khi bạn bật lại. Đợi báo sẵn sàng rồi mở game. Chưa ghi đè ở bước này."} strOKButtonText="Bắt đầu dò" strCancelButtonText="Hủy" onOK={()=>act(startLearn(game.game,game.system,v.id),"Đang chuẩn bị. Tự đồng bộ đã tắt.")}/>)}/>}
+          {selected && <SourceDetails game={game} v={v} other={other} begin={()=>showModal(<ConfirmModal strTitle="Học vị trí save?" strDescription={game.title+" · "+title+" · "+bytes(v.size)+" · #"+v.id.slice(-8)+". Đóng game trước. Tạm dừng đồng bộ. Khi kết thúc, app chỉ tự bật lại nếu khớp bản Drive hiện tại. Đợi báo sẵn sàng rồi mở game. Chưa ghi đè ở bước này."} strOKButtonText="Bắt đầu dò" strCancelButtonText="Hủy" onOK={()=>act(startLearn(game.game,game.system,v.id),"Đang chuẩn bị. Tự đồng bộ đã tắt.")}/>)}/>}
         </Focusable>
       })}
     </>}
@@ -603,6 +603,7 @@ function LearnResult({end,now}:{end:()=>Promise<void>;now:Finding}){
       setText(result.changes.length?result.device+" → "+result.root+" · Thay "+result.changes.length+"/"+result.count+" file · "+result.changes.slice(0,4).join(", "):"Nội dung trùng khớp. Không cần chép.");
     }catch{setPreview(undefined);setText(token?"Mất kết nối. Hãy kiểm tra lại file trên máy trước khi thử tiếp.":"Không đọc được kết quả. Chưa yêu cầu chép file.");}finally{setBusy(false);}
   };
+  useEffect(()=>{if(options.length===1&&options[0].sure)void run("");},[]);
   return <PanelSectionRow><Focusable style={column}>
     <div role="status" style={{...detailStyle,background:"#142333",borderLeft:"3px solid "+(copied?GREEN:busy?BLUE:AMBER),borderRadius:9,padding:10}}>
       <b>{busy?"Đang xử lý":copied?"Đã chép":preview?preview.changes.length?"Chờ bạn xác nhận":"Nội dung giống nhau":attempt?"Kiểm tra lần "+attempt+" · Dừng trước khi chép":"Chưa chép save"}</b>
@@ -629,6 +630,7 @@ export function GameModal({ game: initial, closeModal, done }: { game: Game; clo
   const [notice,report]=useState("");
   const [places,showPlaces]=useState<PlaceState[]>([]);
   const [checked,stamp]=useState(0);
+  const [locations,details]=useState<boolean|undefined>();
   const [advanced,toggle]=useState(false);
   const [expanded,expand]=useState("");
   const [readAt,setReadAt]=useState(0);
@@ -705,7 +707,8 @@ export function GameModal({ game: initial, closeModal, done }: { game: Game; clo
         {notice && <div style={detailStyle}>{notice}</div>}
         {stale && <div style={{...detailStyle,color:AMBER}}>Vị trí save đã thay đổi hoặc không đọc được. Chưa nên đổi nguồn. Kiểm tra các đường dẫn bên dưới.</div>}
         {allPaths.length>paths.length && <div>Chỉ kiểm tra 12 trong {allPaths.length} vị trí.</div>}
-        {places.map((p,i)=>{
+        {!!places.length&&<DialogButton style={cardStyle} onClick={()=>details(!(locations??stale))}>{(locations??stale)?"Thu gọn vị trí":"Chi tiết trên máy"} · {places.length} đường dẫn</DialogButton>}
+        {(locations??stale)&&places.map((p,i)=>{
           const proton=prefixId(p.path);
           const account=p.path.match(/\/users\/(\d+)\//i)?.[1];
           const same=places.findIndex(o=>(o.real||o.path)===(p.real||p.path));
@@ -870,8 +873,11 @@ export function FindCard({ done }: { done: () => void }) {
   }, [look]);
   if (!now?.game || closed || now.step === "stopped") return null;
   const end = async () => {
-    await stopFinding();
-    setClosed(true);
+    const wasLearning=now.learning;
+    const answer=await stopFinding().catch(()=>({error:"Chưa kết thúc được. Hãy thử lại.",resumed:false}));
+    if(answer?.error){say(now.title,answer.error);return;}
+    setClosed(true);done();
+    if(wasLearning)say(now.title,answer?.resumed?"Đã khớp bản Drive và bật lại đồng bộ.":"Đồng bộ vẫn tắt. Kiểm tra nguồn rồi bật trong Cài đặt đồng bộ.");
   };
   const use = async (paths: string[]) => {
     const answer = await setFolders(now.game, paths);
@@ -897,12 +903,12 @@ export function FindCard({ done }: { done: () => void }) {
       <PanelSectionRow>
         <Hero
           color={color}
-          icon={now.step === "found" ? <FaCheck /> : now.step === "playing" ? <FaGamepad /> : <FaSearch />}
+          icon={now.step === "found" && !learning ? <FaCheck /> : now.step === "playing" ? <FaGamepad /> : <FaSearch />}
           title={cards[0]}
           text={now.title}
           detail={learning ? "Tự đồng bộ đang tắt. "+(now.running?"Lưu ở slot trống rồi thoát game.":now.step==="found"?"Game đã đóng.":cards[1]) : cards[1]}
         >
-          {color === BLUE && <Bar color={BLUE} />}
+          {color === BLUE && now.step!=="found" && <Bar color={BLUE} />}
         </Hero>
       </PanelSectionRow>
       {!learning && ["found", "nothing"].includes(now.step) && <PlaceList paths={now.places.map((place) => place.path)} likely={likely} use={use} />}

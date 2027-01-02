@@ -168,7 +168,7 @@ function CloudState({ saves, problem }: { saves: Game[]; problem?: string | null
             {problem ? "Chưa đồng bộ được" : all ? `${size(all)} trên Drive` : "Đã nối Google Drive"}
           </Text>
           <Text size={12} color={SUB}>
-            {problem ? explain(problem) : `${saves.filter((game) => game.versions.length).length} game · ${outcome.lastSyncMs ? "Lần trước " + ago(outcome.lastSyncMs) : "chưa đồng bộ"}`}
+            {problem ? explain(problem) : `${saves.filter((game) => game.versions.length).length} game · ${state.about?.auto===false?"Tự động tắt":outcome.lastSyncMs?ago(outcome.lastSyncMs):"chưa đồng bộ"}`}
           </Text>
         </div>
         <div style={{ width: "124px", flex: "none", display: "flex" }}>
@@ -307,6 +307,7 @@ export function Saves({ go }: { go: Go }) {
         <CloudState saves={saves} problem={problem} />
       )}
       <FindCard done={loadSaves} />
+      {about?.auto===false&&<Button open={()=>{opens.settings="sync";go({name:"settings"})}}>Tự đồng bộ đang tắt · Cài đặt</Button>}
       <Tabs
         value={filter}
         change={setFilter}

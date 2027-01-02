@@ -152,7 +152,7 @@ export interface Synced {
 }
 
 export const info = callable<[], Info>("info");
-export const setAuto = callable<[on: boolean], void>("set_auto");
+export const setAuto = callable<[on: boolean], void|{error?:string}>("set_auto");
 export const getLive = callable<[], { running?: boolean; live?: Live; error?: string }>("live");
 export const status = callable<[], Outcome>("status");
 export const sync = callable<[], Outcome>("sync");
@@ -188,7 +188,7 @@ export function describeTrace({ what, from, to }: Trace): string {
 export const useCopy = callable<[game: string, prefix: string], Done>("use_copy");
 export const findSave = callable<[game: string], Done>("find");
 export const getFinding = callable<[], Finding>("finding");
-export const stopFinding = callable<[], void>("stop_finding");
+export const stopFinding = callable<[], void|{resumed?:boolean;error?:string}>("stop_finding");
 export const listJunk = callable<[inUse: string[]], { junk?: Junk[]; error?: string }>("list_junk");
 export const deleteJunk = callable<[paths: string[], inUse: string[]], Cleaned>("delete_junk");
 export interface Playing {
@@ -209,8 +209,8 @@ export function describePlaying(now: Playing): string {
   switch (now.step) {
     case "ready":
       return now.synced
-        ? `Save đã được đồng bộ, lần lưu gần nhất ${ago(now.modifiedMs)}.`
-        : `Đã nhận diện save, lần lưu gần nhất ${ago(now.modifiedMs)}. Tự động đồng bộ khi đóng game.`;
+        ? `Lần quét trước khớp với Drive, lần lưu gần nhất ${ago(now.modifiedMs)}.`
+        : `Đã nhận diện save, lần lưu gần nhất ${ago(now.modifiedMs)}.`;
     case "fresh":
       return "Bản cài đặt mới chưa có save. Đóng game để khôi phục save từ Drive, sau đó mở lại.";
     case "searching":
@@ -220,7 +220,7 @@ export function describePlaying(now: Playing): string {
     case "needs-you":
       return "Save của game này cần được xác nhận trong Game Hub.";
     case "written":
-      return "Đã ghi nhận save mới. Tự động đồng bộ khi đóng game.";
+      return "Đã ghi nhận save mới.";
     case "missing":
       return "Chưa nhận diện được save. Chọn thư mục save trong mục Cloud Save.";
     default:

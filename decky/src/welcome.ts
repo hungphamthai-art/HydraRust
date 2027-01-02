@@ -51,7 +51,7 @@ export function startWelcome(): () => void {
         if (!current || current !== timers.get(id)) return;
         timers.delete(id);
         if (f?.learning) return;
-        if (state.settings.tellOpen === false) return;
+        if (state.settings.tellOpen !== true) return;
         const game = games().find((one) => (one.shortcut !== undefined && one.shortcut >>> 0 === id) || one.steams?.appid === id);
         const now = state.playing && (!state.playing.shortcut || state.playing.shortcut >>> 0 === id) ? state.playing : null;
         if (!game && !now) return;

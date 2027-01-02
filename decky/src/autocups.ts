@@ -1,3 +1,5 @@
+import {addEventListener,removeEventListener} from "@decky/api";
+import {steamTrophies} from "./steamtrophies";
 import { loadSupport, loadTrophies, notify, state } from "./data";
 import { ask } from "./install";
 import { note } from "./recorder";
@@ -21,6 +23,7 @@ export async function turnAllOn(now = false): Promise<void> {
   working = true;
   try {
     for (const one of due) {
+      if(state.playing)return;
       tried.set(one.steam, Date.now());
       const known = state.trophies.some((game) => game.steam === one.steam && game.complete && game.total > 0);
       if (!known) await learnTrophies(one.title, one.steam).catch(() => undefined);
@@ -31,7 +34,7 @@ export async function turnAllOn(now = false): Promise<void> {
     await loadSupport();
     const on = (answer?.games ?? []).filter((one: { step: string }) => one.step === "on").map((one: { title: string }) => one.title);
     note("cups on", { due: due.map((one) => one.title), answer: (answer?.games ?? []).map((one: { title: string; step: string; why?: string }) => [one.title, one.step, one.why]) });
-    if (on.length) notify("done", "Đã tự bật ghi cúp", on.length > 3 ? `${on.slice(0, 3).join(", ")} và ${on.length - 3} game khác` : on.join(", "));
+    if (on.length) notify("done", "Đã tự bật ghi cúp", on.length > 3 ? `${on.slice(0, 3).join(", ")} và ${on.length - 3} game khác` : on.join(", "),undefined,false);
   } catch (error) {
     note("cups on", { error: String(error) });
   } finally {
@@ -41,9 +44,21 @@ export async function turnAllOn(now = false): Promise<void> {
 
 export function startCups(): () => void {
   const look = () => void loadSupport().then(() => turnAllOn(), () => undefined);
+  let timerAfter:ReturnType<typeof setTimeout>;
+  const closed=addEventListener<[{step:string;steam?:number}]>("game",game=>{
+    if(game.step!=="closed")return;
+    clearTimeout(timerAfter);
+    timerAfter=setTimeout(async()=>{
+      if(state.playing)return;
+      if(game.steam&&!state.settings.cupsOff?.includes(game.steam))await steamTrophies(game.steam);
+      await loadTrophies().catch(()=>undefined);
+      if(!state.playing)look();
+    },6500);
+  });
   const first = setTimeout(look, 25_000);
   const timer = setInterval(look, EVERY);
   return () => {
+    removeEventListener("game",closed);clearTimeout(timerAfter);
     clearTimeout(first);
     clearInterval(timer);
   };

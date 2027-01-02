@@ -774,6 +774,8 @@ class Plugin:
         for job in self.graphics_jobs.values():
             job["gone"] = True
         self.report_task.cancel()
+        if getattr(self,"_incident_task",None):
+            self._incident_task.cancel()
         await asyncio.to_thread(self.rest.light)
         await asyncio.to_thread(self.rest.strong, False, self._environment())
         if self.__dict__.get("session_task"):
@@ -920,6 +922,7 @@ class Plugin:
                     continue
                 if event.get("game"):
                     self.playing = None if event["game"]["step"] == "closed" else event["game"]
+                    self._incident_event(event["game"])
                     self._session(event["game"])
                     await decky.emit("game", event["game"])
                     continue
@@ -956,6 +959,8 @@ class Plugin:
         return answer
 
     async def set_auto(self, on: bool):
+        if not on and getattr(self,"learning",None):
+            self._auto_before=False
         if on and getattr(self, "learning", None):
             return {"error": "Đang học vị trí save."}
         os.makedirs(decky.DECKY_PLUGIN_SETTINGS_DIR, exist_ok=True)
@@ -1939,6 +1944,145 @@ class Plugin:
         return {"kept": len(shots), "good": any("picture" in one for one in found), "error": next((one["error"] for one in found if "error" in one), "")}
 
     # ---- what a session was like
+
+    # A single opt-in launch. No video, memory dumps or copies of saves.
+    async def incident(self, app: int, title: str, mode: str):
+        app = int(app)
+        item = getattr(self, "_incident", {})
+        if mode == "arm":
+            if not 0 < app <= 4294967295 or self.playing:
+                return {"error": "Đóng game và chọn đúng mục trong Steam trước."}
+            if item.get("phase") in ("armed", "running", "sending"):
+                return {"error": "Đã có phiên chờ hoặc đang ghi · "+item["title"]}
+            self._incident = item = {"phase":"armed","app":app,"title":str(title)[:128]}
+        elif mode == "cancel" and item.get("app")==app and item["phase"] in ("armed","running"):
+            self._incident = item = {}
+        if mode in ("arm","cancel"):
+            await decky.emit("incident_state",item)
+        return item if app==0 or item.get("app")==app else {}
+
+    def _incident_event(self, game):
+        item = getattr(self, "_incident", {})
+        app = int(game.get("shortcut") or game.get("steam") or 0) & 0xffffffff
+        if not item or (app != item["app"] and not (not app and item.get("session") and item["session"]==game.get("session"))):
+            return
+        if game.get("step")!="closed":
+            if item["phase"]=="armed":
+                item.update(phase="running",start=time.time(),session=game.get("session"))
+                asyncio.create_task(decky.emit("incident_state",dict(item)))
+            if item["phase"]=="running":
+                item["save"] = {k:game.get(k) for k in ("step","files","synced")}
+        elif item["phase"]=="running" and not (item.get("session") and game.get("session") and item["session"]!=game["session"]):
+            item["phase"]="sending"
+            asyncio.create_task(decky.emit("incident_state",dict(item)))
+            points=(self.sessions.now or {}).get("points", [])[-120:]
+            self._incident_task=asyncio.create_task(self._incident_send(item,time.time(),points))
+
+    async def _drive_bytes(self, name, payload=None):
+        cfg=os.path.join(decky.DECKY_USER_HOME,".config/gamehub/sync/rclone.conf")
+        if not os.path.isfile(cfg):
+            raise ValueError("Chưa kết nối Drive")
+        target="gamehub:GameHub/"+name
+        command=["rcat",target] if payload is not None else ["cat",target,"--count","65537"]
+        proc=await asyncio.create_subprocess_exec(os.path.join(self.bin,"rclone"),"--config",cfg,"--retries","1",*command,
+            env=self._environment(),stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL,start_new_session=True)
+        try:
+            data,_=await asyncio.wait_for(proc.communicate(payload or b""),60)
+        finally:
+            if proc.returncode is None:
+                await self._stop(proc)
+        if proc.returncode:
+            raise ValueError("Không đọc hoặc gửi được file. Kiểm tra Drive và đường dẫn.")
+        return data
+
+    async def _incident_send(self,item,ended,points):
+        app=item["app"]
+        name=f"diagnostics/{app}-{int(item['start']*1000)}-{os.urandom(4).hex()}.json"
+        try:
+            await asyncio.sleep(6)
+            home=decky.DECKY_USER_HOME
+            users=[p for _,p in _prefix_users(home,None,app)]
+            signs=await asyncio.to_thread(session.signs,item["start"],ended,users)
+            # Exclude unrelated processes and any raw journal / log text.
+            evidence=[{k:e[k] for k in ("atMs","what","signal") if k in e} for e in signs if e.get("atMs",0)<=ended*1000+6000]
+            machine=await asyncio.to_thread(record.device)
+            profile=(await self.graphics_profiles()).get(str(app),{})
+            data={"app":app,"game":item["title"],"start":item["start"],"end":ended,
+                  "device":{k:machine.get(k) for k in ("kernel","system","product_name","decky")},
+                  "hub":str(getattr(decky,"DECKY_PLUGIN_VERSION","")),"space":shutil.disk_usage(home).free,
+                  "save":item.get("save"),"graphics":{k:profile.get(k) for k in ("fg","sr","multiplier","status","model")},
+                  "evidence":evidence,"columns":["elapsedMs",*session.KEYS],"samples":points}
+            body=_private(json.dumps(data,ensure_ascii=False),home).encode()
+            if len(body)>65536:
+                raise ValueError("Báo cáo quá lớn")
+            await self._drive_bytes(name,body)
+            if await self._drive_bytes(name)!=body:
+                raise ValueError("Không xác minh được bản trên Drive")
+            result={"phase":"sent","path":"GameHub/"+name,"signals":len(evidence)}
+        except Exception:
+            result={"phase":"failed","error":"Không xác minh được báo cáo trên Drive. Đã dừng ghi."}
+        item.clear()
+        item.update(result,app=app)
+        await decky.emit("incident_done",item)
+
+    async def drive_fix(self, app: int, token: str):
+        app=int(app)
+        if not 0 < app <= 4294967295 or self.playing or getattr(self,"learning",None):
+            return {"error":"Đóng game và kết thúc học trước."}
+        if not hasattr(self,"_fix_lock"):
+            self._fix_lock=asyncio.Lock()
+        if self._fix_lock.locked():
+            return {"error":"Đang xử lý bản sửa."}
+        async with self._fix_lock:
+            try:
+                raw=await self._drive_bytes(f"fixes/{app}.json")
+                if not raw or len(raw)>4096:
+                    raise ValueError()
+                plan=json.loads(raw)
+                if not isinstance(plan,dict) or set(plan)!={"app","action","version"} or plan["app"]!=app or plan["version"]!=1:
+                    raise ValueError()
+                action=plan["action"]
+                label={"watch":"Khởi động bộ theo dõi nếu đã dừng","fg2":"Đặt OptiScaler về nhân 2 khung hình"}[action]
+                fingerprint=hashlib.sha256(raw)
+                if action=="fg2":
+                    profile=(await self.graphics_profiles()).get(str(app),{})
+                    if profile.get("fg") not in ("xefg","xemfg-mod") or profile.get("state") not in ("committed","verified"):
+                        return {"error":"Game chưa có cấu hình OptiScaler tương thích."}
+                    ini=os.path.join(profile["folder"],"OptiScaler.ini")
+                    if os.path.islink(ini) or not os.path.isfile(ini) or os.path.getsize(ini)>1048576:
+                        raise ValueError()
+                    with open(ini,"rb") as f:
+                        before=f.read(1048577)
+                    if not before or len(before)>1048576:
+                        raise ValueError()
+                    fingerprint.update(profile["installId"].encode()+before)
+                digest=fingerprint.hexdigest()
+                if not token:
+                    return {"token":digest,"label":label}
+                if token!=digest or self.playing or self.learning:
+                    return {"error":"Trạng thái đã đổi. Hãy xem lại."}
+                if action=="watch":
+                    result=await self.health_restart_watch()
+                    return {"label":"Bộ theo dõi đang chạy."} if result.get("was") or result.get("on") else {"error":"Chưa bật được bộ theo dõi."}
+                if self.graphics_lock.locked():
+                    return {"error":"Đang chỉnh đồ họa."}
+                folder=os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR,"fix-backups")
+                os.makedirs(folder,mode=0o700,exist_ok=True)
+                backup=os.path.join(folder,f"{app}-{digest[:16]}.ini")
+                if not os.path.exists(backup):
+                    with open(backup,"xb") as f:
+                        f.write(before)
+                        f.flush()
+                        os.fsync(f.fileno())
+                with open(backup,"rb") as f:
+                    if f.read(1048577)!=before:
+                        raise ValueError()
+                result=await self.graphics_tune(profile["installId"],profile.get("extra") or {},None,2)
+                if result.get("error") or result.get("multiplier")!=2:
+                    return {"error":"Chưa xác minh được cấu hình. Bản cũ ở "+backup}
+                return {"label":"Đã đặt x2. Bản cũ ở "+backup}
+            except (ValueError,KeyError,TypeError,OSError,asyncio.TimeoutError):
+                return {"error":f"Chưa có gói hợp lệ ở GameHub/fixes/{app}.json hoặc Drive chưa kết nối."}
 
     def _session(self, game):
         """Begins and ends with the game; told many times of the same one."""
@@ -3126,6 +3270,7 @@ class Plugin:
             check = await self.look_into(game, system, version, {})
             if check.get("running") is not False:
                 return {"error":check.get("error") or "Chưa xác nhận game đã đóng."}
+            self._auto_before=self._settings().get("auto",True)
             await self.set_auto(False)
             await self.stop_finding()
             self.learning = (game, system, version, str(int(time.time()*1000)))
@@ -3133,6 +3278,7 @@ class Plugin:
                 self.finder = await self._start("find", game)
             except Exception:
                 self.learning = None
+                if self._auto_before: await self.set_auto(True)
                 raise
             asyncio.create_task(self._follow_finder(self.finder))
             return {}
@@ -3180,13 +3326,38 @@ class Plugin:
         return result
 
     async def stop_finding(self):
-        if getattr(self,"learning",None) and self.learn_lock.locked():
-            return
-        self.learning = None
-        process, self.finder = self.finder, None
+        learning=getattr(self,"learning",None)
+        if learning and self.learn_lock.locked():
+            return {"error":"Chờ kiểm tra file xong."}
+        if not learning:
+            return await self._end_search(False)
+        async with self.learn_lock:
+            resume=False
+            if getattr(self,"_auto_before",False) and not self.playing and self.finder and self.finder.returncode==0:
+                status=await self._run("status")
+                if not status.get("error") and not status.get("offline"):
+                    if self._matches_head(status,learning):
+                        final=await self._run("learn-save",*learning,"-",seconds=SYNC_SECONDS)
+                        resume=not final.get("error") and final.get("changes")==[] and bool(final.get("count")) and not self.playing
+            return await self._end_search(resume)
+
+    @staticmethod
+    def _matches_head(status,learning):
+        games=[g for g in status.get("games",[]) if (g.get("game"),g.get("system"))==learning[:2]]
+        return (len(games)==1 and games[0].get("status")=="synced" and
+                [v.get("id") for v in games[0].get("versions",[]) if v.get("newest")]==[learning[2]])
+
+    async def _end_search(self,resume):
+        self.learning=None
+        process,self.finder=self.finder,None
         await self._stop(process)
-        # also one that ended, or that an earlier start of the plugin left
-        await self._run("stop-finding", seconds=20)
+        result=await self._run("stop-finding",seconds=20)
+        if result.get("error"):
+            return result
+        if resume:
+            await self.set_auto(True)
+        await decky.emit("finding",{"step":"stopped","places":[]})
+        return {"resumed":resume}
 
     # ---- cleaning
 

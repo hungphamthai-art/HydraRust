@@ -35,7 +35,7 @@ export function Tools({ go }: { go: Go }) {
       </List>
       <List>
         <Nav icon={<LuBarChart3 />} title="Game Analysis" text="Save, hiệu năng và bộ cài" open={() => go({name:"lab"})} />
-        <Nav icon={<LuStethoscope />} color={GREEN} title="Chẩn đoán tất cả game" text="Xem kết quả trước khi gửi lên Drive" open={openAllDiagnosis} />
+        <Nav icon={<LuStethoscope />} color={GREEN} title="Chẩn đoán tất cả game" text="Quét và gửi báo cáo lên Drive" open={openAllDiagnosis} />
         <Nav icon={<LuRefreshCw />} title="Nguồn đọc thành tựu" text="Game nào đọc được, sao lưu thành tựu" open={() => go({ name: "trophy-tools" })} />
       </List>
       <ScanCard />

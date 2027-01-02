@@ -407,7 +407,10 @@ export function SettingsPage({ updates }: { updates: Updating }) {
                 checked={auto}
                 onChange={async (on) => {
                   setAutoShown(on);
-                  await setAuto(on).catch(() => undefined);
+                  try {
+                    const result=await setAuto(on);
+                    if(result?.error){setAutoShown(!on);say("Đồng bộ",result.error);}
+                  }catch{setAutoShown(!on);say("Đồng bộ","Không đổi được cài đặt.");}
                   await loadSaves();
                 }}
               />
@@ -421,7 +424,7 @@ export function SettingsPage({ updates }: { updates: Updating }) {
       )}
       {tab === "tell" && (
         <>
-          {toggle("tellOpen", "Khi mở game", "Save và game có hỗ trợ thành tựu không")}
+          {toggle("tellOpen", "Khi mở game", "Hiện thêm thông báo về save khi mở game",false)}
           {toggle("tellSave", "Khi save lên Drive")}
           {toggle("tellTrophy", "Khi mở khóa thành tựu")}
           {(settings.tellTrophy ?? true) && toggle("onlyRare", "Chỉ thành tựu hiếm", undefined, false)}
