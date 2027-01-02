@@ -263,6 +263,9 @@ export function RemotePage() {
           </Row>
           {facts && <T size={11.5}>{facts}</T>}
           {quality && <T size={11} color={DIM}>{quality}</T>}
+          {quality&&((last.lost??0)>1||(last.network??0)>50||(last.decode??0)>12)&&<T size={12} color={WARN} lines={3}>
+            {(last.lost??0)>1?"Phiên trước mất gói. Thử cấu hình Ít data hoặc giảm bitrate.":(last.network??0)>50?"Độ trễ mạng cao. Thử mạng LAN hoặc chế độ Theo mạng.":"Giải mã chậm. Thử 1080p ở 60 FPS."}
+          </T>}
           {last.fault && <T size={11} color={WARN} lines={2}>{last.fault}</T>}
         </Box>
       )}

@@ -257,7 +257,7 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
             open={() => go({ name: "game-trophies", key: game.key })}
           />
         )}
-        <Item left={<Icon><LuMonitorUp/></Icon>} title="Hiệu năng" text="So sánh các phiên · Pin và công suất" right={arrow} open={()=>openPerformance(game.title)}/>
+        <Item left={<Icon><LuMonitorUp/></Icon>} title="Hiệu năng" text="So sánh các phiên · Pin và công suất" right={arrow} open={()=>openPerformance(game)}/>
         <Item left={<Icon><LuClock /></Icon>} title="Lịch sử chơi" text={play ? `${play.sessions} lần, gần nhất ${daysAgo(play.lastMs).toLowerCase()}` : "Chưa có lần chơi nào"} right={arrow} open={() => go({ name: "game-timeline", key: game.key })} />
         <Item left={<Icon><LuFolderOpen /></Icon>} title="File của game" text={exe ? exe.split("/").pop() : "Mở thư mục"} right={arrow} open={files} />
         {own && <Item left={<Icon><LuPackage /></Icon>} title="Runtime" text="Visual C++, DirectX, .NET" right={arrow} open={() => openRuntimes(game)} />}
@@ -340,7 +340,7 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
         />
         <Nav icon={<LuCloud />} color={words.color === SUB ? BLUE : words.color} title="Cloud Save" text={save?.localFiles ? `${words.text}, lưu ${ago(save.localModifiedMs)}` : words.text} open={() => openSave(game)} />
         {graphicsOn() && (game.shortcut || game.steams) && <Nav icon={<LuMonitorUp />} title="Đồ họa & Frame Gen" text="Cấu hình riêng cho game này" open={() => go({ name: "graphics-game", key: game.key })} />}
-        <Nav icon={<LuMonitorUp/>} title="Hiệu năng" open={()=>openPerformance(game.title)}/>
+        <Nav icon={<LuMonitorUp/>} title="Hiệu năng" open={()=>openPerformance(game)}/>
         <Nav icon={<LuClock />} title="Lịch sử chơi" text={play ? `${play.sessions} phiên chơi, gần nhất ${daysAgo(play.lastMs).toLowerCase()}` : "Chưa có phiên chơi"} open={() => go({ name: "game-timeline", key: game.key })} />
         <Nav icon={<LuFolderOpen />} title="Quản lý file game" text={exe ? exe.split("/").pop() : "Mở thư mục"} open={files} />
         {(game.shortcut || game.steams) && <Nav icon={<LuSettings />} title="Cấu hình khởi chạy" text="Proton · Runtime" open={() => openRuntimes(game)} />}

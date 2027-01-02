@@ -660,7 +660,7 @@ impl SavesPage {
         } else {
             game.versions
                 .first()
-                .map(|v| format!("{} · {}", v.device, ago(v.created_ms)).into())
+                .map(|v| format!("{} · #{:.8} · {}", v.device, v.id, ago(v.created_ms)).into())
                 .unwrap_or_default()
         };
         let label = match game.status {
@@ -815,7 +815,7 @@ impl SavesPage {
     ) -> AnyElement {
         let (device, time, files, size, newest) = match version {
             Some(v) => (
-                v.device.clone().into(),
+                format!("{} · #{:.8}", v.device, v.id).into(),
                 v.created_ms,
                 v.files,
                 v.size,

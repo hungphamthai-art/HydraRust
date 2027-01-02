@@ -1997,6 +1997,7 @@ class Plugin:
 
     async def _incident_send(self,item,ended,points):
         app=item["app"]
+        hints=[]
         name=f"diagnostics/{app}-{int(item['start']*1000)}-{os.urandom(4).hex()}.json"
         try:
             await asyncio.sleep(6)
@@ -2012,6 +2013,8 @@ class Plugin:
                   "hub":str(getattr(decky,"DECKY_PLUGIN_VERSION","")),"space":shutil.disk_usage(home).free,
                   "save":item.get("save"),"graphics":{k:profile.get(k) for k in ("fg","sr","multiplier","status","model")},
                   "evidence":evidence,"columns":["elapsedMs",*session.KEYS],"samples":points}
+            hints=gamehub_lab.advice(evidence,data["space"])
+            data["advice"]=hints
             body=_private(json.dumps(data,ensure_ascii=False),home).encode()
             if len(body)>65536:
                 raise ValueError("Báo cáo quá lớn")
@@ -2022,7 +2025,7 @@ class Plugin:
         except Exception:
             result={"phase":"failed","error":"Không xác minh được báo cáo trên Drive. Đã dừng ghi."}
         item.clear()
-        item.update(result,app=app)
+        item.update(result,app=app,advice=hints)
         await decky.emit("incident_done",item)
 
     async def drive_fix(self, app: int, token: str):
@@ -2080,9 +2083,33 @@ class Plugin:
                 result=await self.graphics_tune(profile["installId"],profile.get("extra") or {},None,2)
                 if result.get("error") or result.get("multiplier")!=2:
                     return {"error":"Chưa xác minh được cấu hình. Bản cũ ở "+backup}
+                previous=profile.get("multiplier")
+                if previous in (1,3,4,5,6):
+                    self._undo_fg=(app,profile["installId"],self._hash(ini),previous)
+                    return {"label":"Đã đặt x2. Bản cũ ở "+backup,"undo":previous}
                 return {"label":"Đã đặt x2. Bản cũ ở "+backup}
             except (ValueError,KeyError,TypeError,OSError,asyncio.TimeoutError):
                 return {"error":f"Chưa có gói hợp lệ ở GameHub/fixes/{app}.json hoặc Drive chưa kết nối."}
+
+    async def undo_drive_fix(self, app: int):
+        record=getattr(self,"_undo_fg",None)
+        if not record or record[0]!=app or self.playing or self.learning or self._fix_lock.locked():
+            return {"error":"Đóng game hoặc kiểm tra lại phiên sửa."}
+        async with self._fix_lock:
+            try:
+                profile=(await self.graphics_profiles()).get(str(app),{})
+                ini=os.path.join(profile["folder"],"OptiScaler.ini")
+                if (profile["installId"]!=record[1] or profile.get("multiplier")!=2
+                    or os.path.islink(ini) or not os.path.isfile(ini) or os.path.getsize(ini)>1048576
+                    or self._hash(ini)!=record[2] or self.playing or self.learning or self.graphics_lock.locked()):
+                    return {"error":"Cấu hình đã thay đổi. Giữ nguyên để tránh ghi đè."}
+                result=await self.graphics_tune(record[1],profile.get("extra") or {},None,record[3])
+                if not result.get("error") and result.get("multiplier")==record[3]:
+                    self._undo_fg=None
+                    return {"label":f"Đã trả hệ số về x{record[3]}."}
+            except (OSError,KeyError,TypeError,ValueError):
+                pass
+            return {"error":"Không thể xác minh cấu hình đồ họa."}
 
     def _session(self, game):
         """Begins and ends with the game; told many times of the same one."""
@@ -2096,12 +2123,14 @@ class Plugin:
                 if finished:
                     asyncio.create_task(self._session_over(game.get("shortcut"),finished))
             return
-        if self.sessions.now and self.sessions.now["title"] == title and self.session_task:
+        identity=str(game.get("shortcut") or game.get("steam") or "")
+        if self.sessions.now and self.sessions.now["title"] == title and self.session_task and self.sessions.now.get("app","")==identity:
             return
         if self.session_task:
             self.session_task.cancel()
             self.sessions.end()
         self.sessions.begin(title)
+        self.sessions.now["app"]=identity
         self.session_task = asyncio.create_task(self._sample())
 
     async def _sample(self):
@@ -2125,8 +2154,8 @@ class Plugin:
             previous.now={**finished,"signs":list(found)}
             previous._save()
 
-    async def performance_history(self,title: str):
-        return await asyncio.to_thread(gamehub_lab.performance,self.sessions.folder,title)
+    async def performance_history(self,title: str,app: str=""):
+        return await asyncio.to_thread(gamehub_lab.performance,self.sessions.folder,title,app)
 
     async def session_look(self, title: str, started: int, ended: int):
         """What was noted of one time a game was played; {} when nothing was."""
@@ -3473,7 +3502,7 @@ class Plugin:
             return {"error": "offline", "current": decky.DECKY_PLUGIN_VERSION}
 
     @staticmethod
-    def _valid_package(path,version):
+    def _valid_package(path,version,full=False):
         try:
             with zipfile.ZipFile(path) as z:
                 items=z.infolist()
@@ -3488,6 +3517,10 @@ class Plugin:
                 required=("main.py","plugin.json","package.json","dist/index.js","bin/gamehub-sync","bin/gamehub-store","bin/manifest.yaml","bin/rclone","bin/7zzs","py_modules/gamehub_lab.py")
                 if any(not z.getinfo("GameHub/"+f).file_size for f in required):
                     return False
+                if full:
+                    expected=[*BROUGHT,remote.MOON,*(v["file"] for v in graphics.CATALOGUE.values())]
+                    if any(not z.getinfo("GameHub/bundled/"+name).file_size for name in expected):
+                        return False
                 if z.getinfo("GameHub/package.json").file_size>65536:
                     return False
                 return json.loads(z.read("GameHub/package.json")).get("version")==version and z.testzip() is None
@@ -3505,44 +3538,72 @@ class Plugin:
         hashes={**BROUGHT,remote.MOON:remote.MOON_HASH}
         hashes.update({v["file"]:v["sha256"] for v in graphics.CATALOGUE.values()})
         repaired=[]
+        skipped=[]
+        backup=None
         with zipfile.ZipFile(path) as z:
             for row in self._verify_bundle():
                 name=row["name"]
                 target=os.path.join(root,name)
-                if row.get("match") or os.path.lexists(target):
+                if row.get("match"):
+                    continue
+                if os.path.lexists(target) and (os.path.islink(target) or not os.path.isfile(target)):
+                    skipped.append(name)
                     continue
                 member="GameHub/bundled/"+name
                 if member not in z.namelist() or z.getinfo(member).file_size>512<<20:
+                    skipped.append(name)
                     continue
                 with tempfile.TemporaryDirectory(dir=root) as temp:
                     out=os.path.join(temp,"check")
                     with z.open(member) as source,open(out,"xb") as dest:
                         shutil.copyfileobj(source,dest)
                     if self._hash(out)!=hashes[name]:
+                        skipped.append(name)
                         continue
                     os.chmod(out,0o755 if name==remote.MOON else 0o644)
-                    os.link(out,target)
+                    if getattr(self,"playing",None):
+                        return {"error":"Đã dừng sửa vì game đang chạy."}
+                    if os.path.lexists(target):
+                        if not stat.S_ISREG(os.lstat(target).st_mode):
+                            skipped.append(name)
+                            continue
+                        if not backup:
+                            backup=tempfile.mkdtemp(prefix="before-repair-",dir=root)
+                        original=os.path.join(backup,name)
+                        os.link(target,original,follow_symlinks=False)
+                        if not stat.S_ISREG(os.lstat(original).st_mode) or not os.path.samefile(target,original):
+                            skipped.append(name)
+                            continue
+                        os.replace(out,target)
+                    else:
+                        os.link(out,target)
                     repaired.append(name)
-        return {"restored":repaired}
+        return {"restored":repaired,"skipped":skipped,"backup":backup}
 
     async def restore_bundled(self):
-        if self.playing or getattr(self,"_updating",False):
+        if self.playing or getattr(self,"_updating",False) or getattr(self,"_repairing",False):
             return {"error":"Hãy đợi tác vụ hiện tại kết thúc."}
+        self._repairing=True
         try:
             return await asyncio.to_thread(self._restore_bundled)
         except (OSError,zipfile.BadZipFile):
             return {"error":"Không khôi phục được. Hãy cài lại gói Full."}
+        finally:
+            self._repairing=False
 
     async def download_update(self):
-        if getattr(self,"_updating",False):
+        if getattr(self,"_updating",False) or getattr(self,"_repairing",False):
             return {"error":"Đang tải bản cập nhật."}
         self._updating=True
         try:
             return await self._fetch_update()
+        except OSError as exc:
+            return {"error":"Không đủ dung lượng." if exc.errno==28 else "Không thể lưu bộ cài. Kiểm tra quyền ghi."}
         finally:
             self._updating=False
 
 
+    async def _fetch_update(self):
         """The new version's zip on this device: {"path"} or {"error"}.
 
         Decky's own download gives up after five minutes, says nothing on the
@@ -3555,7 +3616,7 @@ class Plugin:
         part = f"{path}.{answer['version']}.part"
         if os.path.islink(part) or os.path.islink(path):
             return {"error":"Đường dẫn cập nhật không hợp lệ."}
-        if os.path.isfile(path) and await asyncio.to_thread(self._hash,path)==answer["sha256"] and await asyncio.to_thread(self._valid_package,path,answer["version"]):
+        if os.path.isfile(path) and await asyncio.to_thread(self._hash,path)==answer["sha256"] and await asyncio.to_thread(self._valid_package,path,answer["version"],True):
             return {"path":path,"feed":answer}
         for entry in os.scandir(decky.DECKY_PLUGIN_RUNTIME_DIR):
             if re.fullmatch(r"update\.zip\.\d+\.\d+\.\d+\.part",entry.name) and entry.path!=part and entry.is_file(follow_symlinks=False):
@@ -3570,7 +3631,7 @@ class Plugin:
             try:
                 await asyncio.to_thread(self._download, answer["url"], part, tell)
                 if await asyncio.to_thread(self._hash, part) == answer["sha256"]:
-                    if not await asyncio.to_thread(self._valid_package,part,answer["version"]):
+                    if not await asyncio.to_thread(self._valid_package,part,answer["version"],True):
                         os.remove(part)
                         return {"error":"Bộ cài thiếu file hoặc sai phiên bản."}
                     os.replace(part, path)
@@ -3579,6 +3640,8 @@ class Plugin:
                 os.remove(part)
                 error = "damaged"
             except OSError as problem:
+                if problem.errno in (13,28,30):
+                    raise
                 error = f"offline: {problem}"
                 decky.logger.warning("update download: %s", problem)
                 await asyncio.sleep(min(20, 2**attempt))
@@ -3599,6 +3662,10 @@ class Plugin:
         with answer:
             if answer.status != 206:
                 have = 0
+            elif not answer.headers.get("Content-Range","").startswith(f"bytes {have}-"):
+                if os.path.exists(part):
+                    os.remove(part)
+                raise OSError("invalid resume offset")
             total = have + int(answer.headers.get("Content-Length") or 0)
             told = 0.0
             with open(part, "ab" if have else "wb") as file:

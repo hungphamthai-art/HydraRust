@@ -664,7 +664,7 @@ export function GameModal({ game: initial, closeModal, done }: { game: Game; clo
       if(result.error){report(explain(result.error));return;}
       const fresh=result.games?.find(g=>g.game===initial.game && g.system===initial.system);
       lost(!fresh);
-      if(!fresh){report("Lượt quét này không còn thấy game. Các bản bên dưới là lịch sử cũ.");return;}
+      if(!fresh){done();report("Lượt quét này không còn thấy game. Các bản bên dưới là lịch sử cũ.");return;}
       update(fresh);
       report(result.offline ? "Đã quét máy. Chưa xác minh được Drive." : "Đã quét lại. Không chép hay khôi phục save.");
       done();
@@ -682,7 +682,8 @@ export function GameModal({ game: initial, closeModal, done }: { game: Game; clo
 
 
   const { working, act } = useAction(game.title, done, closeModal);
-  const newest = game.versions.find((one) => one.newest) ?? game.versions[0];
+  const heads=game.versions.filter(v=>v.newest);
+  const newest=heads.length===1?heads[0]:undefined;
   const unlinked = game.status === "needs-confirmation" || game.status === "ignored";
   return (
     <ModalRoot closeModal={closeModal}>
@@ -696,11 +697,12 @@ export function GameModal({ game: initial, closeModal, done }: { game: Game; clo
           </div>
           <div style={{...panel,borderLeft:"3px solid "+BLUE}}>
             <b>Google Drive</b><div>{game.versions.length} bản trong danh sách</div>
-            <div style={minor}>{newest?newest.device+" · "+exact(newest.createdMs):"Chưa thấy bản sao lưu"}</div>
+            <div style={minor}>{newest?newest.device+" · "+exact(newest.createdMs)+" · #"+newest.id.slice(-8):heads.length>1?heads.length+" nhánh tiến độ":game.versions.length?"Chưa xác minh bản hiện tại":"Chưa thấy bản sao lưu"}</div>
           </div>
         </div>
         <div style={minor}>Xóa Proton chỉ xóa dữ liệu trong thư mục đó. Danh sách Drive và lịch sử vẫn có thể còn.</div>
       </div>
+      {heads.length>1&&<div style={{...panel,color:AMBER}}>Nhiều tiến độ khác nhau. So sánh trong Lịch sử trước khi chọn. Chưa tự chọn nguồn.</div>}
       {working && <Doing />}
       <Focusable style={column}>
         <DialogButton style={cardStyle} disabled={working||scanning} onClick={rescan}>{scanning?"Đang quét…":"Quét lại save · không ghi đè"}</DialogButton>
@@ -733,7 +735,7 @@ export function GameModal({ game: initial, closeModal, done }: { game: Game; clo
           </DialogButton>
         </Focusable>
       )}
-      {["local-missing", "cloud-newer"].includes(game.status) && newest && (
+      {!missingGame && !failed && !scanning && !game.parted?.length && ["local-missing", "cloud-newer"].includes(game.status) && newest && (
         <Focusable style={{ marginTop: "12px" }}>
           <DialogButton disabled={working} onClick={() => showModal(<ConfirmModal strTitle="Khôi phục từ Drive?" strDescription={newest.device+" · "+exact(newest.createdMs)+" · #"+newest.id.slice(-8)+" · Có thể thay file trên máy."} strOKButtonText="Khôi phục" strCancelButtonText="Hủy" onOK={()=>act(choose(game.game, game.system, newest.id), "Đã khôi phục. Mở game kiểm tra đúng chỗ chưa.")}/>)}>
             <div>Khôi phục từ Drive</div>

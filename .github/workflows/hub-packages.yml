@@ -21,8 +21,8 @@ concurrency:
 
 env:
   # what the updates go by (hydra_core::config::hub_version)
-  # Unified 2.2 release series across all platforms
-  GAMEHUB_VERSION: "2.2.${{ github.run_number == 50 && '0' || github.run_number }}"
+  # Unified 2.3 release series across all platforms
+  GAMEHUB_VERSION: "2.3.${{ github.run_number == 51 && '0' || github.run_number }}"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_RELEASE_LTO: "false"
   ABOUT_VERSION: "0.9.3"
@@ -205,6 +205,12 @@ jobs:
           rustup target add x86_64-pc-windows-gnu i686-pc-windows-gnu
           bash tools/package/build-wine-helpers.sh
           mkdir wine-helpers && cp binaries/wine-helpers/*/* wine-helpers/
+      - name: Check the updater, recovery, launch and one-shot incident flow
+        working-directory: decky
+        run: |
+          python3 tests/release22.py
+          python3 tests/release23.py
+          python3 tests/incident49.py
       - name: The pages say the same version as the plugin
         run: sed -i -E "s/\"[0-9.]+\"/\"$GAMEHUB_VERSION\"/" decky/src/version.ts && cat decky/src/version.ts
       - run: npm ci && npm run typecheck && npm run build
@@ -223,10 +229,11 @@ jobs:
 
   release:
     needs: [changes, windows, linux, decky]
-    # Windows alone is worth a release: a failed Linux build doesn't hold it
+    # A cross-platform release needs every requested package.
     if: >-
-      always() && github.ref == 'refs/heads/gamehub/main' && (needs.windows.result == 'success' ||
-      needs.changes.outputs.app == 'false' && needs.decky.result == 'success')
+      always() && !cancelled() && github.ref == 'refs/heads/gamehub/main' &&
+      needs.changes.result == 'success' && needs.decky.result == 'success' &&
+      (needs.changes.outputs.app == 'false' || (needs.windows.result == 'success' && needs.linux.result == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -242,7 +249,11 @@ jobs:
           mkdir release
           mv artifacts/gamehub-windows-x64/*.zip release/GameHub-windows-x64.zip || true
           mv artifacts/gamehub-linux-x86_64/*.AppImage release/GameHub-x86_64.AppImage || true
-          mv artifacts/gamehub-decky/*.zip release/GameHub-Decky.zip || true
+          mv artifacts/gamehub-decky/*.zip release/GameHub-Decky.zip
+          if [ "${{ needs.changes.outputs.app }}" = true ]; then
+            test -s release/GameHub-windows-x64.zip
+            test -s release/GameHub-x86_64.AppImage
+          fi
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}

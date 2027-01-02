@@ -56,6 +56,17 @@ def pack(folder,cache):
         if not obtain((seven,SEVEN,'https://www.7-zip.org/a/7z2409-linux-x64.tar.xz')):
             raise ValueError("Missing verified x64 7-Zip")
         good[-2]=True
+    # Fail before repacking anything if a required payload is unavailable.
+    missing=[]
+    for (path, _, _),ok in zip(entries,good):
+        if ok:
+            continue
+        decky=(folder/'GameHub-Decky.zip').is_file() and path.name!=SUN
+        pc=(folder/'GameHub-windows-x64.zip').is_file() and not path.name.startswith(('MAKO','Moonlight','7zzs'))
+        if decky or pc:
+            missing.append(path.name)
+    if missing:
+        raise ValueError("Incomplete Full package: "+", ".join(missing))
     report=[]
     for windows,filename in [(False,'GameHub-Decky.zip'),(True,'GameHub-windows-x64.zip')]:
         path=folder/filename

@@ -481,7 +481,7 @@ impl Companion {
             doubted: false,
             event,
         };
-        let before = cached(&session.folder).outcome;
+        let before = cached(&session.folder).checked().outcome;
         playing.save = of(&before, &playing.event).cloned();
         playing.game = playing.save.as_ref().map(|s| s.game.clone()).or_else(|| {
             let steam = playing.event.steam.map(|s| s.to_string());
@@ -511,7 +511,10 @@ impl Companion {
             Some(save) if has_files(save) => {
                 playing.modified_ms = newest(&save.places);
                 let step = match save.status {
-                    Status::Conflict | Status::NeedsConfirmation => Step::NeedsYou,
+                    Status::Conflict | Status::NeedsConfirmation | Status::Blocked => {
+                        Step::NeedsYou
+                    }
+                    Status::CloudNewer | Status::LocalMissing => Step::NeedsYou,
                     _ if playing.found => Step::Found,
                     _ => Step::Ready,
                 };

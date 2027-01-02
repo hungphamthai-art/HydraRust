@@ -15,7 +15,7 @@ import { FindCard, GameModal, MissingModal, UnknownModal } from "./places";
 import { EntryRow, FILTERS, day, long } from "./play";
 import type { Entry } from "./play";
 import { ScanCard } from "./scan";
-import { COLORS, LiveHero, NEEDS_USER, ORDER, WORDS, ago, confirm, explain, say, size } from "./shared";
+import { COLORS, LiveHero, NEEDS_USER, ORDER, WORDS, ago, time, confirm, explain, say, size } from "./shared";
 import type { Game } from "./shared";
 import { plain } from "./steamtime";
 import { MarkSign } from "./support";
@@ -250,8 +250,8 @@ function CloudPast({ saves }: { saves: Game[] }) {
           <ListRow
             key={game.game + one.id}
             left={<LuUploadCloud size={21} color={ACCENT} style={{ flex: "none" }} />}
-            title={game.title}
-            text={`${one.files} file · ${one.device} · ${ago(one.createdMs)}`}
+            title={game.title+" · #"+one.id.slice(-8)}
+            text={[one.device,time(one.createdMs),one.files+" file",size(one.size)].join(" · ")}
             open={() => showModal(<GameModal game={game} done={loadSaves} />)}
           />
         ))}
@@ -356,8 +356,8 @@ export function Saves({ go }: { go: Go }) {
               key={`${game.game}/${game.system}`}
               left={<Small title={game.title} steam={game.steamId} />}
               title={game.title}
-              text={`Drive ${game.versions.length} · Lần quét trước · ${game.status==="synced"?"Khớp":WORDS[game.status]}`}
-              color={COLORS[game.status]}
+              text={[(game.status==="blocked"?"Kiểm tra lại":game.status==="synced"?(problem?"Chưa xác minh":"Khớp lần trước"):WORDS[game.status]),game.status==="blocked"?"":"Máy "+game.localFiles+" file","Drive "+game.versions.length].filter(Boolean).join(" · ")}
+              color={problem&&game.status==="synced"?AMBER:COLORS[game.status]}
               open={() => openOne(game)}
             />
           ))}

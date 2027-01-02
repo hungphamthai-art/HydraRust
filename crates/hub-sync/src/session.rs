@@ -65,6 +65,46 @@ pub fn cached(folder: &Path) -> Cached {
         .unwrap_or_default()
 }
 
+impl Cached {
+    /// For display and launch notices only. Never persist this projection:
+    /// a missing mount does not mean the user wants to delete a save.
+    pub fn checked(mut self) -> Self {
+        for game in &mut self.outcome.games {
+            if game.local_files == 0 || game.places.is_empty() || game.status == Status::Ignored {
+                continue;
+            }
+            let mut missing = 0;
+            let mut unreadable = false;
+            for path in &game.places {
+                match std::fs::metadata(path) {
+                    Ok(meta) if meta.is_file() => (),
+                    Ok(_) => match std::fs::read_dir(path).and_then(|mut d| d.next().transpose()) {
+                        Ok(None) => missing += 1,
+                        Ok(Some(_)) => (),
+                        Err(_) => unreadable = true,
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing += 1,
+                    Err(_) => unreadable = true,
+                }
+            }
+            if missing == 0 && !unreadable {
+                continue;
+            }
+            if missing == game.places.len() {
+                game.local_files = 0;
+                game.local_size = 0;
+                game.local_modified_ms = 0;
+                game.copies.clear();
+                game.together.clear();
+                game.status = Status::LocalMissing;
+            } else if game.status != Status::Conflict {
+                game.status = Status::Blocked;
+            }
+        }
+        self
+    }
+}
+
 /// What this device is called, for the user.
 pub fn computer_name() -> String {
     let read = |path: &str| std::fs::read_to_string(path).ok();

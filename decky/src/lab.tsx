@@ -12,7 +12,7 @@ import { Head, List, Nav, Text, GREEN, AMBER } from "./kit";
 import type { Go,Page } from "./parts";
 
 type Row={name:string;avg?:number;p99?:number;stutters?:number;low?:number;peak?:number;samples?:number;match?:boolean;error?:string};
-const repairFiles=callable<[],{restored?:string[];error?:string}>("restore_bundled");
+const repairFiles=callable<[],{restored?:string[];skipped?:string[];backup?:string;error?:string}>("restore_bundled");
 const driveTest=callable<[],{verified?:boolean;cleaned?:boolean;error?:string}>("test_drive");
 const inspect=callable<[mode:string],Row[]>("lab_read");
 export function Lab({go}:{go:Go}){
@@ -65,7 +65,7 @@ export function Lab({go}:{go:Go}){
 
  <List>
  <Nav icon={<LuShieldCheck/>} title="Thử Google Drive" text="Gửi, đọc lại và xóa tệp thử" open={()=>void checkDrive()}/>
- <Nav icon={<LuShieldCheck/>} title="Khôi phục thành phần thiếu" text="Từ ZIP cùng phiên bản · không ghi đè file đã có" open={async()=>{if(busy)return;lock(true);show([]);set("Đang xác minh ZIP…");try{const r=await repairFiles();set(r.error||("Khôi phục "+(r.restored?.length||0)+" file. Kiểm tra gói Full để xem lại."))}catch{set("Không đọc được gói cài.")}finally{lock(false)}}}/>
+ <Nav icon={<LuShieldCheck/>} title="Sửa thành phần thiếu hoặc hỏng" text="ZIP cùng phiên bản · giữ bản cũ trước khi thay" open={async()=>{if(busy)return;lock(true);show([]);set("Đang xác minh ZIP…");try{const r=await repairFiles();set(r.error||("Khôi phục "+(r.restored?.length||0)+" file."+(r.backup?" Bản cũ ở "+r.backup:"")+(r.skipped?.length?" Chưa sửa được "+r.skipped.join(", "):"")))}catch{set("Không đọc được gói cài.")}finally{lock(false)}}}/>
  <Nav icon={<LuShieldCheck/>} title="Kiểm tra gói Full" text="Moonlight, đồ họa và runtime · chỉ đọc" open={()=>void run("bundle")}/>
  </List><Head>Hiệu năng và kiểm thử</Head><List>
  <Nav icon={<LuActivity/>} title="Hiệu năng theo game" text="So sánh phiên chơi, nhiệt độ và pin" open={pickPerformance}/>

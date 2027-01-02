@@ -265,13 +265,15 @@ const FIXES: { [fix in Fix]: [string, (game: Whole, again: () => void) => unknow
   list: ["Tải lại", (game, again) => learnTrophies(game.title, game.steam!).then(loadTrophies).then(again)],
 };
 
-const driveFix=callable<[number,string],{error?:string;label?:string;token?:string}>("drive_fix");
+const undoFix=callable<[number],{error?:string;label?:string}>("undo_drive_fix");
+const driveFix=callable<[number,string],{error?:string;label?:string;token?:string;undo?:number}>("drive_fix");
 function NextRun({game}:{game:Whole}){
  const app=(game.shortcut||game.steams?.appid||game.steam||0)>>>0;
  const [item,set]=useState<Awaited<ReturnType<typeof incident>>>({});
  const [busy,lock]=useState(false);
  const [status,tell]=useState("");
  const [token,approve]=useState("");
+ const [undo,canUndo]=useState<number>();
  useEffect(()=>{
    let gone=false;
    const read=()=>incident(app,game.title,"status").then(r=>{if(!gone&&r)set(r)},()=>undefined);
@@ -284,7 +286,7 @@ function NextRun({game}:{game:Whole}){
    lock(true);tell("");
    try{
      if(fix){
-       const r=await driveFix(app,token);approve(r.token||"");tell(r.error||r.label||"Chưa có bản sửa.");
+       const r=await driveFix(app,token);if(r.undo)canUndo(r.undo);approve(r.token||"");tell(r.error||r.label||"Chưa có bản sửa.");
      }else{
        const r=await incident(app,game.title,armed?"cancel":"arm");
        if(r.error)tell(r.error);else set(r);
@@ -295,9 +297,15 @@ function NextRun({game}:{game:Whole}){
  return <Focusable style={{display:"flex",flexDirection:"column",gap:7,padding:12,background:"#152637",borderRadius:12,marginTop:10}}>
    <Text size={14} bold wrap>Chẩn đoán một phiên · {app}</Text>
    <Text size={12} wrap>{item.phase==="armed"?"Sẵn sàng. Mở game một lần.":item.phase==="running"?"Đang ghi. Thoát game để gửi.":item.phase==="sending"?"Đang gửi và xác minh…":item.phase==="sent"?"Đã gửi · "+item.path+" · "+item.signals+" dấu hiệu cần xem":item.error||"Thoát hoặc crash sẽ gửi số liệu hệ thống và dấu hiệu lỗi lên Drive rồi dừng. Không quay màn hình."}</Text>
+   {item.advice?.map(hint=><Text key={hint} size={13} wrap>{hint}</Text>)}
    <Button disabled={busy||item.phase==="sending"} open={()=>void action(false)}>{armed?"Hủy ghi phiên này":"Ghi lỗi lần mở tiếp theo"}</Button>
    <Button disabled={busy||armed||item.phase==="sending"} open={()=>void action(true)}>{busy?"Đang kiểm tra…":token?"Áp dụng bản sửa đã xem":"Tìm bản sửa trên Drive"}</Button>
    {status&&<Text size={13} wrap>{status}</Text>}
+   {!!undo&&!token&&<Button disabled={busy||armed} open={async()=>{
+     lock(true);
+     try{const r=await undoFix(app);tell(r.label||r.error||"Chưa hoàn tác.");if(r.label)canUndo(undefined)}
+     catch{tell("Chưa nhận được phản hồi.")}finally{lock(false)}
+   }}>Hoàn tác · Trả hệ số về x{undo}</Button>}
    {token&&<Button open={()=>{approve("");tell("")}}>Hủy bản sửa</Button>}
  </Focusable>
 }

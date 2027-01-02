@@ -649,7 +649,7 @@ fn run(app: &mut App) -> Result<()> {
             // between two syncs: what is known of every game
             if !running || live.phase == Phase::Done {
                 live.phase = Phase::Done;
-                live.outcome = cached(&app.session.folder).outcome;
+                live.outcome = cached(&app.session.folder).checked().outcome;
             }
             println!("{}", json!({ "running": running, "live": live }));
             Ok(())

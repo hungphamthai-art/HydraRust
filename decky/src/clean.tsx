@@ -322,7 +322,13 @@ export function Clean() {
     return () => clearInterval(timer);
   }, [busy]);
 
-  const items = [...(now?.items ?? []), ...junks];
+  // Never select a path twice or discard a protection from another scanner.
+  const byPath=new Map<string,Item>();
+  for(const item of [...(now?.items??[]),...junks]){
+    const old=byPath.get(item.path);
+    byPath.set(item.path,old?{...item,safe:item.safe&&old.safe,kept:item.kept||old.kept}:item);
+  }
+  const items=Array.from(byPath.values());
   // Review first, even when the scanner considers an item safe.
   if (now?.step === "done" && !busy && !ticked && items.length) {
     ticked = new Set();
@@ -349,6 +355,11 @@ export function Clean() {
   };
 
   const clean = async () => {
+    if(state.playing){setProblem("Đóng game trước khi dọn dữ liệu.");return;}
+    if(picked.some(one=>picked.some(other=>one!==other&&one.path.startsWith(other.path+"/")))){
+      setProblem("Bạn đã chọn cả thư mục cha và con. Chỉ chọn một cấp trước khi dọn.");
+      return;
+    }
     const mine = picked.filter((one) => !one.junk).map((one) => one.path);
     const old = picked.filter((one) => one.junk).map((one) => one.path);
     const sum = { freed: 0, binned: 0, gone: 0, failed: [] as [string, string][] };
@@ -548,7 +559,7 @@ export function Clean() {
               })}
           </List>
           <Button main disabled={!picked.length} icon={<LuTrash2 />} open={sure}>
-            Dọn {size(total(picked))} đã chọn
+            Dọn {picked.length} mục · {size(total(picked))}
           </Button>
           <Focusable style={{ display: "flex", gap: "8px" }}>
             <Button open={() => all((one) => one.safe)}>Chọn mục an toàn</Button>

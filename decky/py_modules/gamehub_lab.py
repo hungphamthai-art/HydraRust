@@ -74,7 +74,7 @@ def inspect(home, mode):
         out.append(item)
     return out
 
-def performance(folder, title):
+def performance(folder, title, app=""):
     """Only sessions of the requested game. Percentages are approximate."""
     rows=[]
     for path in sorted(Path(folder).glob('*.json'),reverse=True)[:200]:
@@ -85,10 +85,15 @@ def performance(folder, title):
                 continue
             with path.open(encoding="utf8") as f:
                 session=json.load(f)
-            if session.get("title")!=title or not session.get("over"):
+            if not session.get("over"):
+                continue
+            if app and session.get("app"):
+                if str(session["app"])!=str(app):
+                    continue
+            elif session.get("title")!=title:
                 continue
             points=session["points"]
-            row={"at":session["startedMs"],"minutes":round((session["endedMs"]-session["startedMs"])/60000,1),
+            row={"legacy":not session.get("app"),"at":session["startedMs"],"minutes":round((session["endedMs"]-session["startedMs"])/60000,1),
                  "alerts":len(session.get("signs",[])),"samples":len(points)}
             for i,k in enumerate(("watts","gpuC","cpuC","gpu","cpu","battery"),1):
                 values=[p[i] for p in points if len(p)>i and type(p[i]) in (int,float) and math.isfinite(p[i])]
@@ -106,3 +111,16 @@ def performance(folder, title):
         except (OSError,ValueError,KeyError,TypeError,IndexError,AttributeError):
             continue
     return rows
+
+def advice(evidence,free):
+    kinds={e["what"] for e in evidence if "what" in e}
+    hints=[]
+    if "gpu" in kinds:
+        hints.append("Có dấu hiệu GPU bị đặt lại trong phiên. Thử tắt Frame Generation và overlay rồi mở lại.")
+    if "memory" in kinds:
+        hints.append("Hệ thống báo thiếu bộ nhớ. Đóng ứng dụng nền và thử giảm chất lượng texture.")
+    if free<2*1024**3:
+        hints.append("Phân vùng thư mục người dùng còn dưới 2 GB. Kiểm tra dung lượng trước khi tải hoặc cập nhật.")
+    if kinds.intersection({"dump","report"}):
+        hints.append("Có báo cáo lỗi trong khoảng thời gian chơi. Đối chiếu thời điểm lỗi trước khi áp dụng bản sửa.")
+    return hints or ["Chưa đủ bằng chứng để xác định nguyên nhân. Kiểm tra runtime và đường dẫn game."]

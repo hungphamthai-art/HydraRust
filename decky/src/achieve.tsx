@@ -537,7 +537,8 @@ export function GameTrophiesPage({ game, all }: { game: Whole; /** Shown in plac
           {message}
         </Text>
       )}
-      {!!doing.length && shown!=="doing" && <Button open={()=>{setSort("near");setView("doing")}}>Gần đạt · {doing[0].have}/{doing[0].need} · {Math.floor(far(doing[0])*100)}%</Button>}
+      {!!doing.length && shown!=="doing" && <Button open={()=>{setSort("near");setView("doing")}}>Gần đạt · {doing[0].title} · {doing[0].have}/{doing[0].need} · {Math.floor(far(doing[0])*100)}%</Button>}
+      {shown==="doing"&&!!doing.length&&<Text size={12} wrap color={SUB}>Còn {Math.ceil(doing[0].need!-doing[0].have!)} cho {doing[0].title} · {doing.length} mục đang có tiến độ</Text>}
       <Tabs value={shown} change={setView} options={options} />
       {asleep ? (
         <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0,1fr))", gap: "7px" }}>

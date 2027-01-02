@@ -68,7 +68,7 @@ export const REMOTE_NAME = "Game Hub: Remote PC";
 export const NOT_GAMES = ["Game Hub", RUNNER_NAME, REMOTE_NAME, "Moonlight"];
 
 export interface Downloaded {
-  speed?:number|null; leftMs?:number|null; error?:string|null;
+  task?:string;bytes?:number|null;size?:number|null;speed?:number|null; leftMs?:number|null; error?:string|null;
   shop: string;
   objectId: string;
   title: string;
@@ -204,15 +204,19 @@ export function useData(): State {
   return state;
 }
 
+let saveRequest=0;
 export async function loadSaves(): Promise<void> {
+  const request=++saveRequest;
   const [about, now] = await Promise.all([info().catch(() => undefined), getLive().catch(() => undefined)]);
-  readAt.saves = Date.now();
+  if(request!==saveRequest)return;
+  if(now?.live)readAt.saves = Date.now();
   const other = news("saves", [about, now?.running, now?.live]);
   if (about) state.about = about;
   const busy = !!now?.running && !!now.live && now.live.phase !== "done";
   state.live = busy ? now?.live : undefined;
   const found = now?.live?.outcome;
-  if (found?.games?.length || found?.lastSyncMs) state.outcome = found;
+  if (!busy && found && (Array.isArray(found.games)||found.lastSyncMs!==undefined)) state.outcome=found;
+  else if(!busy && !found) state.outcome={...state.outcome,error:"Chưa đọc được dữ liệu. Đang hiển thị lần kiểm tra trước."};
   if (other) changed();
   if (state.ready) loadNumbers();
 }

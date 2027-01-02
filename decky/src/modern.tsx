@@ -51,6 +51,8 @@ export function saveShort(game: Whole): { text: string; color: string } {
   }
   const status = game.save?.status;
   if (!status) return game.missing?.suggested.length ? { text: "Cần xem save", color: WARN } : { text: "Chưa có save", color: DIM };
+  if (status === "local-missing") return {text: game.save?.versions.length?"Thiếu trên máy · Có lịch sử":"Thiếu trên máy",color:WARN};
+  if (status === "synced" && (state.outcome.offline||state.outcome.error)) return {text:"Chưa xác minh",color:WARN};
   if (status === "synced") return { text: "Đã sao lưu", color: FINE };
   if (status === "conflict") return { text: "Save xung đột", color: "#ff8a8a" };
   if (NEEDS_USER.includes(status)) return { text: "Cần xem save", color: WARN };
@@ -428,7 +430,7 @@ export function LibraryNow({ go }: { go: Go }) {
     loadSupport();
     if (view.search && !view.asked) requestAnimationFrame(type);
   }, []);
-  const look = (game: Whole) => (!!game.save && NEEDS_USER.includes(game.save.status)) || (!!game.missing && !game.save);
+  const look = (game: Whole) => (!!game.save && (NEEDS_USER.includes(game.save.status)||!!game.save.parted?.length)) || (!!game.missing && !game.save);
   const all = games();
   const knows = { look, unread: (game: Whole) => reads(game, state.support) === "no", nowMs: Date.now() };
   const inTab = (game: Whole, tab: Shown) => tab === "all" || (tab === "here" ? game.installed : isPinned(state.settings, game));
@@ -441,6 +443,7 @@ export function LibraryNow({ go }: { go: Go }) {
     showContextMenu(
       <Menu label="Lọc và sắp xếp">
         <MenuItem onSelected={() => void freshen(0)}>Làm mới ngay (đọc lúc {clock(readAt.saves)})</MenuItem>
+        {all.some(look)&&<MenuItem onSelected={()=>set({tab:"all",group:"look",asked:"",at:""})}>Xem {all.filter(look).length} game cần kiểm tra save</MenuItem>}
         <MenuItem onSelected={add}>Thêm game từ file EXE</MenuItem>
         {ORDERS.map(([name, label]) => (
           <MenuItem key={name} onSelected={() => set({ order: name })}>

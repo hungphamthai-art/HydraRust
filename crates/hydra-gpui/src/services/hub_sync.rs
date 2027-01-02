@@ -162,7 +162,7 @@ pub fn start(db: Arc<Db>) {
         .and_then(|s| s.get("auto")?.as_bool())
         .unwrap_or(true);
     // what the last looks found: the page has something at once
-    let known = cached(&folder);
+    let known = cached(&folder).checked();
     let first = View {
         connected: session.is_connected(),
         auto,
@@ -971,7 +971,7 @@ fn run_some(
             .try_for_each(|g| session.sync(Some(g), false).map(|_| ()));
         looked.map(|()| Outcome::default())
     });
-    let all = cached(&shared.folder).outcome;
+    let all = cached(&shared.folder).checked().outcome;
     match &result {
         Ok(done) => tell(
             shared,

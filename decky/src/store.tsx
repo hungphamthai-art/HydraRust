@@ -639,6 +639,9 @@ export function Downloads({ files, look }: { files: () => void; look: () => void
   const active = jobs.filter((one) => !next.includes(one) && !done.includes(one));
   // the one that has something in it, until the user says which
   const tab = chosen ?? (active.length ? "now" : done.length ? "done" : next.length ? "next" : "now");
+  const known=active.filter(one=>one.step==="loading"&&one.size!=null&&one.bytes!=null);
+  const remaining=known.reduce((sum,one)=>sum+Math.max(0,one.size!-one.bytes!),0);
+  const failures=jobs.filter(one=>one.error);
   const rate = active.reduce((sum, one) => sum + (one.step === "loading" ? (one.speed ?? 0) : 0), 0);
   const many = (step: string, name: string) => {
     const count = active.filter((one) => one.step === step).length;
@@ -731,6 +734,8 @@ export function Downloads({ files, look }: { files: () => void; look: () => void
           <Item open={screenOff} high={38} left={<Icon color={ACCENT}><LuMoon /></Icon>} title="Tắt màn hình, máy vẫn tải" text="Bấm nút bất kỳ để mở lại" />
         )}
         {tab === "now" && active.length > 1 && <T size={11} color={SUB}>{[many("loading", "đang tải"), many("unpacking", "đang giải nén"), many("unpack-queued", "chờ giải nén"), rate ? `${size(rate)}/giây` : ""].filter(Boolean).join(" · ")}</T>}
+        {!!failures.length && <T size={12} color={SUB} lines={3}>Cần xem · {failures.map(f=>f.title).join(", ")}</T>}
+        {tab==="now"&&remaining>0&&<T size={12} color={SUB}>Còn {size(remaining)} · {known.length} lượt biết dung lượng</T>}
         {tab === "now" && active.length > 0 && <NumbersLine />}
         {shown.map(big)}
         {tab === "done" && <Left />}

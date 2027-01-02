@@ -1,4 +1,4 @@
-import { games, notify, playedMs, state } from "./data";
+import { games, loadSaves, notify, playedMs, state } from "./data";
 import type { Popup, Whole } from "./data";
 import { installs } from "./runtimes";
 import { getFinding } from "./shared";
@@ -43,6 +43,8 @@ export function startWelcome(): () => void {
     clearTimeout(timers.get(id));
     timers.delete(id);
     if (!note.bRunning || installs(id)) return;
+    // Refresh cached paths without writing into a game that Steam already started.
+    void loadSaves().catch(()=>undefined);
     timers.set(
       id,
       setTimeout(async () => {
@@ -51,13 +53,16 @@ export function startWelcome(): () => void {
         if (!current || current !== timers.get(id)) return;
         timers.delete(id);
         if (f?.learning) return;
-        if (state.settings.tellOpen !== true) return;
+
         const game = games().find((one) => (one.shortcut !== undefined && one.shortcut >>> 0 === id) || one.steams?.appid === id);
-        const now = state.playing && (!state.playing.shortcut || state.playing.shortcut >>> 0 === id) ? state.playing : null;
+        const now = state.playing && ((state.playing.shortcut||state.playing.steam||0)>>>0)===id ? state.playing : null;
+        const save=game?.save;
+        const risk=save && !now && ["local-missing","cloud-newer","conflict","blocked"].includes(save.status);
+        if(!risk && state.settings.tellOpen !== true)return;
         if (!game && !now) return;
         const title = game?.title ?? now!.title;
         const own = game?.trophies;
-        const words = greet(game, now, !!state.about?.connected);
+        const words = risk?{kind:"warn" as const,sort:"warn" as const,text:"Kiểm tra save trước khi chơi tiếp"}:greet(game, now, !!state.about?.connected);
         const hours = game ? Math.floor(playedMs(game) / 3600000) : 0;
         notify(words.kind, title, `${words.text}.`, title, {
           ...words,

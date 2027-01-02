@@ -236,7 +236,7 @@ export const WORDS: Record<Status, string> = {
   "local-newer": "Chờ sao lưu",
   "cloud-newer": "Drive có bản mới",
   conflict: "Xung đột",
-  "local-missing": "Có trên Drive",
+  "local-missing": "Thiếu save trên máy",
   "not-installed": "Có trên Drive",
   "needs-confirmation": "Chờ xác nhận",
   ignored: "Không đồng bộ",

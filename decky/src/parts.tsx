@@ -47,7 +47,7 @@ export function saveWords(game: Whole): { text: string; color: string } {
   const now = playingNow(game);
   if (now && !(game.save && game.save.localFiles > 0)) {
     if (now.step === "searching") return { text: "Đang nhận diện save, hãy lưu trong game", color: BLUE };
-    if (now.step === "fresh") return { text: "Sẽ khôi phục save khi đóng game", color: BLUE };
+    if (now.step === "fresh") return { text: "Cần kiểm tra bản trên Drive sau khi thoát", color: BLUE };
     if (["found", "ready", "written"].includes(now.step)) {
       return { text: "Đã nhận diện, đồng bộ khi đóng game", color: GREEN };
     }
@@ -100,13 +100,18 @@ const beforeGame=callable<[string,string],{error?:string;ready?:boolean;skip?:bo
 let checking=false;
 export const start = async (game: Whole) => {
   if (isNow(game)) return Navigation.CloseSideMenus();
-  if(checking)return;
+  if(checking)return say(game.title,"Đang kiểm tra save. Chờ hoàn tất trước khi mở game.");
   const launch=()=>{
     if(state.playing)return say(game.title,"Đóng game đang chạy trước.");
     if (game.shortcut) playShortcut(game.shortcut);
     else if (game.steams) playSteams(game.steams.appid);
   };
-  const save=game.save;
+  if(!state.about && game.save){
+    checking=true;
+    try{await loadSaves()}finally{checking=false}
+    if(!state.about)return say(game.title,"Chưa đọc được kết nối Drive. Thử lại hoặc mở mục Save.");
+  }
+  const save=games().find(g=>g.key===game.key)?.save??game.save;
   if(!save||!state.about?.connected||state.about.auto===false||save.status==="ignored"||save.message==="steam-cloud")return launch();
   checking=true;
   let cancelled=false;
