@@ -1,3 +1,4 @@
+import {openPerformance} from "./performance";
 import { Focusable, Menu, MenuItem, ModalRoot, Navigation, showContextMenu, showModal } from "@decky/ui";
 import { verifyGame } from "./session";
 import { useEffect, useState } from "react";
@@ -196,7 +197,8 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
     const done = trophies?.complete ? trophies.unlocked / Math.max(1, trophies.total) : 0;
     const track = trackFor(game);
     const profile = profileOf(game);
-    const next = trophies?.trophies.filter((one) => !one.unlock && !one.hidden && !one.hub && !one.own).sort((a, b) => (b.percent ?? 0) - (a.percent ?? 0))[0];
+    const progress=(t:{have?:number;need?:number})=>t.need&&t.have&&t.have<t.need?t.have/t.need:0;
+    const next = trophies?.trophies.filter((one) => !one.unlock && !one.hidden && !one.hub && !one.own).sort((a,b)=>progress(b)-progress(a)||(b.percent??0)-(a.percent??0))[0];
     /** One of the three things that are known of it, always at one place. */
     const cell = (icon: ReactNode, value: string, name: string, color: string, open: () => void, sign?: ReactNode, part?: number) => (
       <Press open={open} name={name} className="gh-press gh-box" style={{ position: "relative", flex: "1 1 0", minWidth: 0, height: "47px", minHeight: 0, padding: "6px 8px", gap: "1px", justifyContent: "center", overflow: "hidden" }}>
@@ -250,11 +252,12 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
           <Item
             left={next.icon ? <img src={next.icon} style={{ width: "28px", height: "28px", borderRadius: "6px", flex: "none", filter: "grayscale(1)", opacity: 0.8 }} /> : <Icon color="#f0c25a"><LuTrophy /></Icon>}
             title={next.title}
-            text={`Cúp dễ nhất còn lại${next.percent ? `, ${Math.round(next.percent)}% người chơi có` : ""}`}
+            text={progress(next)?`Gần đạt · ${next.have}/${next.need} · ${Math.floor(progress(next)*100)}%`:next.percent?`${Math.round(next.percent)}% người chơi đã đạt`:"Thành tựu còn lại"}
             right={arrow}
             open={() => go({ name: "game-trophies", key: game.key })}
           />
         )}
+        <Item left={<Icon><LuMonitorUp/></Icon>} title="Hiệu năng" text="So sánh các phiên · Pin và công suất" right={arrow} open={()=>openPerformance(game.title)}/>
         <Item left={<Icon><LuClock /></Icon>} title="Lịch sử chơi" text={play ? `${play.sessions} lần, gần nhất ${daysAgo(play.lastMs).toLowerCase()}` : "Chưa có lần chơi nào"} right={arrow} open={() => go({ name: "game-timeline", key: game.key })} />
         <Item left={<Icon><LuFolderOpen /></Icon>} title="File của game" text={exe ? exe.split("/").pop() : "Mở thư mục"} right={arrow} open={files} />
         {own && <Item left={<Icon><LuPackage /></Icon>} title="Runtime" text="Visual C++, DirectX, .NET" right={arrow} open={() => openRuntimes(game)} />}
@@ -337,6 +340,7 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
         />
         <Nav icon={<LuCloud />} color={words.color === SUB ? BLUE : words.color} title="Cloud Save" text={save?.localFiles ? `${words.text}, lưu ${ago(save.localModifiedMs)}` : words.text} open={() => openSave(game)} />
         {graphicsOn() && (game.shortcut || game.steams) && <Nav icon={<LuMonitorUp />} title="Đồ họa & Frame Gen" text="Cấu hình riêng cho game này" open={() => go({ name: "graphics-game", key: game.key })} />}
+        <Nav icon={<LuMonitorUp/>} title="Hiệu năng" open={()=>openPerformance(game.title)}/>
         <Nav icon={<LuClock />} title="Lịch sử chơi" text={play ? `${play.sessions} phiên chơi, gần nhất ${daysAgo(play.lastMs).toLowerCase()}` : "Chưa có phiên chơi"} open={() => go({ name: "game-timeline", key: game.key })} />
         <Nav icon={<LuFolderOpen />} title="Quản lý file game" text={exe ? exe.split("/").pop() : "Mở thư mục"} open={files} />
         {(game.shortcut || game.steams) && <Nav icon={<LuSettings />} title="Cấu hình khởi chạy" text="Proton · Runtime" open={() => openRuntimes(game)} />}

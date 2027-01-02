@@ -490,7 +490,7 @@ export function GameTrophiesPage({ game, all }: { game: Whole; /** Shown in plac
   const left = list
     .filter((one) => !one.unlock && !one.hidden)
     .sort((a, b) => far(b) - far(a) || (b.percent ?? 0) - (a.percent ?? 0));
-  const doing = left.filter((one) => (one.need ?? 0) > 1 && (one.have ?? 0) > 0);
+  const doing = left.filter((one) => (one.need ?? 0) > 1 && (one.have ?? 0) > 0 && far(one)<1).sort((a,b)=>far(b)-far(a));
   const hidden = list.filter((one) => !one.unlock && one.hidden).sort((a, b) => (b.percent ?? 0) - (a.percent ?? 0));
   const views: Record<View, Trophy[]> = { done, left, doing, hidden, marks: [] };
   const own_marks = trials(own);
@@ -537,6 +537,7 @@ export function GameTrophiesPage({ game, all }: { game: Whole; /** Shown in plac
           {message}
         </Text>
       )}
+      {!!doing.length && shown!=="doing" && <Button open={()=>{setSort("near");setView("doing")}}>Gần đạt · {doing[0].have}/{doing[0].need} · {Math.floor(far(doing[0])*100)}%</Button>}
       <Tabs value={shown} change={setView} options={options} />
       {asleep ? (
         <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0,1fr))", gap: "7px" }}>

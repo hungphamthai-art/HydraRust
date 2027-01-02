@@ -21,8 +21,8 @@ concurrency:
 
 env:
   # what the updates go by (hydra_core::config::hub_version)
-  # Unified 2.1 release series across all platforms
-  GAMEHUB_VERSION: "2.1.${{ github.run_number }}"
+  # Unified 2.2 release series across all platforms
+  GAMEHUB_VERSION: "2.2.${{ github.run_number == 50 && '0' || github.run_number }}"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_RELEASE_LTO: "false"
   ABOUT_VERSION: "0.9.3"

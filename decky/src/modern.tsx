@@ -1,3 +1,4 @@
+import {pickPerformance} from "./performance";
 import { Focusable, Menu, MenuItem, TextField, showContextMenu, showModal } from "@decky/ui";
 import { useEffect, useReducer, useRef, useState } from "react";
 import type { ReactNode } from "react";
@@ -577,6 +578,7 @@ export function ToolsNow({ go }: { go: Go }) {
       <Focusable style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
         {tool(recording.on ? <LuSquare fill="currentColor" /> : <LuCircleDot />, recording.on ? "Đang ghi lỗi, bấm để dừng" : "Ghi lỗi và gửi", () => go({ name: "record" }), undefined, "#ff6b6b")}
         {tool(<LuBarChart3 />, "Game Analysis", () => go({ name: "lab" }), undefined, FINE)}
+        {tool(<LuBarChart3 />, "Hiệu năng theo game", pickPerformance, undefined, ACCENT)}
         {tool(<LuHeartPulse />, "Kiểm tra app", () => go({ name: "health" }), undefined, FINE)}
         {tool(<LuMonitor />, "Remote PC", () => go({ name: "remote" }), undefined, ACCENT)}
         {graphicsOn() && tool(<LuMonitorUp />, "Đồ họa và Frame Gen", () => go({ name: "graphics" }), put ? small(`${put} game`) : undefined, ACCENT)}

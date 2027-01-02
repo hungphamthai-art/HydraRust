@@ -1,3 +1,5 @@
+import {callable} from "./calls";
+import {setLaunch} from "./launchState";
 import { ConfirmModal, Menu, MenuItem, ModalRoot, Navigation, TextField, ToggleField, showContextMenu, showModal } from "@decky/ui";
 import { useState } from "react";
 
@@ -94,10 +96,32 @@ export const daysAgo = (ms: number) => {
   return days < 1 ? "Hôm nay" : days < 2 ? "Hôm qua" : days < 60 ? `${days} ngày` : `${Math.floor(days / 30)} tháng`;
 };
 
-export const start = (game: Whole) => {
-  if (isNow(game)) Navigation.CloseSideMenus();
-  else if (game.shortcut) playShortcut(game.shortcut);
-  else if (game.steams) playSteams(game.steams.appid);
+const beforeGame=callable<[string,string],{error?:string;ready?:boolean;skip?:boolean}>("launch_check");
+let checking=false;
+export const start = async (game: Whole) => {
+  if (isNow(game)) return Navigation.CloseSideMenus();
+  if(checking)return;
+  const launch=()=>{
+    if(state.playing)return say(game.title,"Đóng game đang chạy trước.");
+    if (game.shortcut) playShortcut(game.shortcut);
+    else if (game.steams) playSteams(game.steams.appid);
+  };
+  const save=game.save;
+  if(!save||!state.about?.connected||state.about.auto===false||save.status==="ignored"||save.message==="steam-cloud")return launch();
+  checking=true;
+  let cancelled=false;
+  setLaunch({title:game.title,cancel:()=>{cancelled=true;setLaunch(undefined)}});
+  try{
+    const answer=await beforeGame(save.game,save.system).catch(()=>({error:"Không nhận được kết quả từ bộ đồng bộ.",ready:false,skip:false}));
+    if(cancelled)return;
+    if(answer?.ready||answer?.skip){void loadSaves();return launch();}
+    await loadSaves();
+    if(cancelled)return;
+    const fresh=games().find(g=>g.key===game.key)??game;
+    showModal(<ConfirmModal strTitle={game.title} strDescription={(answer?.error||"Chưa kiểm tra được save.")+" Mở game lúc này có thể tạo tiến độ riêng."} strOKButtonText="Xem save" strCancelButtonText="Hủy" onOK={()=>openSave(fresh)} strMiddleButtonText="Chơi bằng file trên máy" onMiddleButton={launch}/>);
+  }finally{
+    checking=false;setLaunch(undefined);
+  }
 };
 export const starts = (game: Whole) => isNow(game) || !!game.shortcut || (!!game.steams && game.installed);
 

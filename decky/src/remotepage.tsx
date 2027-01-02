@@ -88,6 +88,9 @@ function Setup({ pc, app, closeModal }: { pc: Pc; app?: PcApp; closeModal?: () =
         <Choice value={wish.fps ?? base.fps} options={[[60, "60"], [90, "90"], [120, "120"]]} change={(fps) => put({ fps })} />
         <Label right={`${Math.round(bitrate / 1000)} Mbps`}>Băng thông tối đa</Label>
         <Choice value={bitrate} options={[8000, 15000, 30000, 40000, 50000, 80000, 120000].map((one): [number, string] => [one, String(one / 1000)])} change={(one) => put({ bitrate: one })} />
+        <Label>Bitrate khi kết nối</Label>
+        <Choice value={wish.adaptive?"adaptive":"fixed"} options={[["fixed","Giữ mức chọn"],["adaptive","Theo mạng"]]} change={v=>put({adaptive:v==="adaptive"})}/>
+        {wish.adaptive&&<T size={11} color={DIM} lines={3}>Giảm giới hạn khi kết nối xa hoặc phản hồi chậm. Đánh giá lại mỗi lần mở stream.</T>}
         <Label>Codec</Label>
         <Choice value={wish.codec ?? "auto"} options={[["auto", "Tự động"], ["AV1", "AV1"], ["HEVC", "HEVC"], ["H.264", "H.264"]]} change={(codec) => put({ codec })} />
         <Label>Màn hình</Label>

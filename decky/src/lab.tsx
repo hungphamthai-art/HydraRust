@@ -1,3 +1,4 @@
+import {pickPerformance} from "./performance";
 import {showModal} from "@decky/ui";
 import {GameList} from "./gamelist";
 import { openIncident,openAllDiagnosis } from "./diagnose";
@@ -10,7 +11,8 @@ import { judge } from "./verdict";
 import { Head, List, Nav, Text, GREEN, AMBER } from "./kit";
 import type { Go,Page } from "./parts";
 
-type Row={name:string;avg?:number;low?:number;peak?:number;samples?:number;match?:boolean;error?:string};
+type Row={name:string;avg?:number;p99?:number;stutters?:number;low?:number;peak?:number;samples?:number;match?:boolean;error?:string};
+const repairFiles=callable<[],{restored?:string[];error?:string}>("restore_bundled");
 const driveTest=callable<[],{verified?:boolean;cleaned?:boolean;error?:string}>("test_drive");
 const inspect=callable<[mode:string],Row[]>("lab_read");
 export function Lab({go}:{go:Go}){
@@ -63,8 +65,10 @@ export function Lab({go}:{go:Go}){
 
  <List>
  <Nav icon={<LuShieldCheck/>} title="Thử Google Drive" text="Gửi, đọc lại và xóa tệp thử" open={()=>void checkDrive()}/>
+ <Nav icon={<LuShieldCheck/>} title="Khôi phục thành phần thiếu" text="Từ ZIP cùng phiên bản · không ghi đè file đã có" open={async()=>{if(busy)return;lock(true);show([]);set("Đang xác minh ZIP…");try{const r=await repairFiles();set(r.error||("Khôi phục "+(r.restored?.length||0)+" file. Kiểm tra gói Full để xem lại."))}catch{set("Không đọc được gói cài.")}finally{lock(false)}}}/>
  <Nav icon={<LuShieldCheck/>} title="Kiểm tra gói Full" text="Moonlight, đồ họa và runtime · chỉ đọc" open={()=>void run("bundle")}/>
  </List><Head>Hiệu năng và kiểm thử</Head><List>
+ <Nav icon={<LuActivity/>} title="Hiệu năng theo game" text="So sánh phiên chơi, nhiệt độ và pin" open={pickPerformance}/>
  <Nav icon={<LuActivity/>} title="Đọc benchmark" text="12 CSV mới nhất · ~/GameHub-Bench" open={()=>void run("bench")}/>
  <Nav icon={<LuShieldCheck/>} title="So khớp SHA-256" text="Cặp file .sha256 mới nhất · ~/Downloads" open={()=>void run("hash")}/>
  <Nav icon={<LuTrophy/>} title="Thử nhận cúp" text="Ba tình huống giả lập · không ghi dữ liệu" open={simulate}/>
@@ -73,7 +77,7 @@ export function Lab({go}:{go:Go}){
  {note&&<div role="status" style={{background:"#172636",padding:12,borderRadius:10}}><Text size={13} wrap>{note}</Text></div>}
  {rows.map(r=><div key={r.name} style={{padding:10,marginTop:6,background:"#172636",borderRadius:8,overflowWrap:"anywhere"}}>
  <Text size={12} bold wrap>{r.name}</Text>
- <Text size={12} color={r.error||r.match===false?AMBER:GREEN} wrap>{r.error??(r.avg?`${r.avg} FPS · 1% thấp ${r.low} · ${r.samples} mẫu${r.peak?" · "+r.peak+"°C":""}`:r.match?"SHA-256 trùng":"Sai SHA-256 · không cài")}</Text>
+ <Text size={12} color={r.error||r.match===false?AMBER:GREEN} wrap>{r.error??(r.avg?`${r.avg} FPS · 1% thấp ${r.low} · ${r.samples} mẫu${r.p99?" · P99 "+r.p99+" ms · "+r.stutters+" khung >50 ms":""}${r.peak?" · "+r.peak+"°C":""}`:r.match?"SHA-256 trùng":"Sai SHA-256 · không cài")}</Text>
  </div>)}
  <Head>Hệ thống</Head>
  {!issues.length && <Text size={12} wrap>Chưa có cảnh báo save hay đồ họa trong dữ liệu đã quét.</Text>}

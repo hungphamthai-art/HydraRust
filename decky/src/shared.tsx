@@ -228,7 +228,7 @@ export function describePlaying(now: Playing): string {
   }
 }
 export const checkUpdate = callable<[], Update>("check_update");
-export const downloadUpdate = callable<[], { path?: string; error?: string }>("download_update");
+export const downloadUpdate = callable<[], { path?: string; error?: string; feed?:Update }>("download_update");
 export const connect = callable<[], { open?: string; error?: string }>("connect");
 
 export const WORDS: Record<Status, string> = {

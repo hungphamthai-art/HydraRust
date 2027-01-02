@@ -2091,7 +2091,10 @@ class Plugin:
             if self.session_task:
                 self.session_task.cancel()
                 self.session_task = None
-                asyncio.create_task(self._session_over(game.get("shortcut")))
+                finished=self.sessions.now
+                self.sessions.end()
+                if finished:
+                    asyncio.create_task(self._session_over(game.get("shortcut"),finished))
             return
         if self.sessions.now and self.sessions.now["title"] == title and self.session_task:
             return
@@ -2110,14 +2113,20 @@ class Plugin:
             self.sessions.add(look)
             await asyncio.sleep(self.sessions.now["every"] if self.sessions.now else 15)
 
-    async def _session_over(self, shortcut):
-        began = self.sessions.now["startedMs"] / 1000 if self.sessions.now else time.time()
+    async def _session_over(self, shortcut, finished):
+        began = finished["startedMs"] / 1000
         ended = time.time()
         # a dump is written a moment after
         await asyncio.sleep(6)
         users = [path for _, path in _prefix_users(decky.DECKY_USER_HOME, None, shortcut)] if shortcut else []
         found = await asyncio.to_thread(session.signs, began, ended, users)
-        self.sessions.end(found)
+        if found:
+            previous=session.Sessions(self.sessions.folder)
+            previous.now={**finished,"signs":list(found)}
+            previous._save()
+
+    async def performance_history(self,title: str):
+        return await asyncio.to_thread(gamehub_lab.performance,self.sessions.folder,title)
 
     async def session_look(self, title: str, started: int, ended: int):
         """What was noted of one time a game was played; {} when nothing was."""
@@ -3164,6 +3173,42 @@ class Plugin:
         """How a sync goes on, whoever started it: {"running", "live"}."""
         return await self._run("live", seconds=20)
 
+    async def launch_check(self, game: str, system: str):
+        """Inspect just this installation before a Game Hub launch."""
+        if not game or game.startswith("-") or any(c in game for c in "/\\\0") or system not in ("windows","linux"):
+            return {"error":"Chưa nhận diện được game."}
+        if getattr(self,"_launch_busy",False) or self.playing:
+            return {"error":"Đã có game hoặc lượt kiểm tra đang chạy."}
+        if getattr(self,"learning",None) or not self._settings().get("auto",True):
+            return {"skip":True}
+        self._launch_busy=True
+        try:
+            for action in ("status","sync","status"):
+                if self.playing or self.learning or not self._settings().get("auto",True):
+                    return {"error":"Trạng thái đã thay đổi. Hãy kiểm tra lại."}
+                answer=await self._run(action,game,seconds=SYNC_SECONDS if action=="sync" else 45)
+                if answer.get("error") or answer.get("offline"):
+                    return {"error":"Chưa xác minh được Drive. Kiểm tra mạng hoặc thử lại."}
+                rows=[r for r in answer.get("games",[]) if r.get("game")==game]
+                if len(rows)!=1 or rows[0].get("system")!=system:
+                    return {"error":"Chưa có một nguồn duy nhất cho game này."}
+                row=rows[0]
+                state=row.get("status")
+                if state=="ignored" or row.get("message")=="steam-cloud":
+                    return {"skip":True}
+                heads=[v for v in row.get("versions",[]) if v.get("newest")]
+                if len(heads)>1 or row.get("parted"):
+                    return {"error":"Có nhiều tiến độ riêng. Mở Save để so sánh trước khi chơi."}
+                if state=="synced" and action=="status" and row.get("localFiles",0)>0:
+                    return {"ready":True}
+                if state not in ("local-newer","cloud-newer","synced"):
+                    return {"error":"Save trên máy bị thiếu, xung đột hoặc chưa được xác nhận."}
+                if state=="cloud-newer" and len(heads)!=1:
+                    return {"error":"Chưa xác định được phiên bản cần lấy từ Drive."}
+            return {"error":"Chưa xác nhận được file sau khi đồng bộ."}
+        finally:
+            self._launch_busy=False
+
     async def status(self):
         return await self._run("status")
 
@@ -3417,7 +3462,7 @@ class Plugin:
         try:
             feed = await asyncio.to_thread(self._feed)
             newest, current = feed["version"], decky.DECKY_PLUGIN_VERSION
-            if not re.fullmatch(r"[0-9a-f]{64}", feed["sha256"]) or not feed["url"].startswith(
+            if not re.fullmatch(r"\d+\.\d+\.\d+",newest) or not re.fullmatch(r"[0-9a-f]{64}", feed["sha256"]) or not feed["url"].startswith(
                 "https://github.com/hungphamthai-art/HydraRust/releases/download/"
             ):
                 return {"error": "unreadable answer"}
@@ -3427,7 +3472,77 @@ class Plugin:
             decky.logger.warning("update check: %s", error)
             return {"error": "offline", "current": decky.DECKY_PLUGIN_VERSION}
 
+    @staticmethod
+    def _valid_package(path,version):
+        try:
+            with zipfile.ZipFile(path) as z:
+                items=z.infolist()
+                if len(items)>500 or sum(f.file_size for f in items)>3*(1<<30):
+                    return False
+                names={f.filename for f in items}
+                if len(names)!=len(items):
+                    return False
+                for f in items:
+                    if not f.filename.startswith("GameHub/") or ".." in f.filename.split("/") or "\\" in f.filename or stat.S_ISLNK(f.external_attr>>16):
+                        return False
+                required=("main.py","plugin.json","package.json","dist/index.js","bin/gamehub-sync","bin/gamehub-store","bin/manifest.yaml","bin/rclone","bin/7zzs","py_modules/gamehub_lab.py")
+                if any(not z.getinfo("GameHub/"+f).file_size for f in required):
+                    return False
+                if z.getinfo("GameHub/package.json").file_size>65536:
+                    return False
+                return json.loads(z.read("GameHub/package.json")).get("version")==version and z.testzip() is None
+        except (OSError,ValueError,KeyError,AttributeError,RuntimeError,zipfile.BadZipFile):
+            return False
+
+    def _restore_bundled(self):
+        path=os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR,"update.zip")
+        root=os.path.join(decky.DECKY_PLUGIN_DIR,"bundled")
+        if os.path.islink(root) or not os.path.isfile(path) or os.path.islink(path):
+            return {"error":"Không có bộ cài lưu trên máy."}
+        if not self._valid_package(path,decky.DECKY_PLUGIN_VERSION):
+            return {"error":"Không có bộ cài cùng phiên bản."}
+        os.makedirs(root,exist_ok=True)
+        hashes={**BROUGHT,remote.MOON:remote.MOON_HASH}
+        hashes.update({v["file"]:v["sha256"] for v in graphics.CATALOGUE.values()})
+        repaired=[]
+        with zipfile.ZipFile(path) as z:
+            for row in self._verify_bundle():
+                name=row["name"]
+                target=os.path.join(root,name)
+                if row.get("match") or os.path.lexists(target):
+                    continue
+                member="GameHub/bundled/"+name
+                if member not in z.namelist() or z.getinfo(member).file_size>512<<20:
+                    continue
+                with tempfile.TemporaryDirectory(dir=root) as temp:
+                    out=os.path.join(temp,"check")
+                    with z.open(member) as source,open(out,"xb") as dest:
+                        shutil.copyfileobj(source,dest)
+                    if self._hash(out)!=hashes[name]:
+                        continue
+                    os.chmod(out,0o755 if name==remote.MOON else 0o644)
+                    os.link(out,target)
+                    repaired.append(name)
+        return {"restored":repaired}
+
+    async def restore_bundled(self):
+        if self.playing or getattr(self,"_updating",False):
+            return {"error":"Hãy đợi tác vụ hiện tại kết thúc."}
+        try:
+            return await asyncio.to_thread(self._restore_bundled)
+        except (OSError,zipfile.BadZipFile):
+            return {"error":"Không khôi phục được. Hãy cài lại gói Full."}
+
     async def download_update(self):
+        if getattr(self,"_updating",False):
+            return {"error":"Đang tải bản cập nhật."}
+        self._updating=True
+        try:
+            return await self._fetch_update()
+        finally:
+            self._updating=False
+
+
         """The new version's zip on this device: {"path"} or {"error"}.
 
         Decky's own download gives up after five minutes, says nothing on the
@@ -3438,8 +3553,12 @@ class Plugin:
         os.makedirs(decky.DECKY_PLUGIN_RUNTIME_DIR, exist_ok=True)
         path = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "update.zip")
         part = f"{path}.{answer['version']}.part"
+        if os.path.islink(part) or os.path.islink(path):
+            return {"error":"Đường dẫn cập nhật không hợp lệ."}
+        if os.path.isfile(path) and await asyncio.to_thread(self._hash,path)==answer["sha256"] and await asyncio.to_thread(self._valid_package,path,answer["version"]):
+            return {"path":path,"feed":answer}
         for entry in os.scandir(decky.DECKY_PLUGIN_RUNTIME_DIR):
-            if entry.name.startswith("update.zip") and entry.path != part:
+            if re.fullmatch(r"update\.zip\.\d+\.\d+\.\d+\.part",entry.name) and entry.path!=part and entry.is_file(follow_symlinks=False):
                 os.remove(entry.path)
         loop = asyncio.get_running_loop()
 
@@ -3451,8 +3570,11 @@ class Plugin:
             try:
                 await asyncio.to_thread(self._download, answer["url"], part, tell)
                 if await asyncio.to_thread(self._hash, part) == answer["sha256"]:
+                    if not await asyncio.to_thread(self._valid_package,part,answer["version"]):
+                        os.remove(part)
+                        return {"error":"Bộ cài thiếu file hoặc sai phiên bản."}
                     os.replace(part, path)
-                    return {"path": path}
+                    return {"path": path,"feed":answer}
                 # half of an older file, or a damaged one
                 os.remove(part)
                 error = "damaged"

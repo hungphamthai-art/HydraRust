@@ -312,6 +312,23 @@ impl History {
     /// say what came from what. Every device finds the same ones.
     pub fn kept(&self, pins: &crate::pins::Pins) -> HashSet<&str> {
         let heads: HashSet<&str> = self.heads().iter().map(|v| v.id.as_str()).collect();
+        // A new session can keep autosaving a reset character. Keep the last
+        // snapshot before this session, even after the rotation limit.
+        let mut anchors = HashSet::new();
+        for head in self.heads() {
+            let mut current = head;
+            let mut seen = HashSet::new();
+            while current.parents.len() == 1 && seen.insert(current.id.as_str()) {
+                let Some(parent) = self.versions.get(&current.parents[0]) else {
+                    break;
+                };
+                if current.playing.is_none() || current.playing != parent.playing {
+                    anchors.insert(parent.id.as_str());
+                    break;
+                }
+                current = parent;
+            }
+        }
         let mut all: Vec<&Version> = self.versions.values().collect();
         all.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then(a.id.cmp(&b.id)));
         let mut saves: Vec<&Version> = Vec::new();
@@ -330,13 +347,13 @@ impl History {
                 .playing
                 .as_deref()
                 .is_some_and(|p| !played.insert(p));
-            if again && !head {
+            if again && !head && !anchors.contains(version.id.as_str()) {
                 continue;
             }
             if saves.iter().any(|s| same_files(&s.files, &version.files)) {
                 // its files are kept anyway, unless under other names
                 out.insert(version.id.as_str());
-            } else if head || counted < pins.count() {
+            } else if head || counted < pins.count() || anchors.contains(version.id.as_str()) {
                 counted += 1;
                 saves.push(version);
                 out.insert(version.id.as_str());

@@ -1,3 +1,4 @@
+import {state} from "./data";
 import { Focusable } from "@decky/ui";
 import type { GamepadEvent } from "@decky/ui";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -23,6 +24,12 @@ export const PLACES: [Place, string, ReactNode][] = [
 /** Six cells of one width: which place is open changes a color and nothing
  * else, so that no sign ever stands somewhere else. */
 export function BottomBar({ now, go, needs, recording }: { now: Place; go: (place: Place) => void; needs: number; /** A fault is being looked for. */ recording?: boolean }) {
+  const count:Partial<Record<Place,number>>={
+    saves:needs||Number(!!state.live||state.working),
+    discover:state.downloads.filter(d=>d.error||["waiting","loading","queued","unpacking","unpack-queued"].includes(d.step)).length,
+    trophies:state.notices.filter(n=>n.kind==="trophy"&&!n.read).length,
+    tools:state.notices.filter(n=>n.kind==="warn"&&!n.read).length,
+  };
   return (
     <Focusable flow-children="horizontal" className="gh-foot">
       <Key>LB</Key>
@@ -32,7 +39,7 @@ export function BottomBar({ now, go, needs, recording }: { now: Place; go: (plac
             <span className="gh-foot-sign">
               {icon}
               {name === "tools" && recording && <span className="gh-foot-dot" style={{ background: "#ff5252" }} />}
-              {name === "saves" && needs > 0 && <span className="gh-foot-dot" style={{ background: AMBER }} />}
+              {!!count[name]&&!(name==="tools"&&recording)&&<span style={{position:"absolute",top:-5,left:13,minWidth:13,height:13,paddingInline:2,lineHeight:"13px",textAlign:"center",borderRadius:8,fontSize:10,color:"#091222",fontWeight:800,background:name==="tools"||name==="saves"&&needs?AMBER:"#91ddff"}}>{count[name]!>9?"9+":count[name]}</span>}
             </span>
             <span className="gh-foot-name">{label}</span>
           </Press>

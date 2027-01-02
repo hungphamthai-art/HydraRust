@@ -68,6 +68,7 @@ export const REMOTE_NAME = "Game Hub: Remote PC";
 export const NOT_GAMES = ["Game Hub", RUNNER_NAME, REMOTE_NAME, "Moonlight"];
 
 export interface Downloaded {
+  speed?:number|null; leftMs?:number|null; error?:string|null;
   shop: string;
   objectId: string;
   title: string;

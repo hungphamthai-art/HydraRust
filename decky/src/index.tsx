@@ -405,7 +405,7 @@ function Content() {
       <div ref={outer} style={{ position: "relative" }}>
         <Behind game={game} />
         <PopupHost />
-        <Activity go={go}/>
+        <Activity tab={page.name} go={go} update={updates.part}/>
         <div ref={top} />
         <Focusable key={at} ref={content} className="gh" {...acts}>
           {head && <div style={{ ...line, gap: "8px", minHeight: "36px" }}>{head}</div>}
@@ -421,7 +421,7 @@ function Content() {
       <Focusable className={room ? "gh-frame" : "gh-frame gh-loose"} style={room ? { height: `${room}px` } : undefined} {...acts}>
         {/* only where Decky's own line doesn't show what the page is called */}
         {!above && <div className="gh-top-line">{head || <div style={{ ...line, width: "100%" }}><div style={{ ...grow, fontSize: "15px", fontWeight: 700 }}>{title}</div><HeadActs /></div>}</div>}
-        <Activity go={go}/>
+        <Activity tab={page.name} go={go} update={updates.part}/>
         <div ref={mid} className="gh-mid" style={{ overflowY: room ? "auto" : "visible" }}>
           <Focusable key={at + (here?.key ?? "")} ref={content} className={DRAWN.includes(page.name) && !here ? "gh gh-n" : "gh"}>
             <Guard key={at} page={page.name} back>{body()}</Guard>

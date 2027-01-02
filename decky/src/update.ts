@@ -48,9 +48,9 @@ export function useUpdate() {
     setPart(0);
     const answer = await downloadUpdate().catch((error) => ({ error: String(error), path: undefined }));
     setPart(undefined);
-    if (!answer.path) return say("Game Hub", "Chưa tải xong bản mới. Bấm lại để tải tiếp.");
+    if (!answer.path) return say("Game Hub", answer.error?.startsWith("offline")?"Mất kết nối. Bấm lại để tải tiếp.":answer.error||"Chưa tải xong bản mới.");
     try {
-      await installUpdate(update, answer.path);
+      await installUpdate(("feed" in answer && answer.feed)||update, answer.path);
     } catch {
       say("Game Hub", "Không mở được trình cài của Decky. Hãy cài lại từ file zip.");
     }

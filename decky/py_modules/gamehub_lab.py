@@ -1,6 +1,7 @@
 """Local, read-only. Only immediate children of the user's fixed inboxes."""
 import csv
 import hashlib
+import json
 import math
 import os
 import re
@@ -36,7 +37,7 @@ def bench(stream):
     values.sort()
     worst = values[-math.ceil(len(values)/100):]
     rate = lambda a: round(1000*len(a)/sum(a),1)
-    return dict(avg=rate(values), low=rate(worst), peak=max(temps,default=None), samples=len(values))
+    return dict(p99=round(values[math.ceil(.99*len(values))-1],2),stutters=sum(t>50 for t in values),avg=rate(values), low=rate(worst), peak=max(temps,default=None), samples=len(values))
 
 def inspect(home, mode):
     base = Path(home).resolve()
@@ -72,3 +73,36 @@ def inspect(home, mode):
             item.update(error='Kiểm tra lại tên, kích thước và định dạng file')
         out.append(item)
     return out
+
+def performance(folder, title):
+    """Only sessions of the requested game. Percentages are approximate."""
+    rows=[]
+    for path in sorted(Path(folder).glob('*.json'),reverse=True)[:200]:
+        if len(rows)>=6:
+            break
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode) or path.stat().st_size>1<<20:
+                continue
+            with path.open(encoding="utf8") as f:
+                session=json.load(f)
+            if session.get("title")!=title or not session.get("over"):
+                continue
+            points=session["points"]
+            row={"at":session["startedMs"],"minutes":round((session["endedMs"]-session["startedMs"])/60000,1),
+                 "alerts":len(session.get("signs",[])),"samples":len(points)}
+            for i,k in enumerate(("watts","gpuC","cpuC","gpu","cpu","battery"),1):
+                values=[p[i] for p in points if len(p)>i and type(p[i]) in (int,float) and math.isfinite(p[i])]
+                if values:
+                    row[k]=round(sum(values)/len(values),1)
+                    if k in ("gpuC","cpuC"):
+                        row[k+"Max"]=round(max(values),1)
+            battery=[(p[0],p[6]) for p in points if len(p)>6 and type(p[6]) in (float,int) and 0<=p[6]<=100]
+            if len(battery)>2 and all(a[1]>=b[1] for a,b in zip(battery,battery[1:])):
+                delta=battery[0][1]-battery[-1][1]
+                elapsed=(battery[-1][0]-battery[0][0])/60000
+                if delta>=3 and elapsed>=5:
+                    row["minutesLeft"]=round(elapsed*battery[-1][1]/delta)
+            rows.append(row)
+        except (OSError,ValueError,KeyError,TypeError,IndexError,AttributeError):
+            continue
+    return rows

@@ -658,6 +658,10 @@ fn run(app: &mut App) -> Result<()> {
             let outcome = app.session.sync(None, false)?;
             print(app, outcome)
         }
+        ["status", game] => {
+            let outcome = app.session.sync(Some(game), false)?;
+            print(app, outcome)
+        }
         ["sync"] => {
             let outcome = app.session.sync(None, true)?;
             print(app, outcome)

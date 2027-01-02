@@ -303,6 +303,16 @@ SIZES = ("1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160")
 CODECS = ("auto", "AV1", "HEVC", "H.264")
 
 
+def for_network(wish,found):
+    if wish.get("adaptive") is not True:
+        return wish
+    limit=wish.get("bitrate") or PROFILES.get(wish.get("profile"),PROFILES["even"])["bitrate"]
+    if type(limit) is not int or not 1000<=limit<=150000:
+        limit=30000
+    delay=found.get("ms") or 0
+    cap=8000 if delay>=100 else 15000 if delay>=50 or found.get("way")=="tailscale" else 30000 if delay>=25 else limit
+    return {**wish,"bitrate":min(limit,cap)}
+
 def words(where, app, wish):
     """What Moonlight is told: only options its own parser knows. `where`
     None: nothing, it opens as it is, to pair a PC."""
@@ -500,7 +510,7 @@ class Remote:
     def choose(self, uuid, wish, app=None):
         """`app`: only for this game; an empty wish takes its own away."""
         self.host(uuid)
-        clean = {k: v for k, v in wish.items() if k in ("profile", "size", "fps", "bitrate", "codec", "wide", "audio", "overlay", "way", "away") and isinstance(v, (str, int, bool))}
+        clean = {k: v for k, v in wish.items() if k in ("profile", "size", "fps", "bitrate", "codec", "wide", "audio", "overlay", "way", "away", "adaptive") and isinstance(v, (str, int, bool))}
         if app is None:
             self.keep(uuid, wish=clean)
         else:
@@ -537,7 +547,7 @@ class Remote:
             if not add:
                 return {"error": "new-address"}
             where = f"{found['address']}:{found['port']}"
-        told = words(where, one["name"], wish)
+        told = words(where, one["name"], for_network(wish,found))
         self.keep(uuid, recent=[app, *[n for n in kept.get("recent") or [] if n != app]][:8])
         return {"program": script(self.folder, client["run"], told), "name": one["name"], "way": found["way"]}
 

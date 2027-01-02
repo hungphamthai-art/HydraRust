@@ -18,6 +18,7 @@ export interface Wish {
   size?: string;
   fps?: number;
   bitrate?: number;
+  adaptive?: boolean;
   codec?: string;
   /** The PC keeps its wide screen as it is. */
   wide?: boolean;

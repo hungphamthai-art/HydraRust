@@ -21,5 +21,5 @@ with tempfile.TemporaryDirectory() as t:
  d=Path(t)/'GameHub-Bench'
  d.mkdir()
  (d/'run.csv').write_text('info\nframetime,gpu_temp\n'+'20,75\n'*100)
- assert inspect(t,'bench')==[dict(name='run.csv',avg=50,low=50,peak=75,samples=100)]
+ assert inspect(t,'bench')==[dict(name='run.csv',avg=50,low=50,peak=75,samples=100,p99=20,stutters=0)]
 print('lab200 PASS')
