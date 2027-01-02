@@ -38,12 +38,15 @@ import {
   setFolders,
   size,
   stopFinding,
+  status as scanStatus,
   takeBack,
   time,
   useCopy,
 } from "./shared";
 import { Styles } from "./theme";
-import { Versions } from "./versions";
+import type { Inside } from "./inside";
+import type { Version } from "./shared";
+import { Compare, Versions } from "./versions";
 import type { Copy, Finding, Game, Missing, Trace, Unknown } from "./shared";
 
 type Answer = { error?: string } | void;
@@ -289,34 +292,35 @@ function Copies({
   working: boolean;
   act: (work: Promise<Answer>, text: string) => void;
 }) {
-  const copies = game.copies ?? [];
+  const copies = Array.from(new Map([...(game.copies ?? [])].sort((a,b)=>Number(a.used)-Number(b.used)).map(c=>[c.prefix,c])).values());
   if (copies.length < 2) return null;
   const newest = Math.max(...copies.map((copy) => copy.modifiedMs));
   // one folder with a folder for each account, not several prefixes
   const accounts = copies.every((copy) => !/compatdata|[\\/]pfx$/.test(copy.prefix) && /[\\/][\da-f_-]*\d[\da-f_-]*$/i.test(copy.prefix));
   const label = (copy: Copy) =>
-    `${ago(copy.modifiedMs)}, ${copy.files} file, ${size(copy.size)}${copy.modifiedMs === newest ? ", chơi gần nhất" : ""}`;
+    `${exact(copy.modifiedMs)}, ${copy.files} file, ${size(copy.size)}${copy.modifiedMs === newest && copies.filter(c=>c.modifiedMs===newest).length===1 ? ", ghi gần nhất" : ""}`;
   return (
     <>
       <Title>Có {copies.length} bản save trên máy này</Title>
       <div style={{ ...minor, marginBottom: "8px" }}>
         {accounts
           ? "Mỗi thư mục số là một ID mà game từng chạy. App tự dùng ID chơi gần nhất và chép save từ máy kia vào đó. Nếu sai thì chọn lại ở đây."
-          : "Mỗi lần thêm lại game vào Steam là một bản mới. App chỉ đồng bộ một bản, các bản kia vẫn nằm yên."}
+          : "Cùng mã Steam có thể có nhiều thư mục. So sánh đường dẫn bên dưới trước khi đổi."}
       </div>
       <Focusable style={column}>
         {copies.map((copy) => (
           <DialogButton
             key={copy.prefix}
             disabled={working || copy.used}
-            style={{ textAlign: "left", border: copy.used ? `1px solid ${GREEN}` : undefined }}
-            onClick={() => act(useCopy(game.game, copy.prefix), "Đã đổi bản save.")}
+            style={{ ...cardStyle, border: copy.used ? `1px solid ${GREEN}` : undefined }}
+            onClick={() => showModal(<ConfirmModal strTitle="Đổi vị trí đồng bộ?" strDescription={copy.prefix+" · "+label(copy)} strOKButtonText="Đổi vị trí" strCancelButtonText="Hủy" onOK={()=>act(useCopy(game.game,copy.prefix),"Đã đổi vị trí đồng bộ.")}/>)}
           >
             <div style={{ color: copy.used ? GREEN : undefined }}>
               {copy.used ? "Đang dùng: " : "Dùng bản này: "}
               {accounts ? `ID ${copy.prefix.split(/[\\/]/).pop()}` : (prefixId(copy.prefix) ?? copy.prefix)}
             </div>
-            <div style={minor}>{label(copy)}</div>
+            <div style={detailStyle}>{label(copy)}</div>
+            <div style={detailStyle}>{copy.prefix}</div>
           </DialogButton>
         ))}
       </Focusable>
@@ -357,7 +361,7 @@ function Together({ game, working, act }: { game: Game; working: boolean; act: (
   return (
     <>
       <Title>Một save cho mọi bản</Title>
-      {together.length > 0 && <div style={minor}>{`Đang dùng chung ở ${together.length + 1} chỗ. Chơi bản nào cũng có save mới nhất.`}</div>}
+      {together.length > 0 && <div style={minor}>{`Lần đồng bộ trước ghi nhận ${together.length + 1} vị trí dùng chung.`}</div>}
       {together.map((path) => <div key={path} style={{ ...minor, overflowWrap: "anywhere" }}>{short(path)}</div>)}
       {parted.length > 0 && (
         <>
@@ -492,18 +496,89 @@ const startLearn = callable<[string,string,string],Answer>("learn_start");
 type LearnPreview = {root:string; device:string; count:number; changes:string[]; token:string; error?:string};
 const checkLearn = callable<[string],LearnPreview>("learn_check");
 
-function LearnPicker({game, act}: {game:Game; act:(work:Promise<Answer>,text:string)=>void}) {
-  const [open,setOpen]=useState(false);
-  if(!game.versions.length)return null;
-  return <Focusable style={column}>
-    <DialogButton onClick={()=>setOpen(!open)}>{open?"Đóng danh sách nguồn":"Học vị trí save"}</DialogButton>
-    {open && <div style={minor}>Chọn bản cần lấy. Đóng game trước. Tự đồng bộ toàn máy sẽ tắt đến khi bạn bật lại.</div>}
-    {open && game.versions.map(v=><DialogButton key={v.id} onClick={()=>showModal(<ConfirmModal strTitle="Học vị trí save?" strDescription={game.title+" · "+v.device+" · "+ago(v.createdMs)+" · Chờ báo sẵn sàng rồi mới mở game."} strOKButtonText="Bắt đầu dò" strCancelButtonText="Hủy" onOK={()=>act(startLearn(game.game,game.system,v.id),"Đang chuẩn bị. Tự đồng bộ đã tắt.")}/>)}>
-      {v.device} · {ago(v.createdMs)} · {v.files} file
-    </DialogButton>)}
+const inspectSource = callable<[string,string,string,Record<string, never>],Inside>("look_into");
+const detailStyle = {whiteSpace:"normal", overflowWrap:"anywhere", textAlign:"left", fontSize:13, lineHeight:"19px"} as const;
+const cardStyle = {...detailStyle, height:"auto", minHeight:48, padding:"10px 14px", scrollMarginBlock:65} as const;
+const exact = (n:number) => n ? new Date(n).toLocaleString("vi-VN",{
+  day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23",
+}) : "Chưa rõ giờ";
+const bytes = (n:number) => n.toLocaleString("vi-VN")+" byte";
+
+function SourceDetails({game,v,other,begin}:{game:Game; v:Version; other?:Version; begin:()=>void}){
+  const [info,setInfo]=useState<Inside>();
+  const [error,fail]=useState("");
+  const [limit,more]=useState(8);
+  const [retry,again]=useState(0);
+  useEffect(()=>{
+    let active=true;
+    setInfo(undefined);fail("");
+    inspectSource(game.game,game.system,v.id,{}).then(r=>{
+      if(!active)return;
+      if(r?.error || !Array.isArray(r?.spots))fail(r?.error?explain(r.error):"Chưa đọc được bản này.");
+      else setInfo(r);
+    }).catch(()=>{if(active)fail("Không đọc được chi tiết. Kiểm tra kết nối rồi thử lại.");});
+    return ()=>{active=false;};
+  },[game.game,game.system,v.id,retry]);
+  const files=(info?.spots??[]).flatMap(s=>s.files.map(f=>({...f,at:s.at}))).sort((a,b)=>b.modifiedMs-a.modifiedMs);
+  const count=(state:string)=>files.filter(f=>f.state===state).length;
+  return <Focusable style={{...column,...detailStyle,background:"#162435",borderRadius:10,padding:12}}>
+    <div>Mã bản sao lưu · {v.id}</div>
+    <div>{bytes(v.size)} · {game.system}</div>
+    {other && <DialogButton style={cardStyle} onClick={()=>showModal(<Compare game={game} older={other.createdMs<=v.createdMs?other:v} newer={other.createdMs<=v.createdMs?v:other}/>)}>
+      So với bản {other.device} · {exact(other.createdMs)}
+    </DialogButton>}
+    {error ? <><div style={{color:AMBER}}>{error}</div><DialogButton onClick={()=>again(retry+1)}>Thử lại</DialogButton></> :
+      !info ? <div>Đang đọc thông tin file…</div> : <>
+      {info.spots.map(s=><div key={s.at}>
+        <div style={{color:BLUE}}>Nguồn {s.at+1}{s.savedId?" · ID "+s.savedId:""}</div>
+        <div>{s.place}</div>
+        <div>Vị trí dự kiến trên máy · {s.folder || "Chưa xác định"}</div>
+        {s.error && <div style={{color:AMBER}}>{explain(s.error)}</div>}
+      </div>)}
+      <div>So với vị trí dự kiến · {count("same")} trùng · {count("changed")} khác · {count("new")} mới · {count("")} chưa rõ</div>
+      {info.running && <div style={{color:AMBER}}>Đóng game rồi mở lại chi tiết.</div>}
+      {files.length>0 && <div>File ghi gần nhất · {exact(files[0].modifiedMs)}</div>}
+      <DialogButton style={cardStyle} disabled={info.running || !files.length} onClick={begin}>Chọn bản này để học vị trí</DialogButton>
+      {files.slice(0,limit).map((f,i)=><div key={i} style={{borderTop:"1px solid #ffffff30",paddingTop:6}}>
+        <div>{f.relative}</div>
+        <div style={{color:f.state==="changed"?AMBER:"#cad7e8"}}>{({same:"Trùng",changed:"Khác",new:"Mới","":"Chưa rõ"})[f.state]} · {exact(f.modifiedMs)} · {bytes(f.size)}</div>
+      </div>)}
+      {files.length>limit && <DialogButton onClick={()=>more(limit+12)}>Xem thêm file ({files.length-limit})</DialogButton>}
+    </>}
   </Focusable>;
 }
 
+function LearnPicker({game, act}: {game:Game; act:(work:Promise<Answer>,text:string)=>void}) {
+  const [open,setOpen]=useState(false);
+  const [picked,pick]=useState("");
+  if(!game.versions.length)return null;
+  const list=[...game.versions].sort((a,b)=>b.createdMs-a.createdMs || a.id.localeCompare(b.id));
+  const heads=list.filter(v=>v.newest).length;
+  return <Focusable style={{...column,marginTop:12}}>
+    <DialogButton style={cardStyle} onClick={()=>{setOpen(!open);pick("");}}>{open?"Đóng danh sách nguồn":"Học vị trí save"}</DialogButton>
+    {open && <>
+      <div style={detailStyle}>{list.length} bản sao lưu · Giờ trên máy. Chọn để xem file trước. Bản sao lưu mới nhất có thể là lần chơi mới.</div>
+      {heads>1 && <div style={{...detailStyle,color:AMBER}}>Có {heads} nhánh tiến độ. Hãy so sánh trước khi chọn.</div>}
+      {list.map((v,i)=>{
+        const selected=picked===v.id;
+        const title="Bản "+(i+1)+" · "+v.device+" · "+exact(v.createdMs);
+        const other=list[i===0?1:0];
+        return <Focusable key={v.id} style={column}>
+          <DialogButton style={{...cardStyle,border:selected?"2px solid "+GREEN:"1px solid #ffffff35"}}
+            onClick={()=>pick(selected?"":v.id)}>
+            <div style={detailStyle}>
+              <div style={{fontWeight:700}}>{title}</div>
+              <div>{v.files} file · {size(v.size)} · #{v.id.slice(-8)}{v.newest?(heads>1?" · Đầu nhánh":" · Mới nhất"):""}{v.pinned?" · Đã ghim":""}</div>
+              {v.note && <div>Ghi chú · {v.note}</div>}
+              <div>{selected?"Thu gọn":"Xem chi tiết và so sánh"}</div>
+            </div>
+          </DialogButton>
+          {selected && <SourceDetails game={game} v={v} other={other} begin={()=>showModal(<ConfirmModal strTitle="Học vị trí save?" strDescription={game.title+" · "+title+" · "+bytes(v.size)+" · #"+v.id.slice(-8)+". Đóng game trước. Tự đồng bộ toàn máy sẽ tắt đến khi bạn bật lại. Đợi báo sẵn sàng rồi mở game. Chưa ghi đè ở bước này."} strOKButtonText="Bắt đầu dò" strCancelButtonText="Hủy" onOK={()=>act(startLearn(game.game,game.system,v.id),"Đang chuẩn bị. Tự đồng bộ đã tắt.")}/>)}/>}
+        </Focusable>
+      })}
+    </>}
+  </Focusable>;
+}
 function LearnResult({end}:{end:()=>Promise<void>}){
   const [preview,setPreview]=useState<LearnPreview>();
   const [busy,setBusy]=useState(false);
@@ -526,19 +601,66 @@ function LearnResult({end}:{end:()=>Promise<void>}){
   </Focusable></PanelSectionRow>
 }
 
-export function GameModal({ game, closeModal, done }: { game: Game; closeModal?: () => void; done: () => void }) {
+export function GameModal({ game: initial, closeModal, done }: { game: Game; closeModal?: () => void; done: () => void }) {
+  const [game,update]=useState(initial);
+  const [scanning,scan]=useState(false);
+  const [notice,report]=useState("");
+  const [places,showPlaces]=useState<PlaceState[]>([]);
+  const [checked,stamp]=useState(0);
+  const paths=Array.from(new Set([...game.places,...(game.copies??[]).map(c=>c.prefix).filter(p=>p.includes("/pfx/")),...(game.together??[]),...(game.parted??[])])).filter(p=>!/[\\/]pfx[\\/]?$/.test(p)).slice(0,12);
+  const pathKey=JSON.stringify(paths);
+  useEffect(()=>{
+    let closed=false;
+    let timer:ReturnType<typeof setTimeout>;
+    const read=async()=>{
+      try {
+        const result:PlaceState[]=paths.length ? await placeStates(paths) : [];
+        if(!closed)showPlaces(Array.isArray(result)?result:[]);
+      } catch { if(!closed)showPlaces([]); }
+      if(!closed)timer=setTimeout(read,5000);
+    };
+    void read();
+    return ()=>{closed=true;clearTimeout(timer);};
+  },[pathKey,checked]);
+  const rescan=async()=>{
+    if(scanning)return;
+    scan(true);report("");
+    try{
+      const result=await scanStatus();
+      if(result.error){report(explain(result.error));return;}
+      const fresh=result.games?.find(g=>g.game===initial.game && g.system===initial.system);
+      if(!fresh){report("Lượt quét này không còn thấy game. Các bản bên dưới là lịch sử cũ.");return;}
+      update(fresh);
+      report(result.offline ? "Đã quét máy. Chưa xác minh được Drive." : "Đã quét lại. Không chép hay khôi phục save.");
+      done();
+    }catch{ report("Chưa quét lại được. Hãy đóng game và thử lại."); }
+    finally{stamp(Date.now());scan(false);}
+  };
+  const missing=places.some(p=>p.state!=="ok");
+  const fewer=game.localFiles>0 && places.length>0 && game.places.every(p=>places.some(x=>x.path===p)) && places.filter(p=>game.places.includes(p.path)).reduce((n,p)=>n+p.count,0)<game.localFiles;
+  const stale=missing||fewer||(game.copies??[]).some(c=>places.some(p=>p.path===c.prefix && p.count<c.files));
+
   const { working, act } = useAction(game.title, done, closeModal);
   const newest = game.versions.find((one) => one.newest) ?? game.versions[0];
   const unlinked = game.status === "needs-confirmation" || game.status === "ignored";
   return (
     <ModalRoot closeModal={closeModal}>
       <Styles />
-      <div className={staticClasses.Title}>{game.title}</div>
-      <div>
-        {WORDS[game.status]}
+      <div style={{...detailStyle, paddingBlock:10}}>
+        <div style={{fontSize:20,lineHeight:"26px",fontWeight:700,marginBottom:6}}>{game.title}</div>
+        <div style={{color:stale?AMBER:undefined}}>{stale ? "Vị trí save đã thay đổi hoặc không đọc được" : "Lần quét trước · "+WORDS[game.status]}</div>
         {game.message ? `: ${explain(game.message)}` : ""}
       </div>
       {working && <Doing />}
+      <Focusable style={column}>
+        <DialogButton style={cardStyle} disabled={working||scanning} onClick={rescan}>{scanning?"Đang quét…":"Quét lại save · không ghi đè"}</DialogButton>
+        {notice && <div style={detailStyle}>{notice}</div>}
+        {stale && <div style={{...detailStyle,color:AMBER}}>Có thể bạn đã xóa file hoặc tháo ổ. Hãy quét lại trước khi đổi vị trí. Bản trên Drive được hiển thị riêng.</div>}
+        {places.map(p=><div key={p.path} style={{...detailStyle,color:p.state==="ok"?undefined:AMBER}}>
+          {p.state==="ok"? "Trên đĩa · "+p.count+" file · "+size(p.bytes) : REASONS[p.state]?.[0]??"Chưa đọc được"}
+          <div style={{fontSize:12}}>{p.path}</div>
+        </div>)}
+      </Focusable>
       <LearnPicker game={game} act={act} />
       {!game.localFiles && <WhyMissing paths={game.places} />}
       {unlinked && (
@@ -557,8 +679,8 @@ export function GameModal({ game, closeModal, done }: { game: Game; closeModal?:
         </Focusable>
       )}
       {game.status === "not-installed" && game.message !== "other-kind" && <div style={{ ...minor, marginTop: "8px" }}>Chưa cài game này. Cài và mở game một lần, app sẽ có chỗ để chép save vào.</div>}
-      <Copies game={game} working={working} act={act} />
-      <Together game={game} working={working} act={act} />
+      {!stale && <Copies game={game} working={working} act={act} />}
+      {!stale && <Together game={game} working={working} act={act} />}
       <Numbers game={game} working={working} act={act} />
       <Track game={game} working={working} act={act} />
       {!unlinked && <Versions game={game} working={working} act={act} done={done} />}
@@ -690,7 +812,7 @@ export function FindCard({ done }: { done: () => void }) {
     await end();
     done();
   };
-  const learning = (now as Finding & {learning?:boolean}).learning;
+  const learning = now.learning;
   const likely = now.places.filter((place) => place.likely).map((place) => place.path);
   const cards = {
     preparing: ["Đang chuẩn bị", "Ghi nhớ hiện trạng, chờ một chút rồi mới mở game."],
@@ -699,6 +821,7 @@ export function FindCard({ done }: { done: () => void }) {
     found: ["Đã tìm thấy save", now.running ? "Bạn có thể đóng game." : "Bấm dưới để dùng chỗ này."],
     nothing: ["Chưa thấy save", "Chọn một chỗ khả nghi bên dưới, hoặc tự chọn thư mục."],
   }[now.step];
+  if(learning && now.step==="nothing") cards[1]="Lượt dò đã kết thúc. Chưa chép bản nguồn. Chọn Kết thúc học rồi dò lại khi game đã đóng.";
   const color = now.step === "found" ? GREEN : now.step === "nothing" ? AMBER : BLUE;
   return (
     <PanelSection>
@@ -716,7 +839,7 @@ export function FindCard({ done }: { done: () => void }) {
       {!learning && ["found", "nothing"].includes(now.step) && <PlaceList paths={now.places.map((place) => place.path)} likely={likely} use={use} />}
       {learning && !now.running && now.step==="found" ? <LearnResult key={now.game} end={end}/> : <PanelSectionRow>
         <ButtonItem layout="below" onClick={end}>
-          {now.step === "nothing" || now.step === "found" ? "Đóng" : "Dừng tìm"}
+          {learning ? "Kết thúc học" : now.step === "nothing" || now.step === "found" ? "Đóng" : "Dừng tìm"}
         </ButtonItem>
       </PanelSectionRow>}
     </PanelSection>

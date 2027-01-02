@@ -57,6 +57,7 @@ export interface Unknown {
 }
 
 export interface Finding {
+  learning?: boolean;
   step: "preparing" | "waiting" | "playing" | "found" | "nothing" | "stopped";
   game: string;
   title: string;

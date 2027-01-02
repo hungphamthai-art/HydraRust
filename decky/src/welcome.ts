@@ -1,6 +1,7 @@
 import { games, notify, playedMs, state } from "./data";
 import type { Popup, Whole } from "./data";
 import { installs } from "./runtimes";
+import { getFinding } from "./shared";
 import type { Playing } from "./shared";
 
 /** What is said when a game has started: that its save is known and in step,
@@ -15,7 +16,7 @@ export function greet(game: Whole | undefined, now: Playing | null, connected: b
   switch (now?.step) {
     case "ready":
     case "written":
-      return now.synced && now.step === "ready" ? say("ready", "Save đã đồng bộ") : say("ready", connected ? "Đã nhận diện save" : "Đã nhận diện save trên máy");
+      return now.synced && now.step === "ready" ? say("ready", "Đã nhận diện save") : say("ready", connected ? "Đã nhận diện save" : "Đã nhận diện save trên máy");
     case "found":
       return say("ready", "Đã nhận diện save");
     case "fresh":
@@ -30,7 +31,7 @@ export function greet(game: Whole | undefined, now: Playing | null, connected: b
   const save = game?.save;
   if (save?.status === "conflict") return say("conflict", "Save có hai phiên bản", "warn");
   if (save?.message === "steam-cloud") return say("ready", "Steam Cloud giữ save");
-  if (save?.localFiles) return say("ready", save.status === "synced" ? "Save đã đồng bộ" : connected ? "Đã nhận diện save" : "Đã nhận diện save trên máy");
+  if (save?.localFiles) return say("ready", "Đang kiểm tra vị trí save");
   if (game?.steams && !game.shortcut) return say("ready", "Đang theo dõi thành tựu");
   return say("watch", "Đang nhận diện save");
 }
@@ -44,8 +45,12 @@ export function startWelcome(): () => void {
     if (!note.bRunning || installs(id)) return;
     timers.set(
       id,
-      setTimeout(() => {
+      setTimeout(async () => {
+        const current = timers.get(id);
+        const f = await getFinding().catch(()=>undefined);
+        if (!current || current !== timers.get(id)) return;
         timers.delete(id);
+        if (f?.learning) return;
         if (state.settings.tellOpen === false) return;
         const game = games().find((one) => (one.shortcut !== undefined && one.shortcut >>> 0 === id) || one.steams?.appid === id);
         const now = state.playing && (!state.playing.shortcut || state.playing.shortcut >>> 0 === id) ? state.playing : null;

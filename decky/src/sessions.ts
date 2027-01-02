@@ -18,7 +18,7 @@ export function endOf(done: Pick<Finished, "status" | "verifiedRemote">): Said |
       if (!done.verifiedRemote) return { kind: "warn", sort: "warn", text: "Chưa xác nhận được trên Drive", more: "Tự kiểm tra lại sau" };
       return done.status === "synced"
         ? { kind: "save", sort: "upload", text: "Đã sao lưu tiến trình", more: "Đã có trên Google Drive" }
-        : { kind: "save", sort: "ready", text: "Save đã đồng bộ", more: "Không có thay đổi mới" };
+        : { kind: "save", sort: "ready", text: "Save không đổi", more: "Không tải thêm bản mới" };
     case "conflict":
       return { kind: "warn", sort: "conflict", text: "Save có hai phiên bản", more: "Chọn bản muốn giữ" };
     case "offline":

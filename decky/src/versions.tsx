@@ -24,18 +24,18 @@ type Act = (work: Promise<{ error?: string } | void>, text: string, stay?: boole
 const last = (path: string) => path.split("/").pop() || path;
 
 /** Two saves side by side: which files differ, and by how much. */
-function Compare({ game, older, newer, closeModal }: { game: Game; older: Version; newer: Version; closeModal?: () => void }) {
+export function Compare({ game, older, newer, closeModal }: { game: Game; older: Version; newer: Version; closeModal?: () => void }) {
   const [found, setFound] = useState<Compared>();
   useEffect(() => {
     compareVersions(game.game, game.system, older.id, newer.id)
       .then(setFound)
       .catch((error) => setFound({ error: String(error), added: [], removed: [], changed: [], same: 0 }));
   }, []);
-  const rows = found && [
+  const rows = found && !found.error ? [
     ...found.changed.map(([name, before, after]) => [name, before === after ? `Đã đổi, vẫn ${size(after)}` : `${size(before)} thành ${size(after)}`, AMBER]),
     ...found.added.map(([name, bytes]) => [name, `Mới có, ${size(bytes)}`, GREEN]),
     ...found.removed.map(([name, bytes]) => [name, `Không còn, ${size(bytes)}`, SUB]),
-  ];
+  ] : undefined;
   return (
     <ModalRoot closeModal={closeModal}>
       <Styles />
@@ -43,12 +43,12 @@ function Compare({ game, older, newer, closeModal }: { game: Game; older: Versio
       <div className="gh" style={{ padding: 0, marginTop: "10px" }}>
         {[older, newer].map((one, at) => (
           <Text key={one.id} color={at ? undefined : SUB}>
-            {at ? "Bản mới hơn" : "Bản cũ hơn"}: {one.device}, {time(one.createdMs)}
+            {at ? "Bản mới hơn" : "Bản cũ hơn"}: {one.device}, {time(one.createdMs)} · #{one.id.slice(-8)}
           </Text>
         ))}
         {!found && <Empty>Đang so sánh</Empty>}
         {found?.error && <Empty>{explain(found.error)}</Empty>}
-        {rows && !found.error && (
+        {rows && found && !found.error && (
           <>
             <Head right={`${found.same} file giống nhau`}>{rows.length ? `${rows.length} file khác nhau` : "Hai bản giống hệt nhau"}</Head>
             {rows.length > 0 && (

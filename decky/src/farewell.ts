@@ -46,9 +46,9 @@ export function startFarewell(): () => void {
     if (!state.about?.connected || state.about.auto === false || !hasSave(game, last)) return sessions.forget(one);
     const { title } = one;
     timers.set(one, [
-      setTimeout(() => sessions.waits(one) && tellNow({ kind: "save", sort: "sync", title, text: "Đang sao lưu tiến trình", more: "Chờ xong rồi hãy tắt máy", game: title, steam: steamOf(title) }), AFTER_MS),
+      setTimeout(() => state.about?.auto !== false && sessions.waits(one) && tellNow({ kind: "save", sort: "sync", title, text: "Đang sao lưu tiến trình", more: "Chờ xong rồi hãy tắt máy", game: title, steam: steamOf(title) }), AFTER_MS),
       setTimeout(() => {
-        if (sessions.late(one)) tellNow({ kind: "warn", sort: "warn", title, text: "Chưa xác nhận sao lưu", more: "Vẫn đang chạy nền", game: title, steam: steamOf(title) });
+        if (state.about?.auto !== false && sessions.late(one)) tellNow({ kind: "warn", sort: "warn", title, text: "Chưa xác nhận sao lưu", more: "Vẫn đang chạy nền", game: title, steam: steamOf(title) });
       }, PATIENCE_MS),
     ]);
   };
@@ -67,7 +67,7 @@ export function startFarewell(): () => void {
     if (!one) return;
     stop(one);
     const end = endOf(done);
-    if (!end) return;
+    if (!end || state.about?.auto === false) return;
     said.set(plain(done.title), Date.now());
     tellNow({ ...end, title: done.title, game: done.title, steam: done.steam ?? steamOf(done.title) });
   });

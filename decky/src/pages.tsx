@@ -168,7 +168,7 @@ function CloudState({ saves, problem }: { saves: Game[]; problem?: string | null
             {problem ? "Chưa đồng bộ được" : all ? `${size(all)} trên Drive` : "Đã nối Google Drive"}
           </Text>
           <Text size={12} color={SUB}>
-            {problem ? explain(problem) : `${saves.filter((game) => game.versions.length).length} game · ${outcome.lastSyncMs ? ago(outcome.lastSyncMs) : "chưa đồng bộ"}`}
+            {problem ? explain(problem) : `${saves.filter((game) => game.versions.length).length} game · ${outcome.lastSyncMs ? "Lần trước " + ago(outcome.lastSyncMs) : "chưa đồng bộ"}`}
           </Text>
         </div>
         <div style={{ width: "124px", flex: "none", display: "flex" }}>

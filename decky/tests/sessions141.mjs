@@ -28,7 +28,7 @@ assert.ok(s.closed("s3", "God of War", 3000000001));
 
 const end = (status, verifiedRemote = true) => endOf({ status, verifiedRemote });
 assert.equal(end("synced").text, "Đã sao lưu tiến trình");
-assert.equal(end("unchanged").text, "Save đã đồng bộ");
+assert.equal(end("unchanged").text, "Save không đổi");
 assert.equal(end("unchanged", false).kind, "warn", "not said to be safe before Drive has it");
 for (const bad of ["offline", "failed", "conflict"]) assert.equal(end(bad, false).kind, "warn");
 assert.equal(new Set(["offline", "failed", "conflict"].map((x) => end(x).text)).size, 3);

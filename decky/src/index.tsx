@@ -476,11 +476,12 @@ export default definePlugin(() => {
     }
     fresh.forEach((title) => foundTold.add(title));
   });
-  const finding = addEventListener<[Finding]>("finding", ({ step, title }) => {
+  const finding = addEventListener<[Finding]>("finding", ({ step, title, learning, running }) => {
+    if (learning && state.about) state.about.auto = false;
     const text = {
       waiting: "Khởi chạy game và lưu một lần",
-      found: "Đã nhận diện save, có thể đóng game",
-      nothing: "Chưa nhận diện được save, chọn trong Cloud Save",
+      found: learning ? (running ? "Đã thấy file ghi. Thoát game để kiểm tra." : "Đã thấy file. Vào Save để kiểm tra trước khi chép.") : "Đã nhận diện save, có thể đóng game",
+      nothing: learning ? "Chưa phát hiện save. Chưa chép bản nguồn." : "Chưa nhận diện được save, chọn trong Cloud Save",
     }[step as "waiting" | "found" | "nothing"];
     if (text) notify(step === "nothing" ? "warn" : "done", title, text, title, { sort: step === "found" ? "ready" : step === "waiting" ? "watch" : "warn" });
   });
