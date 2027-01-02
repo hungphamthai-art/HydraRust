@@ -83,7 +83,7 @@ function PinModal({ version, done, closeModal }: { version: Version; done: (note
 }
 
 /** Every version of a save there is to go back to, the newest first. */
-export function Versions({ game, working, act, done }: { game: Game; working: boolean; act: Act; done: () => void }) {
+export function Versions({ game, working, act, done, hideLocal }: { hideLocal?: boolean; game: Game; working: boolean; act: Act; done: () => void }) {
   const [list, setList] = useState(game.versions);
   const keepLocal = () =>
     showModal(
@@ -115,7 +115,7 @@ export function Versions({ game, working, act, done }: { game: Game; working: bo
         ]}
       />,
     );
-  const local = game.localFiles > 0 && game.status !== "synced";
+  const local = !hideLocal && game.localFiles > 0 && game.status !== "synced";
   return (
     <Focusable className="gh" style={{ padding: 0 }}>
       <Head right={list.length || undefined}>Các bản đã lưu</Head>
@@ -130,7 +130,7 @@ export function Versions({ game, working, act, done }: { game: Game; working: bo
         {local && (
           <ListRow
             left={<LuMonitor size={16} />}
-            title={`Trên máy này, ${time(game.localModifiedMs)}`}
+            title={`Máy lúc quét, ${time(game.localModifiedMs)}`}
             text={`${game.localFiles} file, ${size(game.localSize)}, chưa lên Drive`}
             color={AMBER}
             open={() => !working && keepLocal()}
@@ -140,7 +140,7 @@ export function Versions({ game, working, act, done }: { game: Game; working: bo
           <ListRow
             key={version.id}
             left={version.pinned ? <LuPin size={16} color={AMBER} /> : <span style={{ ...line, justifyContent: "center", width: "16px" }}><Dot color={version.newest ? GREEN : SUB} /></span>}
-            title={version.note || time(version.createdMs)}
+            title={`#${version.id.slice(-8)} · ${version.note || time(version.createdMs)}`}
             text={[version.note ? time(version.createdMs) : "", version.device, `${version.files} file`, size(version.size), version.newest ? "mới nhất" : ""].filter(Boolean).join(", ")}
             open={() => !working && inside(version, at)}
           />

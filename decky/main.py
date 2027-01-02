@@ -2598,7 +2598,7 @@ class Plugin:
 
     @staticmethod
     def _place_state(path):
-        out = {"path": path, "state": "ok", "count": 0, "newestMs": 0, "bytes": 0, "files": []}
+        out = {"path": path, "real": os.path.realpath(path), "state": "ok", "count": 0, "newestMs": 0, "bytes": 0, "files": []}
         if not os.path.lexists(path):
             # which part is missing: the drive, or only this folder
             drive = re.match(r"(/run/media/[^/]+/[^/]+|/run/media/[^/]+|/mnt/[^/]+|/media/[^/]+/[^/]+)", path)
@@ -2606,6 +2606,9 @@ class Plugin:
             return {**out, "state": "drive" if gone else "gone"}
         if not os.access(path, os.R_OK) or os.path.isdir(path) and not os.access(path, os.X_OK):
             return {**out, "state": "denied"}
+        # A prefix is an environment, never count all Wine files as saves.
+        if os.path.basename(os.path.normpath(path)) == "pfx" and os.path.isdir(path):
+            return {**out, "prefixOnly": True}
         found, places = [], [path] if os.path.isfile(path) else []
         if not places:
             for at, folders, names in os.walk(path):
@@ -3173,6 +3176,7 @@ class Plugin:
             if result.get("game") != self.learning[0] or result.get("atMs",0) < int(self.learning[3]):
                 result = {"game":self.learning[0],"title":"Học vị trí save","places":[],"step":"preparing" if self.finder and self.finder.returncode is None else "nothing"}
             result["learning"] = True
+            result.setdefault("places", [])
         return result
 
     async def stop_finding(self):

@@ -185,7 +185,7 @@ function CloudState({ saves, problem }: { saves: Game[]; problem?: string | null
       ? ([AMBER, LuAlertTriangle, `${needed} game cần xác nhận`] as const)
       : !outcome.lastSyncMs
         ? ([BLUE, LuCloud, "Chưa đồng bộ lần nào"] as const)
-        : ([GREEN, LuCloud, "Save đã được đồng bộ"] as const);
+        : ([GREEN, LuCloud, "Lần đồng bộ trước"] as const);
   const versions = saves.flatMap((game) => game.versions);
   return (
     <Card style={{ borderColor: `${color}66`, background: `radial-gradient(130% 120% at 8% 0%, ${color}38, transparent 62%), var(--gh-card)` }}>
@@ -311,7 +311,7 @@ export function Saves({ go }: { go: Go }) {
         value={filter}
         change={setFilter}
         options={[
-          ["all", `Có save ${single(saves).length}`],
+          ["all", `Tất cả ${single(saves).length}`],
           ["look", `${layout.new ? "Cần xem" : "Cần xác nhận"} ${needing.length + found.length}`],
           ["none", `${layout.new ? "Chưa nhận" : "Chưa nhận diện"} ${without.length + unknown.length}`],
         ]}
@@ -355,7 +355,7 @@ export function Saves({ go }: { go: Go }) {
               key={`${game.game}/${game.system}`}
               left={<Small title={game.title} steam={game.steamId} />}
               title={game.title}
-              text={`${game.message === "steam-cloud" ? "Đã sao lưu lên Drive" : WORDS[game.status]}${game.localFiles ? `, ${size(game.localSize)}` : ""}`}
+              text={`Drive ${game.versions.length} · Lần quét trước · ${game.status==="synced"?"Khớp":WORDS[game.status]}`}
               color={COLORS[game.status]}
               open={() => openOne(game)}
             />
@@ -632,7 +632,7 @@ export const TITLES: Record<Exclude<Page["name"], "home" | "game">, string> = {
   files: "Quản lý file",
   timeline: "Lịch sử",
   trophies: "Cúp",
-  lab: "Game Doctor",
+  lab: "Game Analysis",
   stats: "Thống kê",
   clean: "Dọn dung lượng",
   reads: "Đọc thành tựu",

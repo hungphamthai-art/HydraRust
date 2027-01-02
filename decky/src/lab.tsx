@@ -1,3 +1,4 @@
+import { openAllDiagnosis } from "./diagnose";
 import { useState } from "react";
 import { LuHeartPulse, LuActivity, LuShieldCheck, LuTrophy, LuAlertTriangle, LuHistory, LuMonitorUp } from "react-icons/lu";
 import { explain } from "./shared";
@@ -46,30 +47,42 @@ export function Lab({go}:{go:Go}){
   set("Mô phỏng · "+results.map(x=>x.title).join(" / "));show([]);
  };
  return <>
- <Head>Game Doctor · {list.length} game</Head>
- {note&&<Text size={12} wrap>{note}</Text>}
+ <div style={{background:"linear-gradient(120deg,#14334a,#192437)",padding:13,borderRadius:12,border:"1px solid #426078"}}>
+ <Text bold size={16} wrap>Phân tích thư viện</Text>
+ <Text size={13} wrap>{list.length} game · {issues.length} cảnh báo</Text>
+ <Text size={12} wrap>Dựa trên lần quét gần nhất · Save và đồ họa</Text>
+ </div>
+ <List>
+ <Nav icon={<LuActivity/>} title="Phân tích tất cả game" text="Xem chẩn đoán và tùy chọn gửi báo cáo" open={openAllDiagnosis}/>
+ <Nav icon={<LuHistory/>} title="Lịch sử save" text="Xem theo thời gian và thiết bị" open={()=>go({name:"timeline"})}/>
+ </List>
+ <Head>Kết nối và bộ cài</Head>
+
  <List>
  <Nav icon={<LuShieldCheck/>} title="Thử Google Drive" text="Gửi, đọc lại và xóa tệp thử" open={()=>void checkDrive()}/>
  <Nav icon={<LuShieldCheck/>} title="Kiểm tra gói Full" text="Moonlight, đồ họa và runtime · chỉ đọc" open={()=>void run("bundle")}/>
+ </List><Head>Hiệu năng và kiểm thử</Head><List>
  <Nav icon={<LuActivity/>} title="Đọc benchmark" text="12 CSV mới nhất · ~/GameHub-Bench" open={()=>void run("bench")}/>
  <Nav icon={<LuShieldCheck/>} title="So khớp SHA-256" text="Cặp file .sha256 mới nhất · ~/Downloads" open={()=>void run("hash")}/>
  <Nav icon={<LuTrophy/>} title="Thử nhận cúp" text="Ba tình huống giả lập · không ghi dữ liệu" open={simulate}/>
  </List>
 
+ {note&&<div role="status" style={{background:"#172636",padding:12,borderRadius:10}}><Text size={13} wrap>{note}</Text></div>}
  {rows.map(r=><div key={r.name} style={{padding:10,marginTop:6,background:"#172636",borderRadius:8,overflowWrap:"anywhere"}}>
  <Text size={12} bold wrap>{r.name}</Text>
  <Text size={12} color={r.error||r.match===false?AMBER:GREEN} wrap>{r.error??(r.avg?`${r.avg} FPS · 1% thấp ${r.low} · ${r.samples} mẫu${r.peak?" · "+r.peak+"°C":""}`:r.match?"SHA-256 trùng":"Sai SHA-256 · không cài")}</Text>
  </div>)}
- <Head>{issues.length} mục cần xem</Head>
+ <Head>Hệ thống</Head>
  {!issues.length && <Text size={12} wrap>Chưa có cảnh báo save hay đồ họa trong dữ liệu đã quét.</Text>}
  <List>
  <Nav icon={<LuHeartPulse/>} title="Kiểm tra ứng dụng" open={()=>go({name:"health"})}/>
  <Nav icon={<LuMonitorUp/>} title="Kết nối PC" open={()=>go({name:"remote"})}/>
  <Nav icon={<LuHistory/>} title="Xem tải xuống" open={()=>go({name:"downloads"})}/>
  </List>
+ <Head>{issues.length} mục cần xem</Head>
  <List>{issues.slice(0,limit).map(i=><Nav key={i.name+i.reason+JSON.stringify(i.page)} icon={<LuAlertTriangle/>} title={i.name} text={i.reason} color={AMBER} open={()=>go(i.page)}/>)}
  {issues.length>limit && <Nav icon={<LuAlertTriangle/>} title={"Xem thêm · còn "+(issues.length-limit)} open={()=>more(limit+15)}/>}
- <Nav icon={<LuHistory/>} title="Lịch sử save" open={()=>go({name:"timeline"})}/>
+ 
  {state.settings.graphics!==false&&<Nav icon={<LuMonitorUp/>} title="Quét đồ họa" open={()=>go({name:"graphics"})}/>}</List>
  </>
 }

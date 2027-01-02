@@ -11,7 +11,7 @@ import type { Whole } from "./data";
 import { OWN, ask } from "./install";
 import { shortcutExe } from "./live";
 import { Button, Meter, SUB, Text, grow, line } from "./kit";
-import { AMBER, GREEN, ago, connect, explain, say } from "./shared";
+import { AMBER, GREEN, connect, explain, say } from "./shared";
 import { supportOf } from "./support";
 import { Styles } from "./theme";
 
@@ -103,7 +103,8 @@ export function linesOf(
   const sample = seen?.files ?? [];
   const likely = sample.filter(f=> f.bytes && !/(^|\/)(logs?|config|crashreportclient|krash|pbzcrashes|album|preferences|system|01realtimebackup)(\/|$)|\.(log|ini|jpg|png|vdf|upipelinecache|bak\d*|backup\d*)$|^(psouploadenv\.txt|profilesettings|player|settings\.celeste|savestoragemanifest.*\.json)$/i.test(f.file));
   if (saved?.localFiles && sample.length && !likely.length) add("Save","none","Mẫu quét chỉ có file phụ. Chưa xác nhận tiến độ");
-  else if (saved?.localFiles) add("Save", "good", `${saved.localFiles} file được quản lý · cập nhật ${ago(saved.localModifiedMs)}`);
+  else if (saved?.localFiles && !sample.length) add("Save","none",`Lần trước có ${saved.localFiles} file. Chưa xác minh trên ổ.`,"save");
+  else if (saved?.localFiles) add("Save", "good", `Có file trên ổ · lần quét trước quản lý ${saved.localFiles} file`);
   else if (saved?.versions.length) add("Save", "bad", "Chỉ có trên Drive, máy này chưa có", "save");
   else add("Save", "bad", game.missing?.suggested.length ? "Thấy chỗ có vẻ đúng, cần bạn xác nhận" : "Chưa tìm thấy", game.missing ? "save" : undefined);
   if (seen?.registry) add("Registry", "none", `${seen.registry.values} mục game tự ghi${seen.registry.engine === "Unity" ? " (Unity PlayerPrefs)" : ""}`);
@@ -111,7 +112,7 @@ export function linesOf(
   else if (!found.connected) add("Đồng bộ", "bad", "Chưa kết nối Google Drive", "drive");
   else if (saved && ["conflict", "needs-confirmation"].includes(saved.status)) add("Đồng bộ", "bad", "Save cần bạn chọn", "save");
   else if (saved && saved.status !== "synced") add("Đồng bộ", saved.status === "busy" ? "none" : "bad", ({"local-newer":"Máy có bản mới","cloud-newer":"Drive có bản mới","local-missing":"Thiếu bản trên máy","not-installed":"Chưa cài game",busy:"Đang xử lý",blocked:"Đã chặn đồng bộ"} as {[key:string]:string})[saved.status] ?? "Chưa xác nhận", "save");
-  else add("Đồng bộ",saved?"good":"none",saved?"Đã đồng bộ":"Chưa có save để đồng bộ");
+  else add("Đồng bộ",saved?"good":"none",saved?"Khớp ở lần quét trước":"Chưa có save để đồng bộ");
   if (tried) {
     const count = Math.max(tried.list ?? 0, game.trophies?.complete ? game.trophies.total : 0);
     const without = tried.record === "without";
@@ -364,22 +365,27 @@ function AllPanel({ closeModal }: { closeModal?: () => void }) {
   const [at, setAt] = useState(0);
   const [saving, setSaving] = useState<Saving>({ step: "idle" });
   const reports = useRef<object[]>([]);
+  const results = useRef<{game:Whole; warnings:string[]}[]>([]);
+  const [limit,more]=useState(12);
   const left = useRef(false);
   const done = at >= list.length;
   const save = () => void write("tat ca game", { games: reports.current }, (now) => !left.current && setSaving(now));
   useEffect(() => {
     left.current = false;
     void (async () => {
-      reports.current = [];
+      reports.current = [];results.current=[];
       for (const [n, game] of list.entries()) {
         if (left.current) return;
         setAt(n);
         const found = await inspect(game, () => undefined, () => left.current).catch((error) => ({ report: { title: game.title, failed: [String(error)] } }));
+        if(left.current)return;
         reports.current.push(found.report);
+        const warnings="lines" in found ? found.lines.filter(l=>l.mark==="bad"||l.fix==="save").map(l=>l.name+" · "+l.text) : [];
+        results.current.push({game,warnings:[...warnings,...found.report.failed]});
       }
       if (left.current) return;
       setAt(list.length);
-      if (list.length) save();
+
     })();
     return () => void (left.current = true);
   }, []);
@@ -399,6 +405,7 @@ function AllPanel({ closeModal }: { closeModal?: () => void }) {
           <Meter part={at / list.length} />
         </div>
       )}
+      {done&&!!list.length&&<Text size={14} bold wrap>{results.current.filter(r=>r.warnings.length).length} game cần xem · Chọn game để phân tích riêng</Text>}
       <Saved now={saving} />
       <Focusable flow-children="horizontal" style={{ display: "flex", gap: "8px", marginTop: "10px" }}>
         {done && !!list.length && (
@@ -408,6 +415,14 @@ function AllPanel({ closeModal }: { closeModal?: () => void }) {
         )}
         <Button open={() => closeModal?.()}>{done ? "Đóng" : "Hủy"}</Button>
       </Focusable>
+      {done && <Focusable style={{display:"flex",flexDirection:"column",gap:8,marginTop:12}}>
+        {[...results.current].sort((a,b)=>b.warnings.length-a.warnings.length).slice(0,limit).map(({game,warnings})=>
+          <div key={game.key} style={{background:"#142333",borderRadius:10,padding:10,borderLeft:"3px solid "+(warnings.length?AMBER:GREEN)}}>
+            <Button open={()=>openDiagnosis(game)}>{game.title}</Button>
+            <Text size={13} wrap>{warnings.join(" • ")||"Chưa thấy cảnh báo trong dữ liệu đọc được"}</Text>
+          </div>)}
+        {limit<results.current.length&&<Button open={()=>more(limit+12)}>Xem thêm kết quả</Button>}
+      </Focusable>}
     </ModalRoot>
   );
 }

@@ -47,6 +47,13 @@ if os.geteuid():
     assert state(save)["state"] == "denied"
     os.chmod(save, 0o755)
 
+assert state(home + "/pfx")["prefixOnly"]
+alias = home + "/linked-folder"
+os.symlink(save, alias)
+assert state(alias)["real"] == state(save)["real"]
+os.unlink(alias)
+assert state(alias)["state"] == "gone" and state(save)["count"] == 2
+
 # what fills the drive: hard links count once, and nothing twice
 steam = home + "/.local/share/Steam/steamapps"
 big = "x" * (1 << 20)

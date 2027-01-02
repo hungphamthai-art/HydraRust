@@ -62,7 +62,7 @@ export interface Finding {
   game: string;
   title: string;
   running: boolean;
-  places: { path: string; files: string[]; likely: boolean; sure: boolean; modifiedMs?: number }[];
+  places: { path: string; files: string[]; likely: boolean; payload?: boolean; sure: boolean; modifiedMs?: number }[];
   error?: string;
 }
 
