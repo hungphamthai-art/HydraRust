@@ -22,7 +22,7 @@ concurrency:
 env:
   # what the updates go by (hydra_core::config::hub_version)
   # Unified 2.3 release series across all platforms
-  GAMEHUB_VERSION: "2.3.${{ github.run_number == 51 && '0' || github.run_number }}"
+  GAMEHUB_VERSION: "2.3.${{ github.run_number == 52 && '1' || github.run_number }}"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_RELEASE_LTO: "false"
   ABOUT_VERSION: "0.9.3"
@@ -196,9 +196,21 @@ jobs:
       - name: The store (built on this Ubuntu, Bazzite's libraries are newer)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libdav1d-dev pkg-config nasm
+          sudo apt-get install -y --no-install-recommends libdav1d-dev pkg-config nasm 7zip
           cp .env.gamehub .env
+          cargo build --release --locked --target x86_64-unknown-linux-gnu -p hub-store --config 'profile.release.package.hub-store.debug-assertions=true'
+      - name: Exercise local transfers, deletion, restart and stale tasks
+        timeout-minutes: 5
+        run: |
+          ln -sf "$(command -v 7zz)" target/x86_64-unknown-linux-gnu/release/7zzs
+          python3 -u decky/tests/downloads160.py target/x86_64-unknown-linux-gnu/release/gamehub-store crates/hydra-torrent/bridge/prebuilt/x64-linux/lib --retry
+      - name: Rebuild the store without test endpoints
+        run: |
           cargo build --release --locked --target x86_64-unknown-linux-gnu -p hub-store
+          if grep -aq 'start-from' target/x86_64-unknown-linux-gnu/release/gamehub-store; then
+            echo "Test endpoint in package"
+            exit 1
+          fi
       - name: What listens in the games that tell their achievements to nobody
         run: |
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 gcc-mingw-w64-i686

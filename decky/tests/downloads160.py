@@ -2,7 +2,7 @@
 build: only that one takes a server of this device). argv: gamehub-store"""
 import http.server, json, os, random, subprocess, sys, tempfile, threading, time, zipfile, io
 B = os.path.realpath(sys.argv[1]); H = tempfile.mkdtemp(); env = {k: v for k, v in os.environ.items() if not k.startswith("XDG_")} | {"HOME": H, "HYDRA_LOG_QUIET": "1"}
-if len(sys.argv) > 2: env["LD_LIBRARY_PATH"] = sys.argv[2]
+if len(sys.argv) > 2 and sys.argv[2]!="--retry": env["LD_LIBRARY_PATH"] = os.path.realpath(sys.argv[2])
 def pack(files):
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w") as z:
@@ -65,6 +65,70 @@ def check(seen):
         if one["leftMs"] is not None: assert one["leftMs"] >= 0, one
         for program in (one.get("offer") or {}).get("programs", []): assert DATA[name][0][:-4] in program["path"], one
     assert len({one["task"] for one in seen.values()}) == len(seen)
+if __name__=="__main__" and "--retry" in sys.argv:
+    import shutil
+    from pathlib import Path
+    def launch(n):
+        return s.ask("start-from",{**game(n),"url":URL+n})
+    def finished(n):
+        row=s.until(n+" finished",lambda d:n in d and d[n]["step"]=="done" and d[n]["offer"] and d[n]["offer"].get("programs"))[n]
+        assert not row["error"] and Path(row["offer"]["programs"][0]["path"]).is_file()
+        return row
+    def stop():
+        s.p.stdin.close()
+        s.p.wait(20)
+    def erase(one):
+        path=Path(one["folder"]).resolve()
+        assert path.is_relative_to(Path(H).resolve()) and path!=Path(H).resolve()
+        shutil.rmtree(path)
+    DATA["c"]=("Cee.zip",pack({"Cee/Cee.exe":MB,"Cee/data.pak":3*MB}),2*MB)
+    s=Store()
+    try:
+        assert "error" not in launch("c")
+        assert launch("c").get("error")=="already-loading"
+        first=finished("c")
+        erase(first)
+        assert s.list()["c"]["offer"]["gone"]
+        print("external removal invalidated cached EXE",flush=True)
+        assert "error" not in s.ask("retry-download",first)
+        assert s.ask("cancel",first).get("error")=="stale-task"
+        second=finished("c")
+        assert first["task"]!=second["task"]
+        assert not any(x["objectId"]=="c" for x in s.ask("hide",second))
+        stop()
+        s=Store()
+        assert "c" not in s.list()
+        assert "error" not in launch("c")
+        third=finished("c")
+        assert third["folder"]!=second["folder"] and Path(second["folder"]).exists()
+        print("hidden completed task after restart, separate folder and stale cancel PASS",flush=True)
+        assert "error" not in s.ask("cancel",third)
+        assert "c" not in s.list()
+        assert "error" not in launch("c")
+        fourth=finished("c")
+        assert not Path(third["folder"]).exists()
+        assert fourth["task"]!=third["task"]
+        erase(fourth)
+        stop()
+        s=Store()
+        assert "error" not in launch("c")
+        assert finished("c")["task"]!=fourth["task"]
+        print("delete in app, delete outside app and restart PASS",flush=True)
+        assert s.ask("at-once",{"count":1})["atOnce"]==1
+        assert "error" not in launch("b")
+        assert "error" not in launch("e")
+        s.until("one waits",lambda d:"e" in d and d["e"]["step"]=="queued",15)
+        assert launch("e").get("error")=="already-queued"
+        s.ask("pause",game("b"))
+        s.until("paused",lambda d:d["b"]["step"]=="paused")
+        assert launch("b").get("error")=="already-paused"
+        print("queued and paused tasks remain visible PASS",flush=True)
+    finally:
+        if s.p.poll() is None:
+            stop()
+        web.shutdown()
+        shutil.rmtree(H,ignore_errors=True)
+    sys.exit(0)
 s = Store()
 for name in "abc": assert "error" not in s.ask("start-from", {**game(name), "url": URL + name}), name
 seen = s.until("two load and one waits", lambda d: sum(x["step"] == "loading" for x in d.values()) == 2 and d["c"]["step"] == "queued", 15); assert s.ask("state")["atOnce"] == 2

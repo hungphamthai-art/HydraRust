@@ -68,6 +68,7 @@ export const REMOTE_NAME = "Game Hub: Remote PC";
 export const NOT_GAMES = ["Game Hub", RUNNER_NAME, REMOTE_NAME, "Moonlight"];
 
 export interface Downloaded {
+  offer?:{gone?:boolean}|null;
   task?:string;bytes?:number|null;size?:number|null;speed?:number|null; leftMs?:number|null; error?:string|null;
   shop: string;
   objectId: string;
@@ -252,9 +253,11 @@ const wanted = new Set<string>();
 
 const askStore = callable<[what: string, details: object], Downloaded[] | { error?: string }>("store");
 /** What was downloaded is in the library too, before Steam has it. */
+let downloadRequest=0;
 export async function loadDownloads(): Promise<void> {
+  const ticket=++downloadRequest;
   const answer = await askStore("downloads", {}).catch(() => undefined);
-  if (!Array.isArray(answer)) return;
+  if (ticket!==downloadRequest || !Array.isArray(answer)) return;
   readAt.downloads = Date.now();
   if (!news("downloads", answer)) return;
   state.downloads = answer;

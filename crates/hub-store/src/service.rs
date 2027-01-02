@@ -197,6 +197,7 @@ pub struct Service {
     asked_ms: AtomicU64,
     data: PathBuf,
     refreshing: Mutex<()>,
+    changes: Mutex<()>,
     ours: Mutex<BTreeSet<String>>,
     /// What is on its way to another place.
     moving: Mutex<Option<Moving>>,
@@ -317,6 +318,7 @@ pub fn serve() -> Result<(), String> {
         asked_ms: AtomicU64::new(now_ms()),
         data,
         refreshing: Mutex::new(()),
+        changes: Mutex::new(()),
         ours: Mutex::new(ours),
         moving: Mutex::new(None),
         hold: AtomicBool::new(false),
@@ -734,6 +736,41 @@ impl Service {
     }
 
     fn answer(&self, what: &str, with: &Value) -> Answer {
+        // Requests run on separate threads. An old cancel must never cancel a new task.
+        let _change = matches!(
+            what,
+            "start"
+                | "retry-download"
+                | "pause"
+                | "resume"
+                | "unpack"
+                | "hide"
+                | "cancel"
+                | "clean"
+                | "sooner"
+                | "later"
+        )
+        .then(|| lock(&self.changes));
+        if matches!(
+            what,
+            "retry-download"
+                | "pause"
+                | "resume"
+                | "cancel"
+                | "unpack"
+                | "hide"
+                | "sooner"
+                | "later"
+        ) {
+            if let Some(task) = with["task"].as_str() {
+                let (shop, id) = game_of(with)?;
+                let key = keys::game(&shop, &id);
+                let row = layout::get(&self.db, &key).ok_or("stale-task")?;
+                if row.get("taskId").and_then(Value::as_str).unwrap_or(&key) != task {
+                    return Err("stale-task".into());
+                }
+            }
+        }
         match what {
             "state" => Ok(self.state()),
             "home" => self.home(text(with, "list"), with["skip"].as_u64().unwrap_or(0)),
@@ -741,15 +778,20 @@ impl Service {
             "known" => self.known(with),
             "options" => self.options(with),
             "start" => self.start_download(with),
+            "retry-download" => self.retry_download(with),
             "downloads" => Ok(self.downloads()),
             // the tests' own server; a release build has no such way in
-            "start-from" if cfg!(debug_assertions) => self.begin(
-                text(with, "shop").into(),
-                text(with, "objectId").into(),
-                text(with, "title"),
-                (Downloader::Mediafire, text(with, "url").into(), None),
-                None,
-            ),
+            #[cfg(debug_assertions)]
+            "start-from" => {
+                let _test = lock(&self.changes);
+                self.begin(
+                    text(with, "shop").into(),
+                    text(with, "objectId").into(),
+                    text(with, "title"),
+                    (Downloader::Mediafire, text(with, "url").into(), None),
+                    None,
+                )
+            }
             "pause" | "resume" | "cancel" | "unpack" => self.control(what, with),
             "sooner" | "later" => self.reorder(with, what == "sooner"),
             "speed-limit" => self.set_speed_limit(with),
@@ -1114,6 +1156,42 @@ impl Service {
         )
     }
 
+    fn retry_download(&self, with: &Value) -> Answer {
+        let (shop, id) = game_of(with)?;
+        let key = keys::game(&shop, &id);
+        self.check_ours(&key)?;
+        let d = layout::get(&self.db, &key).ok_or("stale-task")?;
+        if with["task"].as_str().is_none()
+            || !(layout::is_completed_like(&d) || layout::is_errored(&d))
+        {
+            return Err("stale-task".into());
+        }
+        let downloader = d
+            .get("downloader")
+            .and_then(Value::as_i64)
+            .and_then(Downloader::from_i64)
+            .ok_or("retry-source")?;
+        let uri = d
+            .get("uri")
+            .and_then(Value::as_str)
+            .filter(|u| !u.is_empty())
+            .ok_or("retry-source")?;
+        let parts = d
+            .get("parts")
+            .filter(|v| !v.is_null())
+            .map(|p| serde_json::from_value::<Vec<String>>(p.clone()))
+            .transpose()
+            .map_err(|_| "retry-source")?;
+        let game: Value = self.db.get_in(keys::GAMES, &key).unwrap_or_default();
+        self.begin(
+            shop,
+            id,
+            text(&game, "title"),
+            (downloader, uri.into(), parts),
+            None,
+        )
+    }
+
     fn begin(
         &self,
         shop: String,
@@ -1123,13 +1201,39 @@ impl Service {
         size: Option<&str>,
     ) -> Answer {
         let key = keys::game(&shop, &object_id);
-        if self.is_ours(&key)
-            && self.program(&key).is_none()
-            && layout::get(&self.db, &key).is_some()
-        {
+        let previous = layout::get(&self.db, &key);
+        let owned = self.is_ours(&key);
+        if self.lanes.iter().any(|lane| lane.has(&key)) {
             return Err("already-loading".into());
         }
-        let folder = self.folder();
+        if let Some(d) = previous.as_ref() {
+            if !owned && !layout::is_terminal(d) {
+                return Err("not-ours: this download is another program's".into());
+            }
+            if lock(&self.unpack_again).contains(&key)
+                || d.get("extracting") == Some(&json!(true))
+                || layout::status(d) == "extracting"
+            {
+                return Err("still-unpacking".into());
+            }
+            if layout::is_queued(d) {
+                return Err("already-queued".into());
+            }
+            if d.get("awaitingDebrid") == Some(&json!(true)) {
+                return Err("awaiting-source".into());
+            }
+            if layout::status(d) == "paused" {
+                return Err("already-paused".into());
+            }
+            if !layout::is_terminal(d) || layout::status(d) == "seeding" {
+                return Err("already-loading".into());
+            }
+        }
+        let mut folder = self.folder();
+        // Never reuse, unlink, or extract over files of an earlier installation.
+        if previous.is_some() {
+            folder = folder.join(format!("Retry-{}", uuid::Uuid::new_v4().simple()));
+        }
         std::fs::create_dir_all(&folder).map_err(|e| format!("folder: {e}"))?;
         // the archive and what comes out of it
         if let (Some(size), Some(free)) = (size.and_then(repacks::parse_bytes), free(&folder))
@@ -1171,7 +1275,14 @@ impl Service {
         };
         self.share_speed();
         if let Err(error) = started {
-            let _ = self.set_ours(&key, false);
+            if let Some(old) = &previous {
+                if layout::get(&self.db, &key).is_none_or(|d| layout::is_terminal(&d)) {
+                    layout::put(&self.db, old);
+                }
+            }
+            if !owned && !self.lanes.iter().any(|l| l.has(&key)) {
+                let _ = self.set_ours(&key, false);
+            }
             self.note_failed(title, &error);
             return Err(error);
         }
@@ -1215,12 +1326,25 @@ impl Service {
     /// none while that goes on.
     fn offer(&self, key: &str, d: &layout::Download, title: &str, known: &str) -> Option<Value> {
         let mut offers = lock(&self.offers);
-        if let Some(offer) = offers.get(key) {
-            return offer.clone();
-        }
         let Some(folder) = installer::download_folder_path(d).filter(|f| f.exists()) else {
+            offers.remove(key);
             return Some(json!({ "gone": true }));
         };
+        if let Some(offer) = offers.get(key) {
+            let valid = offer.as_ref().is_none_or(|v| {
+                v["installer"]
+                    .as_str()
+                    .is_none_or(|s| Path::new(s).is_file())
+                    && v["programs"].as_array().is_none_or(|list| {
+                        list.iter()
+                            .all(|p| p["path"].as_str().is_none_or(|s| Path::new(s).is_file()))
+                    })
+            });
+            if valid {
+                return offer.clone();
+            }
+        }
+        let db = self.db.clone();
         offers.insert(key.into(), None);
         drop(offers);
         let (all, key, d, title) = (
@@ -1239,7 +1363,13 @@ impl Service {
                 }
                 None => json!({ "programs": [], "sure": false, "total": 0 }),
             };
-            lock(&all).insert(key, Some(found));
+            let mut cache = lock(&all);
+            if layout::get(&db, &key).is_none_or(|current| current.get("taskId") != d.get("taskId"))
+            {
+                return;
+            }
+            cache.insert(key, Some(found));
+            drop(cache);
             say(&json!({ "event": "changed" }));
         });
         None
@@ -1282,7 +1412,8 @@ impl Service {
             .filter(|d| {
                 let old = begun(d).is_none_or(|at| at + (READY_SHOWN_MS as i64) < now_ms() as i64);
                 self.is_ours(&layout::id(d))
-                    && d.get("hubHidden").and_then(Value::as_bool) != Some(true)
+                    && layout::status(d)!="removed"
+                    && !(layout::is_completed_like(d) && !layout::is_active_like(d) && d.get("hubHidden")==Some(&json!(true)))
                     && !(self.is_ready(d) && old)
             })
             .map(|d| {
@@ -1305,7 +1436,7 @@ impl Service {
                 json!({
                     "task": d.get("taskId").and_then(Value::as_str).map_or_else(|| id.clone(), str::to_string),
                     "shop": d.get("shop"), "objectId": d.get("objectId"),
-                    "title": game["title"],
+                    "title": game["title"].as_str().filter(|s|!s.is_empty()).unwrap_or(&id),
                     "step": if on("extracting") {
                             if unpacking.is_some() { "unpacking" } else { "unpack-queued" }
                         }
@@ -2279,7 +2410,13 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        let folder = format!("/DIR=\"Z:{}\"", root.path().join("A Game").to_string_lossy().replace('/', "\\"));
+        let folder = format!(
+            "/DIR=\"Z:{}\"",
+            root.path()
+                .join("A Game")
+                .to_string_lossy()
+                .replace('/', "\\")
+        );
         assert_eq!(ask(true), format!("/SP- {folder}"));
         assert!(ask(false).starts_with("/SILENT") && ask(false).ends_with(&folder));
         assert!(root.path().join("A Game").is_dir());

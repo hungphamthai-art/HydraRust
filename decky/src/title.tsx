@@ -145,6 +145,8 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
       ? [isNow(game) ? "Trở lại game" : "Chơi game", <LuPlay />, () => start(game)]
       : loading
         ? [`Xem tiến trình, ${Math.floor((download.part ?? 0) * 100)}%`, <LuDownload />, () => go({ name: "downloads" })]
+        : download?.offer?.gone
+          ? ["Tải lại", <LuDownload />, () => go({name:"downloads"}), "File đã xóa · Xem mục Xong để tải lại"]
         : download
           ? ["Cài đặt", <LuPackage />, () => void install(download), "Đã tải xong"]
           : owned?.program
@@ -239,7 +241,7 @@ export function GamePage({ game, go, back }: { game: Whole; go: Go; back: () => 
           {graphicsOn() && own ? cell(<LuMonitorUp />, profile && profile.status !== "off" ? (profile.multiplier > 1 ? `×${profile.multiplier}` : "Bật") : "Tắt", "Frame Gen", ACCENT, () => go({ name: "graphics-game", key: game.key })) : cell(<LuClock />, play ? `${play.sessions} lần` : "Chưa có", "Lịch sử", "#8fc7ff", () => go({ name: "game-timeline", key: game.key }))}
         </PadRow>
         <Acts>
-          <Act first icon={first[1]} off={working} open={first[2]}>{starts(game) && !lost ? (isNow(game) ? "Trở lại" : "Chơi") : lost ? "Tìm lại" : loading ? `Tải ${Math.floor((download.part ?? 0) * 100)}%` : download ? "Cài đặt" : owned?.program ? "Vào Steam" : sources?.length ? "Tải game" : "Chọn EXE"}</Act>
+          <Act first icon={first[1]} off={working} open={first[2]}>{starts(game) && !lost ? (isNow(game) ? "Trở lại" : "Chơi") : lost ? "Tìm lại" : loading ? `Tải ${Math.floor((download.part ?? 0) * 100)}%` : download?.offer?.gone ? "Xem bản tải" : download ? "Cài đặt" : owned?.program ? "Vào Steam" : sources?.length ? "Tải game" : "Chọn EXE"}</Act>
           <Act icon={<LuFolder />} off={working || (!!game.steams && !game.shortcut)} open={first[0] === "Chọn EXE" ? files : choose}>{first[0] === "Chọn EXE" ? "File" : game.shortcut ? "Đổi EXE" : "Chọn EXE"}</Act>
           {own ? <Act icon={<LuGamepad2 />} open={() => openRuntimes(game)}>Proton</Act> : <Act icon={<LuBookmark fill={isWished(stored) ? "currentColor" : "none"} />} open={() => wish(stored)}>{isWished(stored) ? "Đã lưu" : "Để dành"}</Act>}
           {own ? <Act icon={<LuLibrary />} open={steamPage}>Steam</Act> : known ? <Act icon={<LuStethoscope />} open={() => openDiagnosis(game)}>Kiểm tra</Act> : <Act icon={<LuLibrary />} off={working} open={addToLibrary}>Thư viện</Act>}

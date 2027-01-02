@@ -110,7 +110,7 @@ export function useStore<T>(what: string, details: object = {}, everyMs = 0): [T
     const ticket=++sequence.current;
     get<T>(what, details).then(
       (next) => {
-        if(ticket!==sequence.current || again.current) return;
+        if(ticket!==sequence.current) return;
         if (what === "downloads" || what === "state") seenLast.set(what + key, next);
         // the same again draws nothing anew
         setValue((old) => (old !== undefined && JSON.stringify(old) === JSON.stringify(next) ? old : next));
@@ -129,7 +129,7 @@ export function useStore<T>(what: string, details: object = {}, everyMs = 0): [T
     const said = addEventListener<[{ event: string }]>("store", ({ event }) => what !== "home" && event !== "ready" && load());
     const timer = everyMs ? setInterval(load, everyMs) : undefined;
     return () => {
-      sequence.current++; pending.current=false;
+      sequence.current++; pending.current=false; again.current=false;
       removeEventListener("store", said);
       clearInterval(timer);
     };
@@ -205,6 +205,11 @@ function Ways(props: { game: Found; option: Option; start: (way: Way) => void; c
   );
 }
 
+let requestedDownload: {shop:string;objectId:string}|undefined;
+function openDownload(game:StoreGame, rows:Loading[]){
+  requestedDownload={shop:game.shop,objectId:game.objectId};
+  seenLast.set("downloads{}",rows);
+}
 export function GameOptions({ game, started }: { game: Found; started: () => void }) {
   const [answer, problem] = useStore<{ options: Option[]; pending: boolean }>("options", game);
   const [state] = useStore<State>("state");
@@ -212,14 +217,23 @@ export function GameOptions({ game, started }: { game: Found; started: () => voi
   const start = async (option: Option, way: Way) => {
     setStarting(option.id);
     try {
-      await get("start", { ...game, option: option.id, way: way.id });
+      const rows=await get<Loading[]>("start", { ...game, option: option.id, way: way.id });
+      if(!Array.isArray(rows)||!rows.some(r=>r.shop===game.shop&&r.objectId===game.objectId))throw new Error("missing-task");
+      openDownload(game,rows);
       started();
       // it is in the library from now on, with its achievements
       loadDownloads();
       const steam = steamOf(game);
       if (steam) learnTrophies(game.title, steam).then(loadTrophies).catch(() => undefined);
     } catch (error) {
-      say(game.title, why(error));
+      if(error instanceof Error&&["already-queued","already-paused","already-loading","still-unpacking","awaiting-source","missing-task"].includes(error.message)){
+        const rows=await get<Loading[]>("downloads").catch(()=>[]);
+        if(Array.isArray(rows)&&rows.some(r=>r.shop===game.shop&&r.objectId===game.objectId)){
+          openDownload(game,rows);
+          started();
+          say(game.title,why(error));
+        }else say(game.title,explain("missing-task"));
+      }else say(game.title, why(error));
     }
     setStarting("");
   };
@@ -503,6 +517,9 @@ export function Downloads({ files, look }: { files: () => void; look: () => void
   // each by itself: what is done to one doesn't hold the others
   const [working, setWorking] = useState<Record<string, true>>({});
   const [chosen, setTab] = useState<"now" | "next" | "done">();
+  const [target,focusTask]=useState(requestedDownload);
+  useEffect(()=>{requestedDownload=undefined},[]);
+  const switchTab=(to:"now"|"next"|"done")=>{focusTask(undefined);setTab(to)};
   const held = useRef(new Set<string>());
   const act = async (one: Loading, work: () => Promise<unknown>) => {
     if (held.current.has(one.task)) return;
@@ -517,10 +534,19 @@ export function Downloads({ files, look }: { files: () => void; look: () => void
     }
     setWorking(({ [one.task]: _, ...rest }) => rest);
     load();
+    void loadDownloads();
   };
   const use = (one: Loading, program: string) => act(one, () => useProgram(one, program));
   const inFolder = (one: Loading) => (one.folder ? <Pill key="folder" wide open={() => { openAt(one.folder!); files(); }} style={{ height: "30px", padding: "0 10px" }}>Thư mục</Pill> : null);
   /** What is left to do for one that came down. */
+  const retry=(one:Loading)=>showModal(<ConfirmModal strTitle={"Tải lại "+one.title+"?"}
+    strDescription="Tạo lượt tải mới từ nguồn đã chọn, ghi vào thư mục riêng. Không xóa file cũ hoặc save."
+    strOKButtonText="Tải lại" strCancelButtonText="Hủy" onOK={()=>act(one,async()=>{
+      const rows=await get<Loading[]>("retry-download",{shop:one.shop,objectId:one.objectId,task:one.task});
+      const next=rows.find(d=>d.shop===one.shop&&d.objectId===one.objectId&&d.task!==one.task);
+      if(!next)throw new Error("missing-task");
+      focusTask({shop:one.shop,objectId:one.objectId});setTab(undefined);
+    })}/>); 
   const finishing = (one: Loading) => {
     const busy = !!working[one.task];
     const offer = one.offer;
@@ -544,16 +570,16 @@ export function Downloads({ files, look }: { files: () => void; look: () => void
         </>
       );
     }
-    if (one.error) return <PadRow gap={7}>{pill("Giải nén lại", () => act(one, () => get("unpack", one)), true)}{remove}</PadRow>;
+    if (one.error) return <><PadRow gap={7}>{pill("Giải nén lại", () => act(one, () => get("unpack", one)), true)}{remove}</PadRow><PadRow>{pill("Tải lại",()=>retry(one))}</PadRow></>;
     const job = jobOf(one);
     if (job) return <>{runs().some((now) => now.appid >>> 0 === job.app >>> 0) && <InstallLine />}<PadRow gap={7}>{pill("Đã cài xong", () => act(one, () => finish(job)), true)}{pill("Mở lại", () => act(one, () => install(one)))}</PadRow></>;
     if (!offer) return null;
-    if (offer.gone) return <PadRow gap={7}>{hide}</PadRow>;
+    if (offer.gone) return <PadRow gap={7}>{pill("Tải lại",()=>retry(one),true)}{hide}</PadRow>;
     if (offer.installer) return <><PadRow gap={7}>{pill("Cài đặt", () => openInstaller(one, offer.installer!), true)}{all("Chọn file khác")}</PadRow><PadRow gap={7}>{inFolder(one)}{remove}</PadRow></>;
     const programs = (offer.programs ?? []).filter((program) => !blockedFile(program.path, one.title));
     const first = programs[0];
     const reason = (program: { why?: string | null; size: number }) => [WHYS[program.why ?? ""], size(program.size)].filter(Boolean).join(" · ");
-    if (!first) return <><PadRow gap={7}>{browse}{look}</PadRow><PadRow gap={7}>{inFolder(one)}{hide}</PadRow></>;
+    if (!first) return <><PadRow gap={7}>{browse}{look}</PadRow><PadRow>{pill("Tải lại",()=>retry(one))}</PadRow><PadRow gap={7}>{inFolder(one)}{hide}</PadRow></>;
     if (offer.sure) {
       return (
         <>
@@ -638,7 +664,13 @@ export function Downloads({ files, look }: { files: () => void; look: () => void
   // a step this version doesn't know is shown, not lost
   const active = jobs.filter((one) => !next.includes(one) && !done.includes(one));
   // the one that has something in it, until the user says which
-  const tab = chosen ?? (active.length ? "now" : done.length ? "done" : next.length ? "next" : "now");
+  const requested=target&&jobs.find(d=>d.shop===target.shop&&d.objectId===target.objectId);
+  const tab = chosen ?? (requested?(next.includes(requested)?"next":done.includes(requested)?"done":"now"):active.length?"now":next.length?"next":done.length?"done":"now");
+  if(requested){
+    const group=tab==="now"?active:tab==="next"?next:done;
+    const i=group.indexOf(requested);
+    if(i>0&&tab!=="next")group.unshift(...group.splice(i,1));
+  }
   const known=active.filter(one=>one.step==="loading"&&one.size!=null&&one.bytes!=null);
   const remaining=known.reduce((sum,one)=>sum+Math.max(0,one.size!-one.bytes!),0);
   const failures=jobs.filter(one=>one.error);
@@ -726,7 +758,7 @@ export function Downloads({ files, look }: { files: () => void; look: () => void
     return (
       <>
         <div className="gh-stick">
-          <Tabs value={tab} change={setTab} options={[["now", `Đang tải ${active.length}`], ["next", `Hàng đợi ${next.length}`], ["done", `Xong ${done.length}`]]} />
+          <Tabs value={tab} change={switchTab} options={[["now", `Đang tải ${active.length}`], ["next", `Hàng đợi ${next.length}`], ["done", `Xong ${done.length}`]]} />
         </div>
         {problem && <Pill open={load}>Chưa cập nhật được, thử lại</Pill>}
         {!shown.length && <Empty>{tab === "now" ? "Không có game nào đang tải." : tab === "next" ? "Hàng đợi trống." : "Chưa có game nào tải xong."}</Empty>}
@@ -741,7 +773,7 @@ export function Downloads({ files, look }: { files: () => void; look: () => void
         {tab === "done" && <Left />}
         {tab === "now" &&
           next.map((one, at) => (
-            <Item key={one.task} high={39} left={<Thumb title={one.title} steam={steamOf(one)} w={26} h={28} />} title={one.title} text={[one.size ? size(one.size) : "", one.step === "paused" ? "đã dừng" : "đang chờ"].filter(Boolean).join(" · ")} right={<T size={11} color={SUB} style={{ flex: "none" }}>#{at + 1 + active.length}</T>} open={() => setTab("next")} />
+            <Item key={one.task} high={39} left={<Thumb title={one.title} steam={steamOf(one)} w={26} h={28} />} title={one.title} text={[one.size ? size(one.size) : "", one.step === "paused" ? "đã dừng" : "đang chờ"].filter(Boolean).join(" · ")} right={<T size={11} color={SUB} style={{ flex: "none" }}>#{at + 1 + active.length}</T>} open={() => switchTab("next")} />
           ))}
         <div className="gh-z">
           {state && <SpeedLimit now={state.speedLimit ?? 0} />}
@@ -758,7 +790,7 @@ export function Downloads({ files, look }: { files: () => void; look: () => void
       {!all && (
         <Tabs
           value={tab}
-          change={setTab}
+          change={switchTab}
           options={[
             ["now", `Đang tải ${active.length || ""}`.trim()],
             ["next", `Hàng đợi ${next.length || ""}`.trim()],

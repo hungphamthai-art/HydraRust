@@ -336,7 +336,13 @@ export function explain(error: string): string {
   if (error === "file-name") return "Tên thư mục không dùng được.";
   if (error.startsWith("file-copy")) return `Chưa chuyển được, bản gốc vẫn còn nguyên: ${error.slice(11)}`;
   if (error === "already-moving") return "Đang xử lý file khác, chờ xong đã.";
-  if (error === "already-loading") return "Game này đang ở mục Đang tải rồi.";
+  if (error === "already-loading") return "Lượt tải đang chạy. Đã mở tiến trình.";
+  if (error === "already-paused") return "Đang tạm dừng. Chọn Tải tiếp trong Hàng đợi.";
+  if (error === "already-queued") return "Đang đợi lượt. Chọn Tải trước để ưu tiên.";
+  if (error === "awaiting-source") return "Đang chờ dịch vụ chuẩn bị file.";
+  if (error === "missing-task") return "Chưa thấy lượt tải. Mở Tải xuống để kiểm tra hoặc chọn lại nguồn.";
+  if (error === "stale-task") return "Lượt tải đã thay đổi. Đã bỏ qua thao tác cũ.";
+  if (error === "retry-source") return "Không còn nguồn tải hợp lệ. Chọn lại trong Bản tải.";
   if (error === "source-known") return "Nguồn này đã có rồi.";
   if (error.startsWith("source:")) return "Không đọc được nguồn này. Xem lại địa chỉ.";
   if (error.startsWith("offline")) return "Không vào được mạng hoặc máy chủ. Thử lại sau.";
