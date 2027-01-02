@@ -15,6 +15,7 @@ type Row={name:string;avg?:number;p99?:number;stutters?:number;low?:number;peak?
 const repairFiles=callable<[],{restored?:string[];skipped?:string[];backup?:string;error?:string}>("restore_bundled");
 const driveTest=callable<[],{verified?:boolean;cleaned?:boolean;error?:string}>("test_drive");
 const inspect=callable<[mode:string],Row[]>("lab_read");
+const showResult=(el:HTMLDivElement|null)=>el?.scrollIntoView({block:"nearest"});
 export function Lab({go}:{go:Go}){
  const [note,set]=useState(""),[rows,show]=useState<Row[]>([]),[busy,lock]=useState(false);
  const [limit,more]=useState(15);
@@ -51,13 +52,13 @@ export function Lab({go}:{go:Go}){
   set("Mô phỏng · "+results.map(x=>x.title).join(" / "));show([]);
  };
  return <>
- <div style={{background:"linear-gradient(120deg,#14334a,#192437)",padding:13,borderRadius:12,border:"1px solid #426078"}}>
- <Text bold size={16} wrap>Phân tích thư viện</Text>
+ <div style={{background:"linear-gradient(125deg,var(--gh-soft),var(--gh-card))",padding:13,borderRadius:12,border:"1px solid var(--gh-line)"}}>
+ <Text bold size={16} wrap>Tổng quan thư viện</Text>
  <Text size={13} wrap>{list.length} game · {issues.length} cảnh báo</Text>
- <Text size={12} wrap>Dựa trên lần quét gần nhất · Save và đồ họa</Text>
+ <Text size={12} wrap>Save và đồ họa · Lần quét gần nhất</Text>
  </div>
  <List>
- <Nav icon={<LuActivity/>} title="Ghi lỗi một phiên" text="Chọn game · Gửi báo cáo hoặc tìm bản sửa" open={()=>showModal(<GameList title="Chọn game" list={list.filter(g=>g.shortcut||g.steams)} choose={openIncident}/>)}/>
+ <Nav icon={<LuActivity/>} title="Ghi lỗi một phiên" text="Chọn game, mở một lần và gửi báo cáo" open={()=>showModal(<GameList title="Chọn game" list={list.filter(g=>g.shortcut||g.steams)} choose={openIncident}/>)}/>
  <Nav icon={<LuActivity/>} title="Phân tích tất cả game" text="Quét và gửi báo cáo lên Drive" open={openAllDiagnosis}/>
  <Nav icon={<LuHistory/>} title="Lịch sử save" text="Xem theo thời gian và thiết bị" open={()=>go({name:"timeline"})}/>
  </List>
@@ -74,7 +75,7 @@ export function Lab({go}:{go:Go}){
  <Nav icon={<LuTrophy/>} title="Thử nhận cúp" text="Ba tình huống giả lập · không ghi dữ liệu" open={simulate}/>
  </List>
 
- {note&&<div role="status" style={{background:"#172636",padding:12,borderRadius:10}}><Text size={13} wrap>{note}</Text></div>}
+ {note&&<div role="status" key={note} ref={showResult} style={{background:"var(--gh-soft)",padding:12,borderRadius:10}}><Text size={13} wrap>{note}</Text></div>}
  {rows.map(r=><div key={r.name} style={{padding:10,marginTop:6,background:"#172636",borderRadius:8,overflowWrap:"anywhere"}}>
  <Text size={12} bold wrap>{r.name}</Text>
  <Text size={12} color={r.error||r.match===false?AMBER:GREEN} wrap>{r.error??(r.avg?`${r.avg} FPS · 1% thấp ${r.low} · ${r.samples} mẫu${r.p99?" · P99 "+r.p99+" ms · "+r.stutters+" khung >50 ms":""}${r.peak?" · "+r.peak+"°C":""}`:r.match?"SHA-256 trùng":"Sai SHA-256 · không cài")}</Text>

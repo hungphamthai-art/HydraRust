@@ -3,7 +3,7 @@ import { Focusable } from "@decky/ui";
 import type { GamepadEvent } from "@decky/ui";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
-import { LuBox, LuCloud, LuCompass, LuGamepad2, LuHome, LuTrophy } from "react-icons/lu";
+import { LuWrench, LuCloud, LuCompass, LuGamepad2, LuHome, LuTrophy } from "react-icons/lu";
 
 import { HeadActs, Key, Press, once } from "./kit";
 import { AMBER, oneLine } from "./shared";
@@ -18,7 +18,7 @@ export const PLACES: [Place, string, ReactNode][] = [
   ["discover", "Khám phá", <LuCompass />],
   ["saves", "Save", <LuCloud />],
   ["trophies", "Cúp", <LuTrophy />],
-  ["tools", "Công cụ", <LuBox />],
+  ["tools", "Công cụ", <LuWrench />],
 ];
 
 /** Six cells of one width: which place is open changes a color and nothing
@@ -39,7 +39,7 @@ export function BottomBar({ now, go, needs, recording }: { now: Place; go: (plac
             <span className="gh-foot-sign">
               {icon}
               {name === "tools" && recording && <span className="gh-foot-dot" style={{ background: "#ff5252" }} />}
-              {!!count[name]&&!(name==="tools"&&recording)&&<span style={{position:"absolute",top:-5,left:13,minWidth:13,height:13,paddingInline:2,lineHeight:"13px",textAlign:"center",borderRadius:8,fontSize:10,color:"#091222",fontWeight:800,background:name==="tools"||name==="saves"&&needs?AMBER:"#91ddff"}}>{count[name]!>9?"9+":count[name]}</span>}
+              {!!count[name]&&!(name==="tools"&&recording)&&<span style={{position:"absolute",top:-3,left:12,minWidth:11,height:11,paddingInline:1,lineHeight:"11px",textAlign:"center",borderRadius:8,fontSize:9,color:"#091222",fontWeight:800,background:name==="tools"||name==="saves"&&needs?AMBER:"#91ddff"}}>{count[name]!>9?"9+":count[name]}</span>}
             </span>
             <span className="gh-foot-name">{label}</span>
           </Press>

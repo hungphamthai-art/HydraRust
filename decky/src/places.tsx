@@ -690,17 +690,17 @@ export function GameModal({ game: initial, closeModal, done }: { game: Game; clo
       <Styles />
       <div style={{...detailStyle, paddingBlock:10}}>
         <div style={{fontSize:20,lineHeight:"26px",fontWeight:700,marginBottom:6}}>{game.title}</div>
-        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,210px),1fr))",gap:8}}>
           <div style={{...panel,borderLeft:"3px solid "+(safe?GREEN:AMBER)}}>
             <b>Trên máy</b><div>{diskText}</div>
             <div style={minor}>{readAt&&!failed?"Kiểm tra lúc "+new Date(readAt).toLocaleTimeString("vi-VN"):"Chưa xác minh"}</div>
           </div>
           <div style={{...panel,borderLeft:"3px solid "+BLUE}}>
             <b>Google Drive</b><div>{game.versions.length} bản trong danh sách</div>
-            <div style={minor}>{newest?newest.device+" · "+exact(newest.createdMs)+" · #"+newest.id.slice(-8):heads.length>1?heads.length+" nhánh tiến độ":game.versions.length?"Chưa xác minh bản hiện tại":"Chưa thấy bản sao lưu"}</div>
+            <div style={minor}>{newest?newest.device+" · "+bytes(newest.size)+" · "+exact(newest.createdMs)+" · #"+newest.id.slice(-8):heads.length>1?heads.length+" nhánh tiến độ":game.versions.length?"Chưa xác minh bản hiện tại":"Chưa thấy bản sao lưu"}</div>
           </div>
         </div>
-        <div style={minor}>Xóa Proton chỉ xóa dữ liệu trong thư mục đó. Danh sách Drive và lịch sử vẫn có thể còn.</div>
+        {(stale||!unique.length)&&readAt>0&&<div style={minor}>Xóa Proton không xóa lịch sử trên Drive. Kiểm tra thiết bị và thời điểm trước khi khôi phục.</div>}
       </div>
       {heads.length>1&&<div style={{...panel,color:AMBER}}>Nhiều tiến độ khác nhau. So sánh trong Lịch sử trước khi chọn. Chưa tự chọn nguồn.</div>}
       {working && <Doing />}
@@ -737,7 +737,7 @@ export function GameModal({ game: initial, closeModal, done }: { game: Game; clo
       )}
       {!missingGame && !failed && !scanning && !game.parted?.length && ["local-missing", "cloud-newer"].includes(game.status) && newest && (
         <Focusable style={{ marginTop: "12px" }}>
-          <DialogButton disabled={working} onClick={() => showModal(<ConfirmModal strTitle="Khôi phục từ Drive?" strDescription={newest.device+" · "+exact(newest.createdMs)+" · #"+newest.id.slice(-8)+" · Có thể thay file trên máy."} strOKButtonText="Khôi phục" strCancelButtonText="Hủy" onOK={()=>act(choose(game.game, game.system, newest.id), "Đã khôi phục. Mở game kiểm tra đúng chỗ chưa.")}/>)}>
+          <DialogButton disabled={working} onClick={() => showModal(<ConfirmModal strTitle="Khôi phục từ Drive?" strDescription={newest.device+" · "+bytes(newest.size)+" · "+exact(newest.createdMs)+" · #"+newest.id.slice(-8)+" · Có thể thay file trên máy."} strOKButtonText="Khôi phục" strCancelButtonText="Hủy" onOK={()=>act(choose(game.game, game.system, newest.id), "Đã khôi phục. Mở game kiểm tra đúng chỗ chưa.")}/>)}>
             <div>Khôi phục từ Drive</div>
             <div style={minor}>{newest.device}, {ago(newest.createdMs)}, {newest.files} file, {size(newest.size)}</div>
           </DialogButton>

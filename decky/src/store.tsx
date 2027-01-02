@@ -703,14 +703,14 @@ export function Downloads({ files, look }: { files: () => void; look: () => void
       <Guard key={one.task} page="downloads">
         <Box style={{ gap: "7px" }}>
           <Row gap={10} style={{ alignItems: "flex-start" }}>
-            <Thumb title={one.title} steam={steamOf(one)} w={54} h={76} />
+            <Thumb title={one.title} steam={steamOf(one)} w={62} h={82} />
             <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: "3px" }}>
-              <T size={15} bold={700}>{one.title}</T>
+              <T size={14} lines={2} bold={700}>{one.title}</T>
               <Row gap={4}>
                 <T size={11} color={one.error ? AMBER : SUB} style={{ flex: 1 }}>{one.error || one.note || one.step !== "loading" ? words(one) : (one.way ?? "Đang nối")}</T>
                 {!done.includes(one) && one.step !== "unpack-queued" && <T size={15} bold={700} color={ACCENT} style={{ flex: "none" }}>{percent(one)}</T>}
               </Row>
-              {!done.includes(one) && <Line part={one.part ?? 0} high={6} />}
+              {!done.includes(one) && <Line part={one.part ?? 0} high={4} />}
               <Row gap={4} style={{ marginTop: "2px", height: "15px" }}>
                 <T size={11} style={{ flex: 1 }}>{one.step === "loading" ? `${size(one.speed ?? 0)}/giây` : one.size ? size(one.size) : ""}</T>
                 <T size={11} style={{ flex: "none" }}>{one.step === "loading" && one.size ? (one.leftMs ? left(one.leftMs) : one.note ? "" : "đang tính") : ""}</T>
@@ -762,14 +762,15 @@ export function Downloads({ files, look }: { files: () => void; look: () => void
         </div>
         {problem && <Pill open={load}>Chưa cập nhật được, thử lại</Pill>}
         {!shown.length && <Empty>{tab === "now" ? "Không có game nào đang tải." : tab === "next" ? "Hàng đợi trống." : "Chưa có game nào tải xong."}</Empty>}
-        {tab === "now" && active.length > 0 && (
-          <Item open={screenOff} high={38} left={<Icon color={ACCENT}><LuMoon /></Icon>} title="Tắt màn hình, máy vẫn tải" text="Bấm nút bất kỳ để mở lại" />
-        )}
         {tab === "now" && active.length > 1 && <T size={11} color={SUB}>{[many("loading", "đang tải"), many("unpacking", "đang giải nén"), many("unpack-queued", "chờ giải nén"), rate ? `${size(rate)}/giây` : ""].filter(Boolean).join(" · ")}</T>}
         {!!failures.length && <T size={12} color={SUB} lines={3}>Cần xem · {failures.map(f=>f.title).join(", ")}</T>}
         {tab==="now"&&remaining>0&&<T size={12} color={SUB}>Còn {size(remaining)} · {known.length} lượt biết dung lượng</T>}
         {tab === "now" && active.length > 0 && <NumbersLine />}
         {shown.map(big)}
+        {tab === "now" && active.length > 0 && (
+          <Item open={screenOff} high={38} left={<Icon color={ACCENT}><LuMoon /></Icon>} title="Tắt màn hình, máy vẫn tải" text="Bấm nút bất kỳ để mở lại" />
+        )}
+
         {tab === "done" && <Left />}
         {tab === "now" &&
           next.map((one, at) => (

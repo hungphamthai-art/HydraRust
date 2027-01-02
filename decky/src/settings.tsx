@@ -349,13 +349,13 @@ function Kept() {
 
 type Tab = "look" | "home" | "sync" | "tell" | "more";
 const TABS: [Tab, string][] = [
-  ["look", "Giao diện"],
-  ["home", "Trang chính"],
   ["sync", "Save"],
+  ["home", "Trang chính"],
+  ["look", "Giao diện"],
   ["tell", "Thông báo"],
   ["more", "Khác"],
 ];
-let shown: Tab = "look";
+let shown: Tab = "sync";
 
 export function SettingsPage({ updates }: { updates: Updating }) {
   const { about, settings } = state;
@@ -388,11 +388,11 @@ export function SettingsPage({ updates }: { updates: Updating }) {
         : "Đang dùng bản mới nhất";
   return (
     <>
-      <Tabs value={tab} options={state.settings.classic ? TABS : TABS.filter(([name]) => name !== "home").map(([name, label]): [Tab, string] => [name, name === "tell" ? "Báo" : label])} change={(next) => setTab((shown = next))} />
+      <Tabs value={tab} options={state.settings.classic ? TABS : TABS.filter(([name]) => name !== "home").map(([name, label]): [Tab, string] => [name, name === "tell" ? "Thông báo" : label])} change={(next) => setTab((shown = next))} />
       {tab === "look" && (
         <>
           <Head>Bố cục</Head>
-          {toggle("classic", "Dùng bố cục cũ", "Các trang như bản 1.4.0, không có hàng mục ở dưới", false)}
+          {toggle("classic", "Dùng bố cục cũ", "Ẩn thanh điều hướng dưới và dùng bố cục cổ điển", false)}
           <LookSettings />
         </>
       )}

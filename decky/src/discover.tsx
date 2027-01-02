@@ -288,14 +288,14 @@ function Stage({ open }: { open: (game: Found) => void }) {
   const game = week.kept?.list[0] ?? hot.kept?.list[0];
   const kind = game && nameOfTags(game);
   return (
-    <Press open={() => game && open(game)} disabled={!game} style={{ position: "relative", height: "148px", padding: 0, overflow: "hidden", borderColor: "transparent" }}>
+    <Press open={() => game && open(game)} disabled={!game} style={{ position: "relative", height: "158px", padding: 0, overflow: "hidden", borderColor: "transparent" }}>
       {game && <Art eager title={game.title} steam={steamOf(game)} shape="wide" style={{ position: "absolute", inset: 0, fontSize: "26px" }} />}
-      <div style={{ position: "absolute", inset: 0, background: "linear-gradient(180deg,#10172100 20%,#101721e6 78%)" }} />
+      <div style={{ position: "absolute", inset: 0, background: "linear-gradient(180deg,transparent 20%,#050a10ee 96%),linear-gradient(90deg,#0b0f1833,transparent)" }} />
       <div style={{ position: "absolute", left: "12px", right: "12px", bottom: "10px" }}>
-        <Text size={11.5} color="#b8d4fb">
+        <Text size={11.5} color="var(--gh-accent2)">
           {week.kept?.list.length ? "Nổi bật trong tuần" : "Phổ biến"}
         </Text>
-        <div style={{ fontSize: "17px", lineHeight: "21px", fontWeight: 700, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>{game?.title ?? "Đang tải"}</div>
+        <div style={{ fontSize: "19px", letterSpacing: "-.45px", lineHeight: "22px", fontWeight: 700, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>{game?.title ?? "Đang tải"}</div>
         {kind && (
           <Text size={12} color="#d5dded">
             {kind}

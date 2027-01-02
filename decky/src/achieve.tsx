@@ -163,21 +163,21 @@ function Row({ trophy, game }: { trophy: Trophy; game: { title: string; steam: n
       open={() => openTrophy(trophy, game)}
       style={{
         ...line,
-        gap: "12px",
-        padding: "10px 11px",
+        gap: "10px",
+        padding: "8px 10px",
         borderRadius: "var(--gh-radius)",
         background: off ? "#10151c8c" : `linear-gradient(90deg, ${rare ? `${CUPS[cup!]}2e` : "#ffffff17"}, #ffffff0a)`,
-        borderLeft: `3px solid ${off ? "transparent" : color}`,
+        borderLeft: `2px solid ${off ? "transparent" : color}`,
       }}
     >
-      <Picture trophy={trophy} game={game} size={54} />
+      <Picture trophy={trophy} game={game} size={46} />
       <div style={grow}>
         <div
           style={{
             fontSize: "14px",
             lineHeight: "18px",
             fontWeight: 700,
-            color: off ? "#8d96a4" : "#fff",
+            color: off ? "#b1becd" : "#fff",
             display: "-webkit-box",
             WebkitLineClamp: 2,
             WebkitBoxOrient: "vertical",

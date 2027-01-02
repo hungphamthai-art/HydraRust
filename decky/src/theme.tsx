@@ -40,7 +40,7 @@ interface Palette {
   pill?: boolean;
 }
 const PALETTES: Record<NonNullable<Look["color"]>, Palette> = {
-  hub: { accent: "#b69cff", accent2: "#d3c4ff", main: "#f7f7fb", mainOn: "#ffffff", mainText: "#0a0b12", soft: "#33304f", card: [23, 26, 38], raise: "#1d2130", focus: "#282b41", line: "#2b3043", radius: "10px", flat: true, pill: true, ground: "#0a0b12" },
+  hub: { accent: "#69deff", accent2: "#a6ecff", main: "#f4f9fc", mainOn: "#ffffff", mainText: "#09121b", soft: "#17384b", card: [23,33,45], raise: "#202e3e", focus: "#243f54", line: "#2b3a49", radius: "11px", flat: true, pill: true, ground: "#0c131c" },
   steam: { accent: "#1a9fff", accent2: "#67c1f5", main: "#1a7fd4", mainOn: "#2b97ee", soft: "#1b3f5e", card: [35, 41, 51], line: "#3a4452" },
   violet: { accent: "#a855f7", accent2: "#c65bf2", main: "#6d28d9", mainOn: "#7c3aed", soft: "#3b1d6e", card: [23, 26, 33], line: "#2b303b" },
   red: { accent: "#ef4444", accent2: "#fb7185", main: "#b91c1c", mainOn: "#dc2626", soft: "#5a1c20", card: [28, 23, 25], line: "#3d2f33" },

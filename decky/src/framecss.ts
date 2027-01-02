@@ -36,9 +36,9 @@ export const FRAME_CSS = `
 .gh-tab-on { background: #ffffff33; color: #fff; }
 .gh-frame .gh-tab.gh-tab:is(.gh-on, .gpfocus) { box-shadow: 0 0 0 2px #fff; color: #fff; }
 .gh-frame .gh-button { background: #ffffff29; border-color: transparent; }
-.gh-frame .gh-list { gap: 7px !important; }
-.gh-frame .gh-press:is(.gh-on, .gpfocus):not(.gh-main):not(.gh-foot-one), .gh-frame .gh-row:is(.gh-on, .gpfocus) { outline: 0; box-shadow: 0 0 0 2px #fff, 0 0 12px 3px color-mix(in srgb, var(--gh-accent) 55%, transparent); }
-.gh-frame .gh-main:is(.gh-on, .gpfocus) { outline: 2px solid #fff; outline-offset: 2px; box-shadow: 0 0 14px 5px color-mix(in srgb, var(--gh-accent) 50%, transparent); }
+.gh-frame .gh-list { gap: 5px !important; }
+.gh-frame .gh-press:is(.gh-on, .gpfocus):not(.gh-main):not(.gh-foot-one), .gh-frame .gh-row:is(.gh-on, .gpfocus) { outline: 0; box-shadow: 0 0 0 2px #fff, 0 0 7px 1px color-mix(in srgb, var(--gh-accent) 24%, transparent); }
+.gh-frame .gh-main:is(.gh-on, .gpfocus) { outline: 2px solid #fff; outline-offset: 2px; box-shadow: 0 0 8px 2px color-mix(in srgb, var(--gh-accent) 28%, transparent); }
 .gh-frame .gh-row, .gh-frame .gh-press { scroll-margin-block: 8px; }
 .gh-press { transition: transform .12s, filter .12s; }
 .gh-press.gh-hit { transform: scale(.95); filter: brightness(1.35); }
@@ -61,4 +61,31 @@ export const FRAME_CSS = `
 .gh-n > :not(.gh-back):not(.gh-stick) { position: relative; }
 .gh-said-here { position: fixed; z-index: 99999; pointer-events: none; animation: gh-drop 180ms ease-out; }
 @keyframes gh-drop { from { opacity: 0; transform: translateY(-10px); } }
+/* Keep activity out of the page stack, even with Steam's inherited layout. */
+.gh-livebar { position:sticky; top:0; z-index:5; display:flex; flex-flow:row nowrap; align-items:center; flex:none; width:100%; min-width:0; height:35px; box-sizing:border-box; padding:0 12px 3px; gap:8px; background:var(--gh-ground); cursor:pointer; white-space:nowrap; line-height:14px; font-size:11px; font-variant-numeric:tabular-nums; overflow:hidden; }
+.gh-livebar svg { flex:none; font-size:15px }
+.gh-livebar span { color:#e5edf7; font-weight:500 }
+.gh-livebar .gh-eta { color:#b6c7d8 }
+.gh-live-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.gh-count { padding:1px 5px; border-radius:6px; background:#ffffff14 }
+.gh-rail { position:absolute; bottom:2px; inset-inline:12px; height:3px; background:#ffffff20; border-radius:4px; overflow:hidden }
+.gh-rail div { height:100%; border-radius:inherit; transition:width var(--gh-time) linear }
+.gh-frame { background:linear-gradient(155deg, var(--gh-ground), transparent 190%); isolation:isolate }
+.gh-frame .gh-foot { background:var(--gh-ground); height:45px; border-top:1px solid #ffffff15; z-index:6 }
+.gh-foot .gh-here { background:var(--gh-soft); color:var(--gh-accent); border-radius:9px }
+.gh-frame .gh-foot-name { font-size:9px; letter-spacing:-.3px }
+.gh-foot .gh-key { padding:0 2px; opacity:.75 }
+.gh-foot .gh-foot-sign { font-size:16px }
+.gh-frame .gh-top-line { background:var(--gh-ground); height:38px }
+.gh-feature { display:flex; flex-direction:column; gap:5px; padding-top:10px; text-shadow:0 1px 5px #000 }
+.gh-n .gh-feature .gh-tag { max-width:100%; overflow:hidden; border:1px solid #ffffff29; background:#06111ce0; }
+.gh-feature + * .gh-button:not(.gh-on):not(.gpfocus) { background:#162231dd; color:white; border-color:#ffffff35 }
+.gh-n .gh-back::after { background:linear-gradient(180deg,transparent 28%,var(--gh-ground) 98%),linear-gradient(90deg,#060c16e6,#080e1b94 48%,transparent 88%) }
+.gh-frame .gh-box,.gh-frame .gh-card,.gh-frame .gh-cover { border-color:var(--gh-line); box-shadow:inset 0 1px 0 #ffffff08 }
+.gh-group { padding:10px 4px 5px; font-size:12px; font-weight:700; color:var(--gh-accent2) }
+.gh-group:first-child { padding-top:3px }
+.gh-frame .gh-tool { border-radius:6px; border:0; }
+.gh-frame .gh-tool + .gh-group { margin-top:4px }
+.gh-frame .gh-stick { padding-top:6px; background:var(--gh-ground) }
+.gh-mid .gh-press:is(.gh-on,.gpfocus), .gh-mid .gh-row:is(.gh-on,.gpfocus) { outline:2px solid var(--gh-accent); outline-offset:1px }
 `;

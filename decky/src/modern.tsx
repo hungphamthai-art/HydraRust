@@ -85,7 +85,7 @@ export function Cups({ game }: { game: Whole }) {
         <LuTrophy />
       </Icon>
       <T size={11.5} bold color={own ? undefined : DIM} style={{ flex: "none" }}>
-        {own ? cups(game) : "Chưa có danh sách cúp"}
+        {own ? (cups(game).startsWith("—") ? "Chưa xác minh tiến độ" : cups(game)) : "Chưa có danh sách cúp"}
       </T>
       {done !== undefined && !cups(game).startsWith("—") && (
         <>
@@ -102,7 +102,7 @@ export function Tags({ game }: { game: Whole }) {
   const save = saveShort(game);
   const profile = profileOf(game);
   return (
-    <Row gap={6} style={{ height: "21px", overflow: "hidden" }}>
+    <Row gap={6} style={{ minHeight: "21px", flexWrap: "wrap" }}>
       <Tag icon={save.color === DIM ? <LuCloudOff /> : <LuCloud />} color={save.color}>
         {save.text}
       </Tag>
@@ -205,7 +205,7 @@ function PlayingMore({ game, go }: { game: Whole; go: Go }) {
   const times = entriesOf(game.title).filter((one) => one.kind === "played" && one.end !== "running").slice(0, 3);
   return (
     <>
-      <Head right={own ? cups(game) : undefined}>Thành tựu của game này</Head>
+      <Head right={own ? (cups(game).startsWith("—") ? "Chưa xác minh tiến độ" : cups(game)) : undefined}>Thành tựu của game này</Head>
       {reached.length > 0 && <><Text size={12} color={SUB}>Vừa đạt</Text><Some layout="list" list={reached} game={about} /></>}
       {left.length > 0 && <><Text size={12} color={SUB}>Dễ đạt tiếp theo</Text><Some layout="list" list={left} game={about} /></>}
       {!list.length && <Text size={12} color={SUB} wrap>Chưa có danh sách thành tựu cho game này.</Text>}
@@ -263,19 +263,16 @@ function Last({ go }: { go: Go }) {
   );
   return (
     <>
-      <Behind title={game.title} steam={game.steam} high={168} />
-      <div style={{ paddingTop: "2px" }}>
-        <T size={20} bold={700}>
-          {game.title}
-        </T>
+      <Behind title={game.title} steam={game.steam} high={178} />
+      <div className="gh-feature">
+        <T size={19} lines={2} bold={700} style={{lineHeight:"22px",letterSpacing:"-.45px",width:"69%"}}>{game.title}</T>
         <Facts game={game} />
+        <Tags game={game} />
       </div>
-      <Cups game={game} />
-      <Tags game={game} />
       <PadRow>
         {starts(game) && (
           <Pill main icon={<LuPlay fill="currentColor" />} open={() => start(game)}>
-            Chơi tiếp
+            {lastOf(game) || game.play?.totalMs ? "Chơi tiếp" : "Chơi"}
           </Pill>
         )}
         <Pill main={!starts(game)} open={() => go({ name: "game", key: game.key })}>
@@ -562,12 +559,12 @@ export function ToolsNow({ go }: { go: Go }) {
   const busy = (state.downloads ?? []).filter((one) => one && !isOver(one)).length;
   const put = Object.keys(state.graphics).length;
   const tool = (icon: ReactNode, name: string, open: () => void, right?: ReactNode, color?: string) => (
-    <Press key={name} open={open} className="gh-press gh-plain gh-line1" style={{ minHeight: 0, height: "33px", gap: "11px", flex: "none" }}>
+    <Press key={name} open={open} className="gh-press gh-line1 gh-tool" style={{ minHeight: 0, height: "36px", gap: "11px", flex: "none" }}>
       <Icon color={color}>{icon}</Icon>
       <T size={12.5} bold style={{ flex: 1 }}>
         {name}
       </T>
-      {right}
+      {right ?? <Icon size={14} color={DIM}><LuChevronRight /></Icon>}
     </Press>
   );
   const small = (text: string) => (
@@ -579,24 +576,29 @@ export function ToolsNow({ go }: { go: Go }) {
   return (
     <>
       <Focusable style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+        <div className="gh-group">Trò chơi</div>
+        {tool(<LuBarChart3 />, "Game Analyze", () => go({ name: "lab" }), undefined, FINE)}
         {tool(recording.on ? <LuSquare fill="currentColor" /> : <LuCircleDot />, recording.on ? "Đang ghi lỗi, bấm để dừng" : "Ghi lỗi và gửi", () => go({ name: "record" }), undefined, "#ff6b6b")}
-        {tool(<LuBarChart3 />, "Game Analysis", () => go({ name: "lab" }), undefined, FINE)}
         {tool(<LuBarChart3 />, "Hiệu năng theo game", pickPerformance, undefined, ACCENT)}
-        {tool(<LuHeartPulse />, "Kiểm tra app", () => go({ name: "health" }), undefined, FINE)}
-        {tool(<LuMonitor />, "Remote PC", () => go({ name: "remote" }), undefined, ACCENT)}
         {graphicsOn() && tool(<LuMonitorUp />, "Đồ họa và Frame Gen", () => go({ name: "graphics" }), put ? small(`${put} game`) : undefined, ACCENT)}
+        {tool(<LuMonitor />, "Remote PC", () => go({ name: "remote" }), undefined, ACCENT)}
+        <div className="gh-group">Tải và lưu trữ</div>
         {tool(<LuDownload />, "Tải xuống", () => go({ name: "downloads" }), busy ? <Badge color={ACCENT}>{busy}</Badge> : undefined)}
         {tool(<LuFolderOpen />, "Quản lý file", () => go({ name: "files" }))}
         {tool(<LuBrush />, "Dọn dung lượng", () => go({ name: "clean" }))}
-        {tool(<LuBox />, "Runtime: Visual C++, DirectX", runtimes)}
+        {tool(<LuLink />, "Nguồn tải", () => go({ name: "sources" }))}
+        <div className="gh-group">Bảo trì</div>
+        {tool(<LuHeartPulse />, "Kiểm tra app", () => go({ name: "health" }), undefined, FINE)}
+        {tool(<LuStethoscope />, "Chẩn đoán tất cả game", openAllDiagnosis)}
+        {tool(<LuBox />, "Visual C++ và DirectX", runtimes)}
         {tool(<LuLanguages />, "Việt hóa", () => go({ name: "viet" }), offers().length ? <Badge color={ACCENT}>{offers().length}</Badge> : undefined)}
+        <div className="gh-group">Hoạt động và thành tựu</div>
         {tool(<LuBarChart3 />, "Thống kê", () => go({ name: "stats" }))}
         {tool(<LuHistory />, "Lịch sử", () => go({ name: "timeline" }))}
         {tool(<LuGem />, "Dấu ấn", () => go({ name: "marks" }))}
-        {tool(<LuLink />, "Nguồn tải", () => go({ name: "sources" }))}
-        {tool(<LuStethoscope />, "Chẩn đoán tất cả game", openAllDiagnosis)}
-        {tool(<LuTrophy />, "Game nào ghi được cúp", () => go({ name: "reads" }))}
+        {tool(<LuTrophy />, "Hỗ trợ thành tựu", () => go({ name: "reads" }))}
         {tool(<LuRefreshCw />, "Sao lưu thành tựu", () => go({ name: "trophy-tools" }))}
+        <div className="gh-group">Hệ thống</div>
         {tool(<LuSettings />, "Cài đặt", () => go({ name: "settings" }))}
       </Focusable>
       <div className="gh-z">

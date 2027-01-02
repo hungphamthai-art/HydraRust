@@ -1,3 +1,4 @@
+import {LuArrowDownToLine, LuChevronRight, LuAlertCircle, LuActivity} from "react-icons/lu";
 import {launchState,subscribeLaunch} from "./launchState";
 import { Focusable, Menu, MenuItem, showContextMenu } from "@decky/ui";
 import { addEventListener,removeEventListener } from "@decky/api";
@@ -63,7 +64,7 @@ export function Activity({go,update,tab}:{tab:string;go:(p:Page)=>void;update?:n
    const done=addEventListener<[Incident]>("incident_done",r=>show(r));
    return ()=>{active=false;removeEventListener("finding",listener);removeEventListener("incident_state",watch);removeEventListener("incident_done",done)};
  },[]);
- const items:{label:string;page:Page;warn:boolean;part?:number}[]=[];
+ const items:{label:string;page:Page;warn:boolean;part?:number; transfer?:{title:string; speed:string; eta:string}}[]=[];
  function push(label:string,page:Page,warn=false,part?:number){items.push({label,page,warn,part});}
  const f=finding;
  if(f?.game&&f.step!=="stopped"){
@@ -86,6 +87,10 @@ export function Activity({go,update,tab}:{tab:string;go:(p:Page)=>void;update?:n
    const speed=d.step==="loading"&&d.speed?" · "+size(d.speed)+"/s":"";
    const eta=d.step==="loading"&&d.leftMs?" · ~"+Math.ceil(d.leftMs/60000)+" phút":"";
    if(label)push(label+speed+eta+" · "+d.title,{name:"downloads"},!!trouble||stalled,d.step==="loading"?d.part??undefined:undefined);
+   if(d.step==="loading"&&!trouble&&!stalled)items[items.length-1].transfer={
+     title:d.title,speed:d.speed?size(d.speed).replace(/\.0(?= )/,"")+"/s":"Đang nối",
+     eta:d.leftMs?Math.ceil(d.leftMs/60000)+" phút":""
+   };
  }
  if(report?.phase&&["armed","running","sending"].includes(report.phase))push(({armed:"Chờ ghi lỗi",running:"Ghi lỗi",sending:"Gửi báo cáo"} as Record<string,string>)[report.phase]+" · "+report.title,{name:"lab"});
  if(remote.job)push("Kết nối PC · "+remote.job.name,{name:"remote"});
@@ -98,11 +103,15 @@ export function Activity({go,update,tab}:{tab:string;go:(p:Page)=>void;update?:n
  },[count,focus,tab]);
  if(!items.length)return null;
  items.sort((a,b)=>Number(b.warn)-Number(a.warn));
- const first=items[slot%items.length],color=items[0].warn?"#ffc979":"#8bd8ff";
+ const first=items[slot%items.length],color=first.warn?"#ffc979":"var(--gh-accent)", transfer=first.transfer;
  const label=(it:typeof first)=>(it.part!=null?percent(it.part)+"% · ":"")+it.label;
  const open=()=>showContextMenu(<Menu label="Tác vụ và cảnh báo">{launch&&<MenuItem onSelected={launch.cancel}>Hủy mở game · tiếp tục kiểm tra save</MenuItem>}{items.map((it,i)=><MenuItem key={i} onSelected={()=>go(it.page)}>{label(it)}</MenuItem>)}</Menu>);
- return <Focusable className="gh" onGamepadFocus={()=>highlight(true)} onGamepadBlur={()=>highlight(false)} onActivate={open} onClick={open} onOKActionDescription="Xem tác vụ" style={{position:"sticky",top:0,zIndex:3,flex:"none",padding:"7px 10px",borderRadius:9,background:focus?"#34516c":"#152534",boxShadow:focus?"inset 0 0 0 2px white":"none",color,display:"flex",alignItems:"center",gap:8,cursor:"pointer",fontSize:13}}>
- <b>{items[0].warn?"!":"●"} {items.length}</b><div style={{flex:1,minWidth:0,whiteSpace:"nowrap",textOverflow:"ellipsis",overflow:"hidden"}}>{label(first)}</div><b>›</b>
- {first.part!=null&&<div style={{position:"absolute",bottom:0,left:0,height:2,width:percent(first.part)+"%",background:color}}/>}
+ return <Focusable className="gh-livebar" onGamepadFocus={()=>highlight(true)} onGamepadBlur={()=>highlight(false)} onActivate={open} onClick={open} onOKActionDescription="Xem tác vụ" style={{color,boxShadow:focus?"inset 0 0 0 2px white":undefined}}>
+   {first.warn?<LuAlertCircle/>:transfer?<LuArrowDownToLine/>:<LuActivity/>}
+   <span className="gh-live-name">{transfer?.title??first.label}</span>
+   {first.part!=null&&<strong>{percent(first.part)}%</strong>}
+   {transfer&&<><span>{transfer.speed}</span>{transfer.eta&&<span className="gh-eta">{transfer.eta}</span>}</>}
+   {count>1?<b className="gh-count">{count}</b>:<LuChevronRight/>}
+   {first.part!=null&&<div className="gh-rail"><div style={{width:percent(first.part)+"%",background:color}}/></div>}
  </Focusable>;
 }
