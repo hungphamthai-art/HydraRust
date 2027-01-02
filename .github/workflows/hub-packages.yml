@@ -22,7 +22,7 @@ concurrency:
 env:
   # what the updates go by (hydra_core::config::hub_version)
   # Unified 2.3 release series across all platforms
-  GAMEHUB_VERSION: "2.3.${{ github.run_number == 53 && '1' || github.run_number }}"
+  GAMEHUB_VERSION: "2.3.${{ github.run_number == 54 && '1' || github.run_number }}"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_RELEASE_LTO: "false"
   ABOUT_VERSION: "0.9.3"
@@ -198,7 +198,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libdav1d-dev pkg-config nasm
           cp .env.gamehub .env
-          cargo build --release --locked --target x86_64-unknown-linux-gnu -p hub-store --config 'profile.release.package.hub-store.debug-assertions=true'
+          cargo build --release --locked --target x86_64-unknown-linux-gnu -p hub-store --config 'profile.release.package.hub-store.debug-assertions=true' --config 'profile.release.package.hydra-downloads.debug-assertions=true'
       - name: Exercise local transfers, deletion, restart and stale tasks
         timeout-minutes: 5
         run: |

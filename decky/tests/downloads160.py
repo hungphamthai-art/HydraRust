@@ -46,7 +46,9 @@ class Store:
         while n not in self.answers:
             assert time.time() < end, what
             time.sleep(.01)
-        one = self.answers.pop(n); return one.get("answer", {"error": one.get("error")})
+        one = self.answers.pop(n)
+        if "error" in one: print(what,one["error"],flush=True)
+        return one.get("answer", {"error": one.get("error")})
     def list(self): return {one["objectId"]: one for one in self.ask("downloads")}
     def until(self, what, test, seconds=90):
         end, seen = time.time() + seconds, None
